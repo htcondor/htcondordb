@@ -5,8 +5,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -54,6 +57,7 @@ func TestStartExports(t *testing.T) {
 	var (
 		mu    sync.Mutex
 		paths []string
+		auths []string
 		reqs  []*collectortrace.ExportTraceServiceRequest
 	)
 	coll := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +68,7 @@ func TestStartExports(t *testing.T) {
 		}
 		mu.Lock()
 		paths = append(paths, r.URL.Path)
+		auths = append(auths, r.Header.Get("Authorization"))
 		reqs = append(reqs, &req)
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/x-protobuf")
@@ -93,6 +98,9 @@ func TestStartExports(t *testing.T) {
 	defer mu.Unlock()
 	if len(reqs) != 1 || paths[0] != "/v1/traces" {
 		t.Fatalf("collector got %d exports at %v, want 1 at /v1/traces", len(reqs), paths)
+	}
+	if auths[0] != "" {
+		t.Errorf("export without a token sent Authorization %q", auths[0])
 	}
 	rs := reqs[0].GetResourceSpans()
 	if len(rs) != 1 {
@@ -218,5 +226,143 @@ func TestFinishSpan(t *testing.T) {
 	}
 	if got := a["dbrpc.write_blocked_ms"].AsFloat64(); got != 1.5 {
 		t.Errorf("dbrpc.write_blocked_ms = %v, want 1.5", got)
+	}
+}
+
+// exportAuthorization exports one span through a provider built from cfg (its Endpoint
+// replaced by a stand-in collector) and returns the Authorization header the collector got.
+func exportAuthorization(t *testing.T, cfg Config) string {
+	t.Helper()
+	var (
+		mu    sync.Mutex
+		auths []string
+	)
+	coll := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/x-protobuf")
+	}))
+	defer coll.Close()
+	cfg.Endpoint = coll.URL
+	p, err := Start(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.TraceRequest()(context.Background(), dbrpc.TracedRequest{
+		Op:    "Query",
+		Trace: dbrpc.TraceContext{TraceID: [16]byte{1}, SpanID: [8]byte{2}, Flags: 1},
+	})(dbrpc.TraceResult{})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(auths) != 1 {
+		t.Fatalf("collector got %d exports, want 1", len(auths))
+	}
+	return auths[0]
+}
+
+func writeTokenFile(t *testing.T, content string, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "otel-token")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Chmod after the write: WriteFile's mode is filtered by the umask.
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestStartSendsBearerToken: a 0600 token file is trimmed and sent on every export exactly
+// as "Authorization: Bearer <token>", the form the collector's bearertokenauth expects.
+func TestStartSendsBearerToken(t *testing.T) {
+	tok, err := ReadTokenFile(writeTokenFile(t, "  s3cret.token-value\n\n", 0o600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := exportAuthorization(t, Config{Token: tok}); got != "Bearer s3cret.token-value" {
+		t.Errorf("Authorization = %q, want %q", got, "Bearer s3cret.token-value")
+	}
+	if got := exportAuthorization(t, Config{}); got != "" {
+		t.Errorf("Authorization without a token = %q, want none", got)
+	}
+}
+
+// TestReadTokenFileRefuses: a token file anyone but its owner can read or write is refused,
+// as are a missing or empty file and a token that cannot go in a header. No error carries
+// the token.
+func TestReadTokenFileRefuses(t *testing.T) {
+	const secret = "s3cret.token-value"
+	cases := []struct {
+		name string
+		path string
+		want string
+	}{
+		{"world-readable", writeTokenFile(t, secret, 0o644), "0600 or stricter"},
+		{"group-readable", writeTokenFile(t, secret, 0o640), "0600 or stricter"},
+		{"group-writable", writeTokenFile(t, secret, 0o620), "0600 or stricter"},
+		{"other-writable", writeTokenFile(t, secret, 0o602), "0600 or stricter"},
+		{"missing", filepath.Join(t.TempDir(), "absent"), "no such file"},
+		{"empty", writeTokenFile(t, " \n", 0o600), "empty"},
+		{"inner whitespace", writeTokenFile(t, "s3cret token", 0o600), "whitespace or control"},
+		{"directory", t.TempDir(), "not a regular file"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tok, err := ReadTokenFile(tc.path)
+			if err == nil {
+				t.Fatalf("ReadTokenFile accepted it (token %d bytes)", len(tok))
+			}
+			if !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), tc.path) {
+				t.Errorf("err = %q, want it to name the path and say %q", err, tc.want)
+			}
+			if strings.Contains(err.Error(), "s3cret") {
+				t.Errorf("err carries the token: %q", err)
+			}
+		})
+	}
+	// 0400 is stricter than 0600 and is accepted.
+	if _, err := ReadTokenFile(writeTokenFile(t, secret, 0o400)); err != nil {
+		t.Errorf("0400 refused: %v", err)
+	}
+}
+
+// fakeInfo is an os.FileInfo for the owner check, which a test cannot exercise with a real
+// file without chown privileges.
+type fakeInfo struct {
+	mode os.FileMode
+	uid  uint32
+}
+
+func (f fakeInfo) Name() string       { return "otel-token" }
+func (f fakeInfo) Size() int64        { return 1 }
+func (f fakeInfo) Mode() os.FileMode  { return f.mode }
+func (f fakeInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeInfo) IsDir() bool        { return false }
+func (f fakeInfo) Sys() any           { return &syscall.Stat_t{Uid: f.uid} }
+
+func TestCheckTokenFileOwner(t *testing.T) {
+	const daemon = 501
+	cases := []struct {
+		uid  uint32
+		ok   bool
+		name string
+	}{
+		{daemon, true, "daemon's uid"},
+		{0, true, "root"},
+		{1000, false, "another user"},
+	}
+	for _, tc := range cases {
+		err := checkTokenFileInfo(fakeInfo{mode: 0o600, uid: tc.uid}, daemon)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s (uid %d): err = %v, want ok=%v", tc.name, tc.uid, err, tc.ok)
+		}
 	}
 }
