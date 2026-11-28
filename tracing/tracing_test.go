@@ -351,18 +351,44 @@ func (f fakeInfo) Sys() any           { return &syscall.Stat_t{Uid: f.uid} }
 func TestCheckTokenFileOwner(t *testing.T) {
 	const daemon = 501
 	cases := []struct {
-		uid  uint32
-		ok   bool
-		name string
+		owner int // the uid the file must be owned by
+		uid   uint32
+		ok    bool
+		name  string
 	}{
-		{daemon, true, "daemon's uid"},
-		{0, true, "root"},
-		{1000, false, "another user"},
+		// A process that can become root reads as root, so only root may own the credential.
+		{0, 0, true, "privileged: root-owned"},
+		{0, daemon, false, "privileged: owned by the daemon's uid"},
+		{0, 1000, false, "privileged: owned by another user"},
+		// A process that cannot become root reads as itself, so only it may own the credential.
+		{daemon, daemon, true, "unprivileged: owned by its own uid"},
+		{daemon, 0, false, "unprivileged: root-owned"},
+		{daemon, 1000, false, "unprivileged: owned by another user"},
 	}
 	for _, tc := range cases {
-		err := checkTokenFileInfo(fakeInfo{mode: 0o600, uid: tc.uid}, daemon)
+		err := checkTokenFileInfo(fakeInfo{mode: 0o600, uid: tc.uid}, tc.owner)
 		if (err == nil) != tc.ok {
 			t.Errorf("%s (uid %d): err = %v, want ok=%v", tc.name, tc.uid, err, tc.ok)
+		}
+	}
+}
+
+// The owner a credential needs follows who can read it: root for any process that can become
+// root -- including the condor_master case, real uid 0 with the effective uid lowered -- and
+// the process itself only when it cannot become root at all.
+func TestRequiredOwner(t *testing.T) {
+	cases := []struct {
+		ruid, euid, want int
+		name             string
+	}{
+		{0, 0, 0, "running as root"},
+		{0, 1000, 0, "under condor_master: real root, effective condor"},
+		{1000, 0, 0, "effective root"},
+		{1000, 1000, 1000, "unprivileged process"},
+	}
+	for _, tc := range cases {
+		if got := requiredOwner(tc.ruid, tc.euid); got != tc.want {
+			t.Errorf("%s: requiredOwner(%d, %d) = %d, want %d", tc.name, tc.ruid, tc.euid, got, tc.want)
 		}
 	}
 }
