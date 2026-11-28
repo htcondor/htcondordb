@@ -1,6 +1,7 @@
 package federate
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,7 +40,7 @@ func metricsArchive(t *testing.T, cat *db.Catalog) *db.ArchiveTable {
 
 func newMetricsSink(t *testing.T, a *db.ArchiveTable, schedd string, store replicate.CursorStore, m *Metrics) *archiveSink {
 	t.Helper()
-	s, err := newArchiveSink(a, TableJobMetrics, schedd, store, m, discard, nil, nil)
+	s, err := newArchiveSink(context.Background(), a, TableJobMetrics, schedd, store, m, discard, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

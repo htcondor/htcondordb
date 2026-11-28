@@ -1,6 +1,7 @@
 package federate
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -104,13 +105,26 @@ type archiveSink struct {
 	floor   float64
 	floorOK bool
 
+	// ctx is the runner's: cancelled when the runner stops, which is how the hub stops. The
+	// catch-up's dedup queries check it, because one Apply can run for minutes -- an identity
+	// set of millions of rows, or a probe that plans across every segment -- and the hub's wind
+	// down waits for the runner before the store can close.
+	ctx context.Context
+	// cancelEvery is how many rows a dedup query reads between checks of ctx. A seam: a test
+	// checks at every row.
+	cancelEvery int
+
 	mu  sync.Mutex
 	cur []byte
 }
 
 var _ cedarsync.UndecodableSink = (*archiveSink)(nil)
 
-func newArchiveSink(arch *db.ArchiveTable, table, schedd string, store replicate.CursorStore, m *Metrics, log *slog.Logger, onReset func(), budget *identityBudget) (*archiveSink, error) {
+// dedupCancelEvery is cancelEvery's default: often enough that a stop waits for a few thousand
+// rows at most, rarely enough that the check costs nothing next to the rows.
+const dedupCancelEvery = 4096
+
+func newArchiveSink(ctx context.Context, arch *db.ArchiveTable, table, schedd string, store replicate.CursorStore, m *Metrics, log *slog.Logger, onReset func(), budget *identityBudget) (*archiveSink, error) {
 	cur, err := store.Load()
 	if err != nil {
 		return nil, err
@@ -120,7 +134,7 @@ func newArchiveSink(arch *db.ArchiveTable, table, schedd string, store replicate
 	}
 	s := &archiveSink{arch: arch, table: table, schedd: schedd, store: store, metrics: m, log: log, onReset: onReset,
 		syncData: archiveSync(arch), cur: cur, batchLimit: catchupBatchBytes, budget: budget,
-		identityChunk: identityReserveChunk}
+		identityChunk: identityReserveChunk, ctx: ctx, cancelEvery: dedupCancelEvery}
 	s.startCatchup() // a sink starts in catch-up, as after BeginSession
 	return s, nil
 }
@@ -502,6 +516,9 @@ func (s *archiveSink) countHeld(id recordIdentity) (int, error) {
 }
 
 func (s *archiveSink) countMatching(constraint string) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
 	seq, err := s.arch.Query(constraint)
 	if err != nil {
 		return 0, err
@@ -509,6 +526,11 @@ func (s *archiveSink) countMatching(constraint string) (int, error) {
 	n := 0
 	for range seq {
 		n++
+		if n%s.cancelEvery == 0 {
+			if err := s.ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
 	}
 	return n, nil
 }
@@ -527,6 +549,9 @@ func (s *archiveSink) countMatching(constraint string) (int, error) {
 // s.remaining goes back to what it was, and the replay returns to one query per record for this
 // catch-up -- rather than grown until the daemon is killed.
 func (s *archiveSink) loadIdentities() error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 	seq, err := s.arch.QueryProject(scheddConstraint(s.schedd), identityAttrs(s.table))
 	if err != nil {
 		return err
@@ -534,7 +559,16 @@ func (s *archiveSink) loadIdentities() error {
 	met := s.remaining
 	loaded := make(map[[16]byte]int, len(met))
 	s.remaining = loaded
+	rows := 0
 	for vals := range seq {
+		if rows++; rows%s.cancelEvery == 0 {
+			if err := s.ctx.Err(); err != nil {
+				// Stopping: put back what the replay had, as the budget give-up below does.
+				s.releaseIdentities()
+				s.remaining = met
+				return err
+			}
+		}
 		id, ok := identityFromValues(s.table, vals)
 		if !ok {
 			continue

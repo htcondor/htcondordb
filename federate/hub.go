@@ -570,13 +570,15 @@ func (h *Hub) startRunner(s *source, table string) error {
 		h.resetTimes[key] = h.now()
 		h.resetMu.Unlock()
 	}
+	ctx, cancel := context.WithCancel(h.runCtx)
 	var sink replicate.Sink
 	if isArchiveTable(table) {
-		sink, err = newArchiveSink(h.ht.archives[table], table, schedd, store, h.metrics, h.log, onReset, h.identities)
+		sink, err = newArchiveSink(ctx, h.ht.archives[table], table, schedd, store, h.metrics, h.log, onReset, h.identities)
 	} else {
 		sink, err = newTableSink(h.ht.mutable[table], table, schedd, store, h.metrics, h.now, onReset)
 	}
 	if err != nil {
+		cancel()
 		return err
 	}
 	ccfg := cedarsync.Config{Source: table, Src: schedd, FlushInterval: h.cfg.FlushInterval}
@@ -585,9 +587,9 @@ func (h *Hub) startRunner(s *source, table string) error {
 	}
 	r, err := cedarsync.NewRunner(h.cfg.Dial(s.spokeAddress), ccfg, sink, h.log)
 	if err != nil {
+		cancel()
 		return err
 	}
-	ctx, cancel := context.WithCancel(h.runCtx)
 	rh := &runnerHandle{runner: r, address: s.spokeAddress, cancel: cancel, done: make(chan struct{})}
 	s.runners[table] = rh
 	go func() {

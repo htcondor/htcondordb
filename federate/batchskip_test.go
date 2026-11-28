@@ -1,6 +1,7 @@
 package federate
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"runtime"
@@ -159,7 +160,7 @@ func TestBoundaryBatchStillCountsRepeatedIdentities(t *testing.T) {
 	t.Cleanup(func() { _ = cat.Close() })
 	ep := hubArchive(t, cat, TableEpochHistory)
 	m := NewMetrics()
-	s, err := newArchiveSink(ep, TableEpochHistory, "ap1", &replicate.MemCursorStore{}, m, discard, nil, nil)
+	s, err := newArchiveSink(context.Background(), ep, TableEpochHistory, "ap1", &replicate.MemCursorStore{}, m, discard, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
