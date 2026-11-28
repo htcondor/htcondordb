@@ -1,6 +1,7 @@
 package federate
 
 import (
+	"context"
 	"testing"
 
 	"github.com/PelicanPlatform/classad/db/replicate"
@@ -37,7 +38,7 @@ func TestIdentityBudgetIsSharedAcrossSinks(t *testing.T) {
 	// Built through the constructor with the shared budget, as the hub builds them: a sink that
 	// made its own would pass every assertion below but share nothing in production.
 	mk := func(schedd string) *archiveSink {
-		s, err := newArchiveSink(hist, TableHistory, schedd, &replicate.MemCursorStore{}, NewMetrics(), discard, nil, budget)
+		s, err := newArchiveSink(context.Background(), hist, TableHistory, schedd, &replicate.MemCursorStore{}, NewMetrics(), discard, nil, budget)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -110,7 +111,7 @@ func TestIdentityBudgetReleasedAtEndOfCatchup(t *testing.T) {
 
 	const n = probeBudget + 20
 	budget := newIdentityBudget(n + n/2)
-	s, err := newArchiveSink(hist, TableHistory, "ap1.example.org", &replicate.MemCursorStore{}, NewMetrics(), discard, nil, budget)
+	s, err := newArchiveSink(context.Background(), hist, TableHistory, "ap1.example.org", &replicate.MemCursorStore{}, NewMetrics(), discard, nil, budget)
 	if err != nil {
 		t.Fatal(err)
 	}
