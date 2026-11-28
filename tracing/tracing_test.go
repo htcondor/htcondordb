@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -211,18 +212,37 @@ func TestFinishSpan(t *testing.T) {
 	q := dbrpc.TracedQuery{Table: "history", Rows: 1}
 	q.Scan.SegmentsTotal, q.Scan.SegmentsPruned, q.Scan.SegmentsScanned, q.Scan.SegmentsIndexed = 10, 6, 4, 3
 	q.Scan.RecordsVisited, q.Scan.RecordsReassembled, q.Scan.RecordsColumnDecided, q.Scan.RowsMatched = 100, 7, 90, 1
+	q.Scan.RecordsConjunctRejected, q.Scan.RecordsNarrowMatched, q.Scan.RecordsClosureReassembled = 11, 12, 13
+	q.Scan.SegmentsIndexSkipped, q.Scan.SegmentsUnindexed, q.Scan.IndexCandidates = 14, 15, 16
+	q.Scan.Tier = collections.TierIndex
 	q.Columns.Rows, q.Columns.VectorBlocks, q.Columns.ScopeBlocks, q.Columns.PrunedBlocks, q.Columns.RowWindows = 1, 2, 1, 5, 1
+	q.Columns.ChurnBlocks, q.Columns.EmptyBlocks, q.Columns.PrunedSegs = 21, 22, 23
+	q.Columns.ColumnCells, q.Columns.RecordCells, q.Columns.RecordReads = 24, 25, 26
 	_, a = run(dbrpc.TraceResult{HasQuery: true, Query: q, WriteBlocked: 1500 * time.Microsecond})
 	for k, want := range map[attribute.Key]int64{
 		"dbrpc.scan.segments_total": 10, "dbrpc.scan.segments_pruned": 6, "dbrpc.scan.segments_scanned": 4,
 		"dbrpc.scan.segments_indexed": 3, "dbrpc.scan.records_visited": 100, "dbrpc.scan.records_reassembled": 7,
 		"dbrpc.scan.records_column_decided": 90, "dbrpc.scan.rows_matched": 1,
+		"dbrpc.scan.records_conjunct_rejected": 11, "dbrpc.scan.records_narrow_matched": 12,
+		"dbrpc.scan.records_closure_reassembled": 13, "dbrpc.scan.segments_index_skipped": 14,
+		"dbrpc.scan.segments_unindexed": 15, "dbrpc.scan.index_candidates": 16,
 		"dbrpc.columns.vector_blocks": 2, "dbrpc.columns.scope_blocks": 1, "dbrpc.columns.pruned_blocks": 5,
-		"dbrpc.columns.row_windows": 1,
+		"dbrpc.columns.row_windows": 1, "dbrpc.columns.churn_blocks": 21, "dbrpc.columns.empty_blocks": 22,
+		"dbrpc.columns.pruned_segments": 23, "dbrpc.columns.column_cells": 24, "dbrpc.columns.record_cells": 25,
+		"dbrpc.columns.record_reads": 26,
 	} {
 		if got, ok := a[k]; !ok || got.AsInt64() != want {
 			t.Errorf("%s = %v (present %v), want %d", k, got.AsInterface(), ok, want)
 		}
+	}
+	if got := a["dbrpc.scan.tier"].AsString(); got != collections.TierIndex.String() {
+		t.Errorf("dbrpc.scan.tier = %q, want %q", got, collections.TierIndex.String())
+	}
+	// An unreported tier is left out rather than reported as "unreported".
+	q.Scan.Tier = collections.TierUnreported
+	_, a2 := run(dbrpc.TraceResult{HasQuery: true, Query: q})
+	if v, ok := a2["dbrpc.scan.tier"]; ok {
+		t.Errorf("unreported tier reported as %v", v.AsInterface())
 	}
 	if got := a["dbrpc.write_blocked_ms"].AsFloat64(); got != 1.5 {
 		t.Errorf("dbrpc.write_blocked_ms = %v, want 1.5", got)

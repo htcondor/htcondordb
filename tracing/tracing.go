@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -208,7 +209,7 @@ func finishSpan(span trace.Span, res dbrpc.TraceResult) {
 	case dbrpc.TraceError, dbrpc.TraceBadRequest:
 		span.SetStatus(codes.Error, status)
 	}
-	attrs := make([]attribute.KeyValue, 0, 20)
+	attrs := make([]attribute.KeyValue, 0, 34)
 	attrs = append(attrs,
 		attribute.String("dbrpc.status", status),
 		attribute.Int("dbrpc.response.frames", res.Frames),
@@ -233,7 +234,22 @@ func finishSpan(span trace.Span, res dbrpc.TraceResult) {
 				attribute.Int("dbrpc.scan.records_reassembled", sc.RecordsReassembled),
 				attribute.Int("dbrpc.scan.records_column_decided", sc.RecordsColumnDecided),
 				attribute.Int("dbrpc.scan.rows_matched", sc.RowsMatched),
+				// Why records were or were not reassembled: decided by one conjunct
+				// from the columns, matched on a narrowed record, or rebuilt only
+				// because the projection reaches outside itself (closure).
+				attribute.Int("dbrpc.scan.records_conjunct_rejected", sc.RecordsConjunctRejected),
+				attribute.Int("dbrpc.scan.records_narrow_matched", sc.RecordsNarrowMatched),
+				attribute.Int("dbrpc.scan.records_closure_reassembled", sc.RecordsClosureReassembled),
+				// How the index probe went: segments answered from postings (above),
+				// proved empty by their index, or walked because no index covered them.
+				attribute.Int("dbrpc.scan.segments_index_skipped", sc.SegmentsIndexSkipped),
+				attribute.Int("dbrpc.scan.segments_unindexed", sc.SegmentsUnindexed),
+				attribute.Int("dbrpc.scan.index_candidates", sc.IndexCandidates),
 			)
+			// The strategy that answered, where the read path reports one.
+			if sc.Tier != collections.TierUnreported {
+				attrs = append(attrs, attribute.String("dbrpc.scan.tier", sc.Tier.String()))
+			}
 		}
 		if cs := q.Columns; cs.Rows > 0 {
 			attrs = append(attrs,
@@ -241,6 +257,14 @@ func finishSpan(span trace.Span, res dbrpc.TraceResult) {
 				attribute.Int("dbrpc.columns.scope_blocks", cs.ScopeBlocks),
 				attribute.Int("dbrpc.columns.pruned_blocks", cs.PrunedBlocks),
 				attribute.Int("dbrpc.columns.row_windows", cs.RowWindows),
+				attribute.Int("dbrpc.columns.churn_blocks", cs.ChurnBlocks),
+				attribute.Int("dbrpc.columns.empty_blocks", cs.EmptyBlocks),
+				attribute.Int("dbrpc.columns.pruned_segments", cs.PrunedSegs),
+				// Where the cells came from: the blocks' columns, or the records'
+				// own wire form (and how many record reads that took).
+				attribute.Int("dbrpc.columns.column_cells", cs.ColumnCells),
+				attribute.Int("dbrpc.columns.record_cells", cs.RecordCells),
+				attribute.Int("dbrpc.columns.record_reads", cs.RecordReads),
 			)
 		}
 	}
