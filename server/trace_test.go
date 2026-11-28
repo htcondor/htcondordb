@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -101,17 +103,44 @@ func spanAttrs(s sdktrace.ReadOnlySpan) map[attribute.Key]attribute.Value {
 }
 
 // onlySpan runs call under a sampled caller span and returns the one server span it produced.
+// The phase spans a query draws under it (see tracing.phaseSpans) are its children, ended
+// before it, and are not counted.
 func onlySpan(t *testing.T, rec *tracetest.SpanRecorder, call func(ctx context.Context) error) sdktrace.ReadOnlySpan {
+	t.Helper()
+	s, _ := serverSpan(t, rec, call)
+	return s
+}
+
+// serverSpan is onlySpan that also returns the server span's children.
+func serverSpan(t *testing.T, rec *tracetest.SpanRecorder, call func(ctx context.Context) error) (sdktrace.ReadOnlySpan, []sdktrace.ReadOnlySpan) {
 	t.Helper()
 	before := len(rec.Ended())
 	ctx, cancel := context.WithTimeout(callerContext(trace.FlagsSampled), 10*time.Second)
 	defer cancel()
 	_ = call(ctx)
-	ended := waitEnded(t, rec, before+1)
-	if len(ended) != before+1 {
-		t.Fatalf("ended spans = %d, want %d", len(ended), before+1)
+	servers := func() (out []sdktrace.ReadOnlySpan) {
+		for _, s := range rec.Ended()[before:] {
+			if s.SpanKind() == trace.SpanKindServer {
+				out = append(out, s)
+			}
+		}
+		return out
 	}
-	return ended[before]
+	deadline := time.Now().Add(5 * time.Second)
+	for len(servers()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := servers()
+	if len(got) != 1 {
+		t.Fatalf("ended server spans = %d, want 1", len(got))
+	}
+	var children []sdktrace.ReadOnlySpan
+	for _, s := range rec.Ended()[before:] {
+		if s.Parent().SpanID() == got[0].SpanContext().SpanID() {
+			children = append(children, s)
+		}
+	}
+	return got[0], children
 }
 
 func wantInt(t *testing.T, a map[attribute.Key]attribute.Value, key attribute.Key, want int64) {
@@ -354,6 +383,56 @@ func TestTraceTrusted(t *testing.T) {
 	for _, tc := range cases {
 		if got := traceTrusted(tc.user, tc.trusted); got != tc.want {
 			t.Errorf("traceTrusted(%q, %q) = %v, want %v", tc.user, tc.trusted, got, tc.want)
+		}
+	}
+}
+
+// TestTraceRequestQueryPhases: a traced query reports where its time went. The phases arrive as
+// span attributes, and the sequential ones that ran in one stretch as child spans inside the
+// server span's interval; no interleaved phase is ever drawn as a span.
+func TestTraceRequestQueryPhases(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	svc := newTracedService(t, rec)
+	if _, err := svc.Catalog().CreateTable("jobs"); err != nil {
+		t.Fatal(err)
+	}
+	w := dialTraced(t, svc, LevelWrite)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for i := range 200 {
+		if err := putAd(ctx, w, "jobs", fmt.Sprintf("%d.0", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c := dialTraced(t, svc, LevelRead)
+	s, children := serverSpan(t, rec, func(ctx context.Context) error {
+		_, err := c.QueryRawProject(ctx, "jobs", `Owner == "alice"`, []string{"Owner"}, 0)
+		return err
+	})
+	a := spanAttrs(s)
+	for _, k := range []attribute.Key{"dbrpc.phase.parse_ms", "dbrpc.phase.plan_ms", "dbrpc.phase.snapshot_ms",
+		"dbrpc.phase.records_ms", "dbrpc.phase.write_ms", "dbrpc.phase.unaccounted_ms", "dbrpc.query.duration_ms"} {
+		if v, ok := a[k]; !ok || v.Type() != attribute.FLOAT64 {
+			t.Errorf("%s = %v (present %v), want a float", k, v.AsInterface(), ok)
+		}
+	}
+	if w, p := a["dbrpc.write_blocked_ms"].AsFloat64(), a["dbrpc.phase.write_ms"].AsFloat64(); w != p {
+		t.Errorf("write_blocked_ms %v != phase.write_ms %v", w, p)
+	}
+	sequential := map[string]bool{}
+	for p := range collections.NumPhases {
+		if p.Sequential() {
+			sequential["dbrpc.phase."+p.Name()] = true
+		}
+	}
+	for _, ch := range children {
+		if !sequential[ch.Name()] {
+			t.Errorf("child span %q is not a sequential phase", ch.Name())
+		}
+		if ch.StartTime().Before(s.StartTime()) || ch.EndTime().After(s.EndTime()) {
+			t.Errorf("child span %q [%v, %v] outside the server span [%v, %v]",
+				ch.Name(), ch.StartTime(), ch.EndTime(), s.StartTime(), s.EndTime())
 		}
 	}
 }
