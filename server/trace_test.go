@@ -21,8 +21,11 @@ var (
 	callerSpan  = trace.SpanID{0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7}
 )
 
-// newTracedService builds a service whose connections record traced requests into rec,
-// through the same tracing.Hook and sampler the daemon installs.
+// trustedPeer is the identity newTracedService trusts; dialTraced connects as it.
+const trustedPeer = "apiserver@example.org"
+
+// newTracedService builds a service whose connections from trustedPeer record traced
+// requests into rec, through the same tracing.Hook and sampler the daemon installs.
 func newTracedService(t *testing.T, rec *tracetest.SpanRecorder) *Service {
 	t.Helper()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec), sdktrace.WithSampler(tracing.Sampler()))
@@ -31,6 +34,7 @@ func newTracedService(t *testing.T, rec *tracetest.SpanRecorder) *Service {
 		Authorize:          func(_, _, _ string) bool { return true },
 		DisableMaintenance: true,
 		TraceRequest:       tracing.Hook(tp),
+		TraceTrustedPeers:  []string{"other@example.org", trustedPeer},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -39,13 +43,22 @@ func newTracedService(t *testing.T, rec *tracetest.SpanRecorder) *Service {
 	return svc
 }
 
-// dialTraced serves one in-memory connection with the options handleSession builds, and
-// returns a client that knows the server's advertisement (so it may send a trace context)
-// and forwards the OpenTelemetry span context of each call's ctx.
+// dialTraced connects as trustedPeer; see dialTracedAs.
 func dialTraced(t *testing.T, svc *Service, level Level) *dbrpc.Client {
 	t.Helper()
+	return dialTracedAs(t, svc, level, trustedPeer)
+}
+
+// dialTracedAs serves one in-memory connection with the options handleSession builds for a
+// peer authorized as user, and returns a client that knows the server's advertisement (so
+// it may send a trace context) and forwards the OpenTelemetry span context of each call's ctx.
+func dialTracedAs(t *testing.T, svc *Service, level Level, user string) *dbrpc.Client {
+	t.Helper()
+	opts := svc.ServeOptions(level, "")
+	opts.Peer = user
+	opts.TraceRequest = svc.traceHookFor(user)
 	cp, sp := net.Pipe()
-	go func() { _ = svc.RPC().ServeConnOpts(dbrpc.NewStreamConn(sp), svc.ServeOptions(level, "")) }()
+	go func() { _ = svc.RPC().ServeConnOpts(dbrpc.NewStreamConn(sp), opts) }()
 	c := dbrpc.NewClient(dbrpc.NewStreamConn(cp),
 		dbrpc.WithPeerSessionAttrs(svc.RPC().SessionAttrs()),
 		dbrpc.WithTraceContext(func(ctx context.Context) (dbrpc.TraceContext, bool) {
@@ -263,7 +276,7 @@ func TestTraceRequestUnsampledCallerRecordsNothing(t *testing.T) {
 	}
 
 	// The hook itself declines an unsampled context that a non-dbrpc client might send.
-	hook := svc.ServeOptions(LevelRead, "").TraceRequest
+	hook := svc.traceHookFor(trustedPeer)
 	if end := hook(context.Background(), dbrpc.TracedRequest{
 		Op:    "ListTables",
 		Trace: dbrpc.TraceContext{TraceID: callerTrace, SpanID: callerSpan},
@@ -273,12 +286,74 @@ func TestTraceRequestUnsampledCallerRecordsNothing(t *testing.T) {
 }
 
 // TestTraceRequestOffByDefault: a service configured without tracing serves connections
-// with no TraceRequest hook, so dbrpc skips it entirely.
+// with no TraceRequest hook, so dbrpc skips it entirely -- even for a listed peer.
 func TestTraceRequestOffByDefault(t *testing.T) {
 	svc := newGateService(t)
+	svc.tracePeers = []string{trustedPeer}
 	for _, level := range []Level{LevelRead, LevelWrite, LevelDaemon} {
 		if svc.ServeOptions(level, "").TraceRequest != nil {
 			t.Errorf("%s: TraceRequest set with tracing off", level)
+		}
+	}
+	if svc.traceHookFor(trustedPeer) != nil {
+		t.Error("trusted peer got a hook with tracing off")
+	}
+}
+
+// TestTraceRequestUntrustedPeerRecordsNothing: a peer not in TraceTrustedPeers that sends a
+// sampled trace context gets no span, while a trusted peer's identical call gets one. This
+// is what stops a user from having spans of their choosing recorded and exported.
+func TestTraceRequestUntrustedPeerRecordsNothing(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	svc := newTracedService(t, rec)
+	ctx, cancel := context.WithTimeout(callerContext(trace.FlagsSampled), 10*time.Second)
+	defer cancel()
+
+	for _, user := range []string{"alice@example.org", "unauthenticated@unmapped", ""} {
+		c := dialTracedAs(t, svc, LevelDaemon, user)
+		if _, err := c.Tables(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The hook runs before the reply, so a span for any call above is already started.
+	if n := len(rec.Started()); n != 0 {
+		t.Fatalf("untrusted peers started %d spans, want 0", n)
+	}
+
+	if _, err := dialTraced(t, svc, LevelRead).Tables(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(rec.Started()); n != 1 {
+		t.Fatalf("trusted peer started %d spans, want 1", n)
+	}
+}
+
+// TestTraceTrusted is the trusted-peer decision: the user part exactly, the domain
+// case-insensitively, no wildcards, and an empty list trusts nobody.
+func TestTraceTrusted(t *testing.T) {
+	list := []string{"apiserver@example.org", "condor@Pool.Example.ORG"}
+	cases := []struct {
+		user    string
+		trusted []string
+		want    bool
+	}{
+		{"apiserver@example.org", list, true},
+		{"condor@pool.example.org", list, true}, // domain case is folded
+		{"apiserver@EXAMPLE.ORG", list, true},   // in both directions
+		{"APIServer@example.org", list, false},  // the user part is not
+		{"alice@example.org", list, false},      // not listed
+		{"apiserver@example.org.evil", list, false},
+		{"apiserver", list, false},                // no domain matches only no domain
+		{"unauthenticated@unmapped", list, false}, // an unauthenticated peer
+		{"", list, false},
+		{"apiserver@example.org", nil, false}, // unset trusts nobody
+		{"apiserver@example.org", []string{}, false},
+		{"anyone@example.org", []string{"*@example.org"}, false}, // no wildcards
+		{"", []string{""}, false},
+	}
+	for _, tc := range cases {
+		if got := traceTrusted(tc.user, tc.trusted); got != tc.want {
+			t.Errorf("traceTrusted(%q, %q) = %v, want %v", tc.user, tc.trusted, got, tc.want)
 		}
 	}
 }

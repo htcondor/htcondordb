@@ -52,6 +52,9 @@ type Config struct {
 	// OnError, when set, receives the SDK's errors (a failed export, a full queue) in place
 	// of OpenTelemetry's default handler, which writes to stderr.
 	OnError func(error)
+	// Token, when set, is sent as "Authorization: Bearer <Token>" on every export. Read it
+	// with ReadTokenFile.
+	Token string
 }
 
 // Provider is a running TracerProvider exporting to an OTLP/HTTP collector.
@@ -89,7 +92,11 @@ func Start(ctx context.Context, cfg Config) (*Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	exp, err := otlptracehttp.New(ctx, otlptracehttp.WithEndpointURL(tracesURL))
+	expOpts := []otlptracehttp.Option{otlptracehttp.WithEndpointURL(tracesURL)}
+	if cfg.Token != "" {
+		expOpts = append(expOpts, otlptracehttp.WithHeaders(map[string]string{"Authorization": "Bearer " + cfg.Token}))
+	}
+	exp, err := otlptracehttp.New(ctx, expOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("tracing: OTLP exporter: %w", err)
 	}

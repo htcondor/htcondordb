@@ -35,6 +35,7 @@ import (
 	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	cedarserver "github.com/htcondor/cedar/server"
+	"github.com/htcondor/golang-htcondor/authz"
 
 	"github.com/htcondor/htcondordb/command"
 )
@@ -101,10 +102,14 @@ type Config struct {
 	// Disable it on a daemon where the per-query constraint parse is not wanted.
 	DisableQueryStats bool
 
-	// TraceRequest, when set, is every client connection's dbrpc.ServeOptions.TraceRequest:
-	// it records the requests a caller traced (see package tracing). Nil, the default,
-	// records nothing and costs nothing per request.
+	// TraceRequest, when set, is the dbrpc.ServeOptions.TraceRequest of each connection from
+	// a peer in TraceTrustedPeers: it records the requests that peer traced (see package
+	// tracing). Nil, the default, records nothing and costs nothing per request.
 	TraceRequest func(ctx context.Context, req dbrpc.TracedRequest) func(dbrpc.TraceResult)
+	// TraceTrustedPeers are the authenticated identities whose trace context is honoured.
+	// Any other peer's sampled requests are served untraced, so a user cannot make the daemon
+	// record and export spans for requests of their own choosing. Empty honours no peer.
+	TraceTrustedPeers []string
 
 	// QueryStats overrides the aggregation's bounds (shape cap, exemplars kept, the
 	// minimum duration recorded). Ignored when DisableQueryStats is set; the zero value
@@ -237,6 +242,7 @@ type Service struct {
 	forceReadOn  bool
 	logQueries   bool
 	traceRequest func(context.Context, dbrpc.TracedRequest) func(dbrpc.TraceResult) // Config.TraceRequest
+	tracePeers   []string                                                           // Config.TraceTrustedPeers
 	// maintainOpts is the resolved maintenance configuration the background loop was
 	// started with (zero when maintenance is disabled).
 	maintainOpts      db.MaintainOptions
@@ -326,6 +332,7 @@ func New(cfg Config) (*Service, error) {
 		forceReadOn:       cfg.ForceReadOnly,
 		logQueries:        cfg.LogQueries,
 		traceRequest:      cfg.TraceRequest,
+		tracePeers:        cfg.TraceTrustedPeers,
 		log:               log,
 		owners:            NewTableOwners(),
 		onClosePhaseStart: cfg.OnClosePhaseStart,
@@ -464,6 +471,7 @@ func (s *Service) handleSession(ctx context.Context, c *cedarserver.Conn) error 
 	// slow-query exemplar report as the user who ran the expensive query. Authorization
 	// is already decided by level.
 	opts.Peer = peerUser(c)
+	opts.TraceRequest = s.traceHookFor(c.AuthorizationUser())
 	if hook := s.queryLogHook(peerUser(c), c.RemoteAddr); hook != nil {
 		opts.QueryLog = hook
 	}
@@ -533,7 +541,7 @@ func (s *Service) queryLogHook(user, remote string) func(dbrpc.QueryLog) {
 }
 
 // ServeOptions builds the dbrpc options for one client connection: its access level, the
-// daemon-wide read-only override, the per-table write gate, and the trace hook. sessionID is the CEDAR session the
+// daemon-wide read-only override, and the per-table write gate. sessionID is the CEDAR session the
 // connection runs on; it only matters for a session granted to an out-of-process owner
 // (TableOwners.GrantSession).
 //
@@ -547,8 +555,39 @@ func (s *Service) ServeOptions(level Level, sessionID string) dbrpc.ServeOptions
 	}
 	owners := s.owners
 	opts.TableWritable = func(table string) bool { return owners.Writable(table, sessionID) }
-	opts.TraceRequest = s.traceRequest
 	return opts
+}
+
+// traceHookFor is the TraceRequest hook for a connection authorized as user: the service's
+// hook when tracing is on and user is a trusted peer, else nil, which dbrpc skips entirely.
+//
+// user is the identity the connection was authorized as (Conn.AuthorizationUser), the same
+// one effectiveLevel decides access by, so a session that did not authenticate is
+// "unauthenticated@unmapped" whatever user its record names.
+func (s *Service) traceHookFor(user string) func(context.Context, dbrpc.TracedRequest) func(dbrpc.TraceResult) {
+	if s.traceRequest == nil || !traceTrusted(user, s.tracePeers) {
+		return nil
+	}
+	return s.traceRequest
+}
+
+// traceTrusted reports whether user is one of the trusted identities.
+//
+// Each entry is compared as HTCondor compares two fully-qualified users (is_same_user with
+// COMPARE_DOMAIN_FULL, authz.SameUser): the user part exactly, the domain case-insensitively,
+// because HTCondor reports a peer's domain in lower case whatever case the configuration
+// spells it in. No wildcards: the list names the few services allowed to have their traces
+// recorded, and a pattern that also matched a user's identity would undo the point of it.
+func traceTrusted(user string, trusted []string) bool {
+	if user == "" {
+		return false
+	}
+	for _, t := range trusted {
+		if authz.SameUser(user, t) {
+			return true
+		}
+	}
+	return false
 }
 
 // serveOptionsFor maps an access level to the dbrpc serving options.
