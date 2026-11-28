@@ -18,10 +18,16 @@ const maxTokenBytes = 64 << 10
 // read_secure_file applies to a credential (SECURE_FILE_VERIFY_OWNER | _ACCESS):
 //
 //   - no permission bits for group or other (mode 0600 or stricter);
-//   - owned by the uid that read it. The file is opened as the daemon's own uid first and
-//     re-opened as root only if that is refused, as golang-htcondor reads every credential
-//     (droppriv.OpenMaybeAsRoot), so the reader is the daemon's uid or root and those are the
-//     owners accepted. Anyone else owning the file could change its mode or contents.
+//   - owned by the uid that read it.
+//
+// A credential is read as root, and only as root, whenever the process can become root: under
+// condor_master the daemon runs with its effective uid lowered and root as its real and saved
+// uid, and droppriv.OpenAsRoot raises the effective uid for the open alone. It never tries the
+// daemon's own uid first. Only a process that cannot become root at all (an unprivileged
+// container, a developer running the binary by hand) reads as itself, because there is no other
+// identity to read as. The owner check follows the reader: root when the process can become
+// root, the process's own uid otherwise. A token owned by the daemon's uid on a privileged host
+// is refused -- the daemon itself could rewrite it.
 //
 // The mode and owner are taken from the open descriptor, so a file swapped after the check
 // cannot be read in its place. Surrounding whitespace is trimmed; an empty token, or one with
@@ -29,7 +35,7 @@ const maxTokenBytes = 64 << 10
 //
 // Errors name the path and the problem and never include any of the file's contents.
 func ReadTokenFile(path string) (string, error) {
-	f, err := droppriv.OpenMaybeAsRoot(path)
+	f, err := droppriv.OpenAsRoot(path)
 	if err != nil {
 		return "", fmt.Errorf("token file %s: %w", path, err)
 	}
@@ -38,7 +44,7 @@ func ReadTokenFile(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("token file %s: %w", path, err)
 	}
-	if err := checkTokenFileInfo(fi, os.Geteuid()); err != nil {
+	if err := checkTokenFileInfo(fi, requiredOwner(os.Getuid(), os.Geteuid())); err != nil {
 		return "", fmt.Errorf("token file %s: %w", path, err)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxTokenBytes+1))
@@ -60,9 +66,20 @@ func ReadTokenFile(path string) (string, error) {
 	return tok, nil
 }
 
-// checkTokenFileInfo applies the mode and owner rules of ReadTokenFile to fi for a daemon
-// running as euid.
-func checkTokenFileInfo(fi os.FileInfo, euid int) error {
+// requiredOwner is the uid a credential must be owned by for a process with real uid ruid and
+// effective uid euid: root if the process can become root (either uid is root -- under
+// condor_master the real uid stays 0 while the effective uid is lowered), since OpenAsRoot then
+// reads as root; otherwise the process's own effective uid, the only identity it can read as.
+func requiredOwner(ruid, euid int) int {
+	if ruid == 0 || euid == 0 {
+		return 0
+	}
+	return euid
+}
+
+// checkTokenFileInfo applies the mode and owner rules of ReadTokenFile to fi; owner is the uid
+// the file must be owned by (requiredOwner).
+func checkTokenFileInfo(fi os.FileInfo, owner int) error {
 	if !fi.Mode().IsRegular() {
 		return errors.New("not a regular file")
 	}
@@ -73,8 +90,11 @@ func checkTokenFileInfo(fi os.FileInfo, euid int) error {
 	if !ok {
 		return errors.New("cannot determine the file's owner")
 	}
-	if owner := int(st.Uid); owner != euid && owner != 0 {
-		return fmt.Errorf("owned by uid %d; it must be owned by root or the daemon's uid %d", owner, euid)
+	if got := int(st.Uid); got != owner {
+		if owner == 0 {
+			return fmt.Errorf("owned by uid %d; it must be owned by root, which reads it", got)
+		}
+		return fmt.Errorf("owned by uid %d; it must be owned by uid %d, which reads it", got, owner)
 	}
 	return nil
 }
