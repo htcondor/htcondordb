@@ -412,3 +412,95 @@ func TestRequiredOwner(t *testing.T) {
 		}
 	}
 }
+
+// TestPhaseSpans: a query's phases become span attributes, all of them, in milliseconds; only the
+// sequential ones that ran in one stretch also become child spans, placed at the times they ran.
+// An interleaved phase is never drawn, however long it took.
+func TestPhaseSpans(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec), sdktrace.WithSampler(Sampler()))
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+	hook := Hook(tp)
+
+	start := time.Now().Add(-time.Second)
+	var q dbrpc.TracedQuery
+	q.Table, q.Duration = "history", 100*time.Millisecond
+	p := &q.Phases
+	p.Start = start
+	at := func(ph collections.Phase, from, to time.Duration) { p.Add(ph, start.Add(from), start.Add(to)) }
+	// Plan ran once, in one stretch: drawn. Records is interleaved: never drawn, however long.
+	// Encode is sequential by kind but ran in two stretches with a write between them, so it is
+	// not one bar either.
+	at(collections.PhasePlan, 1*time.Millisecond, 3*time.Millisecond)
+	at(collections.PhaseRecords, 3*time.Millisecond, 40*time.Millisecond)
+	at(collections.PhaseWrite, 40*time.Millisecond, 50*time.Millisecond)
+	at(collections.PhaseRecords, 50*time.Millisecond, 83*time.Millisecond)
+	at(collections.PhaseEncode, 83*time.Millisecond, 85*time.Millisecond)
+	at(collections.PhaseWrite, 85*time.Millisecond, 90*time.Millisecond)
+	at(collections.PhaseEncode, 90*time.Millisecond, 93*time.Millisecond)
+	p.Workers, p.WorkerBusy = 4, 250*time.Millisecond
+
+	end := hook(context.Background(), dbrpc.TracedRequest{
+		Op:    "QueryRawWireRefsStream",
+		Trace: dbrpc.TraceContext{TraceID: [16]byte{1}, SpanID: [8]byte{2}, Flags: 1},
+	})
+	end(dbrpc.TraceResult{HasQuery: true, Query: q})
+
+	ended := rec.Ended()
+	server := ended[len(ended)-1]
+	if server.Name() != "dbrpc.QueryRawWireRefsStream" {
+		t.Fatalf("last span = %q, want the server span", server.Name())
+	}
+	var children []sdktrace.ReadOnlySpan
+	for _, s := range ended[:len(ended)-1] {
+		if s.Parent().SpanID() == server.SpanContext().SpanID() {
+			children = append(children, s)
+		}
+	}
+	if len(children) != 1 || children[0].Name() != "dbrpc.phase.plan" {
+		names := []string{}
+		for _, c := range children {
+			names = append(names, c.Name())
+		}
+		t.Fatalf("child spans = %v, want only dbrpc.phase.plan", names)
+	}
+	if c := children[0]; !c.StartTime().Equal(start.Add(time.Millisecond)) || !c.EndTime().Equal(start.Add(3*time.Millisecond)) {
+		t.Errorf("plan span [%v, %v], want [%v, %v]", c.StartTime(), c.EndTime(), start.Add(time.Millisecond), start.Add(3*time.Millisecond))
+	}
+
+	a := map[attribute.Key]attribute.Value{}
+	for _, kv := range server.Attributes() {
+		a[kv.Key] = kv.Value
+	}
+	for k, want := range map[attribute.Key]float64{
+		"dbrpc.phase.plan_ms": 2, "dbrpc.phase.records_ms": 70, "dbrpc.phase.encode_ms": 5, "dbrpc.phase.write_ms": 15,
+		"dbrpc.query.duration_ms": 100, "dbrpc.phase.unaccounted_ms": 8, "dbrpc.phase.worker_busy_ms": 250,
+	} {
+		if v, ok := a[k]; !ok || v.Type() != attribute.FLOAT64 || v.AsFloat64() != want {
+			t.Errorf("%s = %v (present %v), want %v", k, v.AsInterface(), ok, want)
+		}
+	}
+	if v := a["dbrpc.phase.workers"]; v.AsInt64() != 4 {
+		t.Errorf("dbrpc.phase.workers = %v, want 4", v.AsInterface())
+	}
+	if _, ok := a["dbrpc.phase.parse_ms"]; ok {
+		t.Error("a phase that took no time is reported")
+	}
+
+	// A query whose phases were not measured reports none of them, and draws nothing.
+	before := len(rec.Ended())
+	end = hook(context.Background(), dbrpc.TracedRequest{
+		Op:    "Query",
+		Trace: dbrpc.TraceContext{TraceID: [16]byte{1}, SpanID: [8]byte{2}, Flags: 1},
+	})
+	end(dbrpc.TraceResult{HasQuery: true, Query: dbrpc.TracedQuery{Table: "jobs", Duration: time.Millisecond}})
+	ended = rec.Ended()
+	if len(ended) != before+1 {
+		t.Fatalf("%d spans for an unmeasured query, want only the server span", len(ended)-before)
+	}
+	for _, kv := range ended[len(ended)-1].Attributes() {
+		if strings.HasPrefix(string(kv.Key), "dbrpc.phase.") {
+			t.Errorf("unmeasured query reports %s", kv.Key)
+		}
+	}
+}

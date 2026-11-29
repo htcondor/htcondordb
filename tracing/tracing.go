@@ -6,8 +6,9 @@
 // a caller chose to trace. The sampler is ParentBased(NeverSample) to keep it that way.
 //
 // A span carries the operation, its outcome and response size, and for a query the table,
-// row counts and scan counters. It never carries the constraint, which can name private
-// attributes and their values, or the peer identity: spans are exported off the host.
+// row counts, scan counters and where the query's time went (its phases). It never carries the
+// constraint, which can name private attributes and their values, or the peer identity: spans
+// are exported off the host.
 package tracing
 
 import (
@@ -187,8 +188,91 @@ func Hook(tp trace.TracerProvider) func(context.Context, dbrpc.TracedRequest) fu
 			Remote:     true,
 		})
 		_, span := tracer.Start(trace.ContextWithRemoteSpanContext(ctx, parent), op.name, op.opts...)
-		return func(res dbrpc.TraceResult) { finishSpan(span, res) }
+		return func(res dbrpc.TraceResult) {
+			if res.HasQuery {
+				phaseSpans(tracer, span, &res.Query.Phases)
+			}
+			finishSpan(span, res)
+		}
 	}
+}
+
+// phaseAttrKeys are the span attributes of the query phases, dbrpc.phase.<name>_ms.
+//
+// Milliseconds as a float, the unit dbrpc.write_blocked_ms already uses on the same span, so the
+// two can be read side by side (write_blocked_ms equals phase.write_ms) and a dashboard needs one
+// conversion, not two. A float64 of milliseconds carries nanoseconds exactly up to days, so
+// nothing is lost against an integer of nanoseconds.
+var phaseAttrKeys = func() (keys [collections.NumPhases]attribute.Key) {
+	for p := range collections.NumPhases {
+		keys[p] = attribute.Key("dbrpc.phase." + p.Name() + "_ms")
+	}
+	return keys
+}()
+
+// phaseSpanNames are the names of the child spans drawn for sequential phases, dbrpc.phase.<name>.
+var phaseSpanNames = func() (names [collections.NumPhases]string) {
+	for p := range collections.NumPhases {
+		names[p] = "dbrpc.phase." + p.Name()
+	}
+	return names
+}()
+
+func millis(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
+
+// phaseSpans draws the query's sequential phases as child spans of span, at the times they ran.
+//
+// Only a phase that is sequential by kind (collections.Phase.Sequential: planning, the declined
+// aggregate strategies, encoding a finished answer) AND ran in one unbroken stretch this time
+// (QueryPhases.Contiguous) is drawn. Everything else -- the record walk, snapshots, index probes,
+// waiting on workers or the connection -- is a sum over many short stretches interleaved with each
+// other, and drawing it as one bar would show a waterfall that never happened. Those are span
+// attributes (see phaseAttrs), with the sequential ones repeated there so the attributes alone add
+// up.
+//
+// The times come from the phases' own offsets from the handler's start, so a child is placed
+// where the server spent it rather than where this hook happened to run.
+func phaseSpans(tracer trace.Tracer, span trace.Span, p *collections.QueryPhases) {
+	if !span.IsRecording() || p.Accounted() == 0 {
+		return
+	}
+	ctx := trace.ContextWithSpan(context.Background(), span)
+	for ph := range collections.NumPhases {
+		if !ph.Sequential() || !p.Contiguous(ph) {
+			continue
+		}
+		start := p.Start.Add(p.First[ph])
+		_, child := tracer.Start(ctx, phaseSpanNames[ph],
+			trace.WithTimestamp(start), trace.WithSpanKind(trace.SpanKindInternal))
+		child.End(trace.WithTimestamp(start.Add(p.Dur[ph])))
+	}
+}
+
+// phaseAttrs appends the query's phases to attrs: every phase that took time, the time no phase
+// claimed, and the parallel workers' summed time, which runs beside the query's wall time and is
+// not part of it. Nothing is appended for a query whose phases were not measured.
+func phaseAttrs(attrs []attribute.KeyValue, q *dbrpc.TracedQuery) []attribute.KeyValue {
+	p := &q.Phases
+	acc := p.Accounted()
+	if acc == 0 {
+		return attrs
+	}
+	for ph := range collections.NumPhases {
+		if d := p.Dur[ph]; d > 0 {
+			attrs = append(attrs, attribute.Float64(string(phaseAttrKeys[ph]), millis(d)))
+		}
+	}
+	attrs = append(attrs,
+		attribute.Float64("dbrpc.query.duration_ms", millis(q.Duration)),
+		attribute.Float64("dbrpc.phase.unaccounted_ms", millis(max(q.Duration-acc, 0))),
+	)
+	if p.Workers > 0 {
+		attrs = append(attrs,
+			attribute.Int("dbrpc.phase.workers", p.Workers),
+			attribute.Float64("dbrpc.phase.worker_busy_ms", millis(p.WorkerBusy)),
+		)
+	}
+	return attrs
 }
 
 // finishSpan records what the request did on span and ends it.
@@ -209,7 +293,7 @@ func finishSpan(span trace.Span, res dbrpc.TraceResult) {
 	case dbrpc.TraceError, dbrpc.TraceBadRequest:
 		span.SetStatus(codes.Error, status)
 	}
-	attrs := make([]attribute.KeyValue, 0, 34)
+	attrs := make([]attribute.KeyValue, 0, 54)
 	attrs = append(attrs,
 		attribute.String("dbrpc.status", status),
 		attribute.Int("dbrpc.response.frames", res.Frames),
@@ -267,6 +351,7 @@ func finishSpan(span trace.Span, res dbrpc.TraceResult) {
 				attribute.Int("dbrpc.columns.record_reads", cs.RecordReads),
 			)
 		}
+		attrs = phaseAttrs(attrs, &res.Query)
 	}
 	span.SetAttributes(attrs...)
 	span.End()
