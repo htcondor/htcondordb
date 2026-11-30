@@ -286,6 +286,15 @@ func run() error {
 
 	archiveIndexBackfillBytes := archiveIndexBackfillBudget(cfg, log)
 
+	// HTCONDORDB_ARCHIVE_MERGE (default on) and HTCONDORDB_ARCHIVE_MERGE_BYTES_PER_PASS: the
+	// maintenance pass merges small cold archive segments, bounded per pass. The switch is the
+	// lever for turning that off without touching the rest of archive maintenance.
+	archiveMergeOff := configBoolDefaultTrueIsFalse(cfg, "HTCONDORDB_ARCHIVE_MERGE")
+	if archiveMergeOff {
+		log.Info(logging.DestinationGeneral, "archive segment merging disabled (HTCONDORDB_ARCHIVE_MERGE = false)")
+	}
+	archiveMergeBytes := configBytes(cfg, "HTCONDORDB_ARCHIVE_MERGE_BYTES_PER_PASS")
+
 	// The catalog open starts here and is the long, quiet part of a start; beat while it runs.
 	// The defer covers the failure paths between here and the listener, where the explicit stop
 	// below never runs; stopping twice is harmless.
@@ -343,6 +352,8 @@ func run() error {
 		ArchiveIndexMinDemand: archiveIndexMinDemand,
 
 		ArchiveIndexBackfillBytes: archiveIndexBackfillBytes,
+		ArchiveMergeDisabled:      archiveMergeOff,
+		ArchiveMergeBytesPerPass:  archiveMergeBytes,
 	})
 	if err != nil {
 		return err
