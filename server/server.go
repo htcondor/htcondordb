@@ -230,6 +230,14 @@ type Config struct {
 	// (db.DefaultArchiveIndexBackfillBytes); a NEGATIVE value turns the backfill off. Applied
 	// on top of Maintenance when that is also supplied.
 	ArchiveIndexBackfillBytes int64
+	// ArchiveMergeDisabled turns off merging archive segments, leaving the rest of the archive
+	// maintenance pass running (db.MaintainOptions.ArchiveMergeDisabled). Applied on top of
+	// Maintenance when that is also supplied.
+	ArchiveMergeDisabled bool
+	// ArchiveMergeBytesPerPass bounds the source bytes one maintenance pass's merge rewrites in
+	// each archive (db.MergeOptions.MaxBytesPerPass). 0 takes the library default. Applied on top
+	// of Maintenance when that is also supplied.
+	ArchiveMergeBytesPerPass int64
 }
 
 // Service is the htcondordb database service. It serves a catalog of named
@@ -391,6 +399,12 @@ func resolveMaintainOptions(cfg Config) db.MaintainOptions {
 	}
 	if cfg.ArchiveIndexBackfillBytes != 0 {
 		opts.ArchiveIndexBackfillBytes = cfg.ArchiveIndexBackfillBytes // same spelling as classad
+	}
+	if cfg.ArchiveMergeDisabled {
+		opts.ArchiveMergeDisabled = true
+	}
+	if cfg.ArchiveMergeBytesPerPass > 0 {
+		opts.ArchiveMerge.MaxBytesPerPass = cfg.ArchiveMergeBytesPerPass
 	}
 	return opts
 }
