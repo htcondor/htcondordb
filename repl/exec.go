@@ -1423,6 +1423,7 @@ type explainTrace struct {
 	subqueryArm  string
 	fetchDur     time.Duration
 	sortDur      time.Duration
+	groupDur     time.Duration // client-side grouping and reduction of the fetched rows
 	rowsFetched  int
 	rowsReturned int
 	// scan is the server-side scan breakdown for a projected row scan: how many
@@ -1474,8 +1475,11 @@ func (e *Executor) execExplain(st *Statement) (*Result, error) {
 		}
 		lines = append(lines, "", fmt.Sprintf("time: total=%s", roundDur(total)))
 		if tr.rowsFetched > 0 || tr.fetchDur > 0 {
-			lines = append(lines,
-				fmt.Sprintf("  fetch=%s  sort=%s", roundDur(tr.fetchDur), roundDur(tr.sortDur)),
+			phases := fmt.Sprintf("  fetch=%s  sort=%s", roundDur(tr.fetchDur), roundDur(tr.sortDur))
+			if tr.groupDur > 0 {
+				phases += fmt.Sprintf("  group=%s", roundDur(tr.groupDur))
+			}
+			lines = append(lines, phases,
 				fmt.Sprintf("rows: fetched=%d  returned=%d", tr.rowsFetched, tr.rowsReturned))
 			lines = append(lines, scanStatsLines(tr)...)
 		} else if tr.scanOK {
@@ -1626,6 +1630,20 @@ func (e *Executor) describePlan(st *Statement) []string {
 		}
 	}
 	switch {
+	case aggregate && computedGroupKey(st):
+		// execSelect groups a computed key here, over fetched rows: the server groups by
+		// attribute values only, so every matching row crosses the wire.
+		if proj := e.scanAttrs(st); proj != nil {
+			transport := "old-ClassAd text projection"
+			if e.wireEligible(st.Table) {
+				transport = "wire-form rows"
+			}
+			out = append(out, fmt.Sprintf(
+				"  path: client-side grouping on a computed key (projected row scan, %s; every matching row is fetched); attrs=[%s]",
+				transport, strings.Join(proj, ", ")))
+		} else {
+			out = append(out, "  path: client-side grouping on a computed key (whole ads fetched; every matching row crosses the wire)")
+		}
 	case aggregate && e.isArchive(st.Table):
 		out = append(out, "  path: columnar aggregate on the archive (only the grouped result crosses the wire)")
 	case aggregate:
@@ -1705,7 +1723,7 @@ func (e *Executor) execSelect(st *Statement) (*Result, error) {
 		// the server could group by. The two predicates are taken together once, because a
 		// routing decision made on one of them and re-made on the other is how a DISTINCT
 		// over an expression came to be sent off as a GROUP BY an attribute of that name.
-		exprKey := groupByHasExpr(st) || distinctHasExpr(st)
+		exprKey := computedGroupKey(st)
 		if hasBucket(st) || groupByHasBucket(st) || exprKey {
 			// Both table kinds push the bucketing down; only an AS OF read has no server-side
 			// aggregate variant and must bucket client-side. On an archive this is what makes
@@ -2360,9 +2378,15 @@ func (e *Executor) execAggregateBucketServer(st *Statement) (*Result, error) {
 // DISTINCT names no other terms at all), so the group tuple lines up with the output
 // columns positionally.
 func (e *Executor) execAggregateBucket(st *Statement) (*Result, error) {
+	fetchStart := time.Now()
 	ads, err := e.queryAdsForClientScan(st)
 	if err != nil {
 		return nil, err
+	}
+	groupStart := time.Now()
+	if e.explain != nil {
+		e.explain.fetchDur = groupStart.Sub(fetchStart)
+		e.explain.rowsFetched = len(ads)
 	}
 	// Compile each computed group key ONCE. Parsing it per ad made a grouped CASE query
 	// spend most of its time in the ClassAd parser -- 50x the cost of grouping by a plain
@@ -2446,7 +2470,17 @@ func (e *Executor) execAggregateBucket(st *Statement) (*Result, error) {
 		}
 		addAggRow(res, proj, g.vals, g.groupVals, vals)
 	}
-	return finishAggRows(res, st)
+	if e.explain == nil {
+		return finishAggRows(res, st)
+	}
+	e.explain.groupDur = time.Since(groupStart)
+	sortStart := time.Now()
+	res, err = finishAggRows(res, st)
+	e.explain.sortDur = time.Since(sortStart)
+	if res != nil {
+		e.explain.rowsReturned = len(res.Rows)
+	}
+	return res, err
 }
 
 // bucketFloorSec floors unix-epoch seconds to a width-aligned bucket, aligned to the epoch
