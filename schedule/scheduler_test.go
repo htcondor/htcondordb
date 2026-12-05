@@ -1,0 +1,571 @@
+package schedule
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/collections"
+	"github.com/PelicanPlatform/classad/db"
+	"github.com/PelicanPlatform/classad/dbrpc"
+
+	"github.com/htcondor/htcondordb/repl"
+)
+
+// The interval logic is driven by Tick with explicit instants, and run completion is awaited
+// with Wait, so nothing here sleeps.
+
+var t0 = time.Unix(1_800_000_000, 0)
+
+const rollup = `INSERT INTO daily SELECT Day, Owner, COUNT(*) AS Jobs, SUM(RemoteWallClockTime) AS WallSec
+	FROM jobs GROUP BY Day, Owner`
+
+// fixture is a catalog with a source table and a keyed summary table, and a scheduler over it
+// whose runs go through a real dbrpc server.
+type fixture struct {
+	t     *testing.T
+	dir   string
+	cat   *db.Catalog
+	sched *Scheduler
+	clock atomic.Int64 // unix seconds Now reports
+	runs  atomic.Int64
+	// gate, when set, is waited on by every run before it executes.
+	gate   chan struct{}
+	active atomic.Bool
+	fail   error
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := &fixture{t: t, dir: t.TempDir()}
+	f.active.Store(true)
+	f.open()
+	jobs, err := f.cat.CreateTable("jobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, jobs, "1.0", "alice", 1, 100)
+	put(t, jobs, "2.0", "alice", 1, 50)
+	put(t, jobs, "3.0", "alice", 2, 10)
+	put(t, jobs, "4.0", "bob", 1, 7)
+	daily, err := f.cat.CreateTable("daily")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := daily.SetPrimaryKey([]string{"Day", "Owner"}); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// open (re)opens the catalog and builds a scheduler over it, as a daemon start does.
+func (f *fixture) open() {
+	f.t.Helper()
+	cat, err := db.OpenCatalog(f.dir)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.cat = cat
+	f.clock.Store(t0.Unix())
+	srv := dbrpc.NewServerCatalog(cat)
+	loop := LoopbackRunner(srv, dbrpc.ServeOptions{Privileged: true})
+	f.sched = New(Config{
+		Catalog: cat,
+		Owned:   func(table string) bool { return strings.EqualFold(table, "mirror") },
+		Run: func(ctx context.Context, def Definition) (int, error) {
+			f.runs.Add(1)
+			if f.gate != nil {
+				<-f.gate
+			}
+			if f.fail != nil {
+				return 0, f.fail
+			}
+			return loop(ctx, def)
+		},
+		Active: f.active.Load,
+		Now:    func() time.Time { return time.Unix(f.clock.Load(), 0) },
+	})
+	f.t.Cleanup(f.close)
+}
+
+func (f *fixture) close() {
+	if f.sched != nil {
+		f.sched.Close()
+		f.sched = nil
+	}
+	if f.cat != nil {
+		_ = f.cat.Close()
+		f.cat = nil
+	}
+}
+
+func put(t *testing.T, tbl *db.DB, key, owner string, day, wall int64) {
+	t.Helper()
+	a := classad.New()
+	a.InsertAttrString("Owner", owner)
+	a.InsertAttr("Day", day)
+	a.InsertAttr("RemoteWallClockTime", wall)
+	tx := tbl.Begin()
+	tx.NewClassAd(key, a)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *fixture) create(name, every, stmt string) (string, error) {
+	return f.sched.Create(Request{Name: name, EveryText: every, Statement: stmt}, "admin@test")
+}
+
+func (f *fixture) mustCreate(name, every, stmt string) string {
+	f.t.Helper()
+	note, err := f.create(name, every, stmt)
+	if err != nil {
+		f.t.Fatalf("CREATE SCHEDULE %s: %v", name, err)
+	}
+	return note
+}
+
+// tick runs one Tick at t0+offset and waits for every run it started.
+func (f *fixture) tick(offset time.Duration) {
+	f.clock.Store(t0.Add(offset).Unix())
+	f.sched.Tick(t0.Add(offset))
+	f.sched.Wait()
+}
+
+func (f *fixture) snap(name string) Snapshot {
+	f.t.Helper()
+	for _, s := range f.sched.Snapshots() {
+		if strings.EqualFold(s.Name, name) {
+			return s
+		}
+	}
+	f.t.Fatalf("no schedule %s", name)
+	return Snapshot{}
+}
+
+func (f *fixture) summary(day int64, owner string) (jobs, wall int64, ok bool) {
+	f.t.Helper()
+	tbl, _ := f.cat.Table("daily")
+	for _, k := range tbl.Keys() {
+		a, found := tbl.LookupClassAd(k)
+		if !found {
+			continue
+		}
+		d, _ := a.EvaluateAttrInt("Day")
+		o, _ := a.EvaluateAttrString("Owner")
+		if d == day && o == owner {
+			jobs, _ = a.EvaluateAttrInt("Jobs")
+			wall, _ = a.EvaluateAttrInt("WallSec")
+			return jobs, wall, true
+		}
+	}
+	return 0, 0, false
+}
+
+func (f *fixture) rowCount(table string) int {
+	tbl, ok := f.cat.Table(table)
+	if !ok {
+		return 0
+	}
+	n := 0
+	for _, k := range tbl.Keys() {
+		if !db.IsSystemKey(k) {
+			n++
+		}
+	}
+	return n
+}
+
+// A run writes the roll-up, a rerun converges on the source's new state rather than adding
+// rows, and covered_through advances to each successful run's start.
+func TestRunWritesAndRerunConverges(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("daily_rollup", "1h", rollup)
+
+	f.tick(0)
+	if got := f.rowCount("daily"); got != 3 {
+		t.Fatalf("first run wrote %d rows, want 3", got)
+	}
+	if jobs, wall, _ := f.summary(1, "alice"); jobs != 2 || wall != 150 {
+		t.Fatalf("alice/day1 = %d jobs %d s, want 2 jobs 150 s", jobs, wall)
+	}
+	s := f.snap("daily_rollup")
+	if s.Runs != 1 || s.LastRows != 3 || s.LastError != "" || !s.CoveredThrough.Equal(t0) {
+		t.Fatalf("status after the first run: %+v", s.Status)
+	}
+
+	jobs, _ := f.cat.Table("jobs")
+	put(t, jobs, "5.0", "bob", 1, 3)
+
+	f.tick(30 * time.Minute) // not due
+	if f.runs.Load() != 1 {
+		t.Fatalf("a run started before the interval passed (%d runs)", f.runs.Load())
+	}
+	f.tick(time.Hour)
+	if got := f.rowCount("daily"); got != 3 {
+		t.Fatalf("the rerun left %d rows, want 3 (it must replace, not add)", got)
+	}
+	if jobs, wall, _ := f.summary(1, "bob"); jobs != 2 || wall != 10 {
+		t.Fatalf("bob/day1 after the rerun = %d jobs %d s, want 2 jobs 10 s", jobs, wall)
+	}
+	s = f.snap("daily_rollup")
+	if s.Runs != 2 || !s.CoveredThrough.Equal(t0.Add(time.Hour)) || !s.LastStart.Equal(t0.Add(time.Hour)) {
+		t.Fatalf("covered_through did not advance to the second run's start: %+v", s.Status)
+	}
+}
+
+// The definition and its status live in the catalog, so a restarted daemon has both, runs on
+// the interval it was on, and collapses the intervals it missed into one run.
+func TestScheduleSurvivesRestart(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("daily_rollup", "1h", rollup)
+	f.tick(0)
+	f.close()
+
+	f.open()
+	s := f.snap("daily_rollup")
+	if s.Runs != 1 || !s.CoveredThrough.Equal(t0) || s.Target != "daily" || s.EveryText != "1h" {
+		t.Fatalf("after a restart the schedule reads back as %+v", s)
+	}
+	if !strings.Contains(s.Statement, "INSERT INTO daily") || s.CreatedBy != "admin@test" {
+		t.Fatalf("definition after restart: %+v", s.Definition)
+	}
+
+	before := f.runs.Load()
+	f.tick(10 * time.Minute)
+	if f.runs.Load() != before {
+		t.Fatal("a restart ran the schedule before its interval was up")
+	}
+	// Three intervals missed: one run catches up.
+	f.tick(3*time.Hour + 5*time.Minute)
+	if got := f.runs.Load() - before; got != 1 {
+		t.Fatalf("missed intervals produced %d runs, want 1", got)
+	}
+	s = f.snap("daily_rollup")
+	if s.Runs != 2 || !s.CoveredThrough.Equal(t0.Add(3*time.Hour+5*time.Minute)) {
+		t.Fatalf("status after catch-up: %+v", s.Status)
+	}
+	// The next one is an interval after the catch-up run, not on the old phase.
+	f.tick(4 * time.Hour)
+	if got := f.runs.Load() - before; got != 1 {
+		t.Fatalf("a run started %v after the catch-up run, before its interval", 55*time.Minute)
+	}
+}
+
+func TestCreateRefusals(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	if _, err := f.cat.CreateTable("nokey"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := f.cat.CreateTable("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.SetPrimaryKey([]string{"Owner"}); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := f.cat.CreateTable("mirror")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mirror.SetPrimaryKey([]string{"Owner"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.cat.CreateArchiveTable("hist", db.ArchiveConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	f.mustCreate("first", "1h", rollup)
+
+	cases := []struct {
+		name, every, stmt, want string
+	}{
+		{"upd", "1h", `UPDATE jobs SET Owner = "x"`, "the statement given is an UPDATE"},
+		{"sel", "1h", `SELECT Owner, COUNT(*) FROM jobs GROUP BY Owner`, "the statement given is a SELECT"},
+		{"del", "1h", `DELETE FROM jobs`, "the statement given is a DELETE"},
+		{"vals", "1h", `INSERT INTO other (Owner) VALUES ('a')`, "INSERT ... VALUES"},
+		{"nokey", "1h", `INSERT INTO nokey SELECT Owner, COUNT(*) AS N FROM jobs GROUP BY Owner`, "declares no PRIMARY KEY"},
+		{"keycol", "1h", `INSERT INTO other SELECT Day, COUNT(*) AS N FROM jobs GROUP BY Day`, "produces no Owner column"},
+		{"missing", "1h", `INSERT INTO nowhere SELECT Owner, COUNT(*) AS N FROM jobs GROUP BY Owner`, "no such table: nowhere"},
+		{"nosrc", "1h", `INSERT INTO other SELECT Owner, COUNT(*) AS N FROM nosuch GROUP BY Owner`, "no such table: nosuch"},
+		{"arch", "1h", `INSERT INTO hist SELECT Owner, COUNT(*) AS N FROM jobs GROUP BY Owner`, "is an archive"},
+		{"owned", "1h", `INSERT INTO mirror SELECT Owner, COUNT(*) AS N FROM jobs GROUP BY Owner`, "maintained by a writer"},
+		{"self", "1h", `INSERT INTO schedules SELECT Owner, COUNT(*) AS N FROM jobs GROUP BY Owner`, "holds the schedules"},
+		{"second", "1h", `INSERT INTO daily SELECT Day, Owner, COUNT(*) AS Other FROM jobs GROUP BY Day, Owner`, "schedule first already writes daily"},
+		{"first", "1h", `INSERT INTO other SELECT Owner, COUNT(*) AS N FROM jobs GROUP BY Owner`, "already exists"},
+		{"short", "30s", rollup, "shorter than the minimum"},
+		{"badint", "soon", rollup, "invalid interval"},
+		{"bad-name", "1h", rollup, "not a usable schedule name"},
+		{"unaliased", "1h", `INSERT INTO other SELECT Owner, COUNT(*) FROM jobs GROUP BY Owner`, "not a usable attribute name"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := f.create(c.name, c.every, c.stmt)
+			if err == nil {
+				t.Fatalf("accepted %q", c.stmt)
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("refusal %q does not say %q", err, c.want)
+			}
+		})
+	}
+	if n := len(f.sched.Snapshots()); n != 1 {
+		t.Fatalf("%d schedules stored after the refusals, want 1", n)
+	}
+}
+
+// A run still going when the next interval comes due is not overlapped: the interval is
+// skipped and counted, once, and the schedule resumes on the following one.
+func TestOverlappingRunIsSkipped(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.gate = make(chan struct{})
+	f.mustCreate("daily_rollup", "1h", rollup)
+
+	f.clock.Store(t0.Unix())
+	f.sched.Tick(t0) // starts, blocks on the gate
+	f.sched.Tick(t0.Add(time.Hour))
+	f.sched.Tick(t0.Add(time.Hour + 30*time.Second)) // same interval: no second skip
+	s := f.snap("daily_rollup")
+	if !s.Running || s.Skips != 1 || s.Runs != 1 {
+		t.Fatalf("while a run was going: running=%v runs=%d skips=%d, want true/1/1", s.Running, s.Runs, s.Skips)
+	}
+	close(f.gate)
+	f.sched.Wait()
+	f.gate = nil
+
+	f.tick(90 * time.Minute) // the skipped slot is not made up
+	if f.runs.Load() != 1 {
+		t.Fatalf("%d runs, want 1: the skipped interval was run late", f.runs.Load())
+	}
+	f.tick(2 * time.Hour)
+	s = f.snap("daily_rollup")
+	if s.Runs != 2 || s.Skips != 1 || f.runs.Load() != 2 {
+		t.Fatalf("after the overlap: runs=%d skips=%d executed=%d, want 2/1/2", s.Runs, s.Skips, f.runs.Load())
+	}
+}
+
+// A failing run is in the status row and does not advance covered_through; the next good run
+// clears the error.
+func TestFailingRunShowsInStatus(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("daily_rollup", "1h", rollup)
+	f.tick(0)
+
+	if err := f.cat.DropTable("daily"); err != nil {
+		t.Fatal(err)
+	}
+	f.tick(time.Hour)
+	s := f.snap("daily_rollup")
+	if s.Failures != 1 || s.LastError == "" || !s.CoveredThrough.Equal(t0) || !s.LastFinish.Equal(t0.Add(time.Hour)) {
+		t.Fatalf("status after a failed run: %+v", s.Status)
+	}
+	if !strings.Contains(s.LastError, "daily") {
+		t.Errorf("LastError does not name the table: %q", s.LastError)
+	}
+	// The row says so too, for a reader of the table.
+	tbl, _ := f.cat.Table(repl.ScheduleTable)
+	row, _ := tbl.LookupClassAd(Key("daily_rollup"))
+	if msg, _ := row.EvaluateAttrString(AttrLastError); msg != s.LastError {
+		t.Errorf("stored LastError %q, live %q", msg, s.LastError)
+	}
+
+	f.fail = errors.New("injected")
+	f.tick(2 * time.Hour)
+	f.fail = nil
+	if s := f.snap("daily_rollup"); s.Failures != 2 || s.LastError != "injected" {
+		t.Fatalf("second failure: %+v", s.Status)
+	}
+
+	daily, _ := f.cat.CreateTable("daily")
+	_ = daily.SetPrimaryKey([]string{"Day", "Owner"})
+	f.tick(3 * time.Hour)
+	s = f.snap("daily_rollup")
+	if s.LastError != "" || s.Failures != 2 || !s.CoveredThrough.Equal(t0.Add(3*time.Hour)) {
+		t.Fatalf("a good run after failures: %+v", s.Status)
+	}
+	if row, _ := tbl.LookupClassAd(Key("daily_rollup")); row != nil {
+		if _, has := row.EvaluateAttrString(AttrLastError); has {
+			t.Error("the stored row still carries LastError after a successful run")
+		}
+	}
+}
+
+// A node that does not accept writes runs nothing, counts nothing and refuses DDL; one that
+// starts accepting them picks the schedules up from the table.
+func TestInactiveNodeDoesNotRun(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("daily_rollup", "1h", rollup)
+	f.active.Store(false)
+
+	f.tick(0)
+	f.tick(5 * time.Hour)
+	if f.runs.Load() != 0 {
+		t.Fatalf("an inactive node ran %d times", f.runs.Load())
+	}
+	if f.sched.Snapshots() != nil {
+		t.Error("an inactive node reports schedules")
+	}
+	if _, err := f.create("other", "1h", rollup); !errors.Is(err, ErrNotActive) {
+		t.Errorf("CREATE on an inactive node: %v", err)
+	}
+	if _, err := f.sched.Drop("daily_rollup"); !errors.Is(err, ErrNotActive) {
+		t.Errorf("DROP on an inactive node: %v", err)
+	}
+
+	f.active.Store(true)
+	f.tick(6 * time.Hour)
+	if f.runs.Load() != 1 {
+		t.Fatalf("a node that became active ran %d times, want 1", f.runs.Load())
+	}
+	if s := f.snap("daily_rollup"); s.Skips != 0 || s.Runs != 1 {
+		t.Fatalf("status after activation: %+v", s.Status)
+	}
+}
+
+// A node that stops accepting writes mid-run cancels it and records nothing from it.
+func TestDeactivationCancelsRun(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("daily_rollup", "1h", rollup)
+	var cancelled atomic.Bool
+	var started sync.WaitGroup
+	started.Add(1)
+	f.sched.cfg.Run = func(ctx context.Context, def Definition) (int, error) {
+		started.Done()
+		<-ctx.Done()
+		cancelled.Store(true)
+		return 0, ctx.Err()
+	}
+	f.sched.Tick(t0)
+	started.Wait()
+	f.active.Store(false)
+	f.sched.Tick(t0.Add(time.Minute))
+	f.sched.Wait()
+	if !cancelled.Load() {
+		t.Fatal("the run was not cancelled when the node stopped accepting writes")
+	}
+	tbl, _ := f.cat.Table(repl.ScheduleTable)
+	row, _ := tbl.LookupClassAd(Key("daily_rollup"))
+	if n, _ := row.EvaluateAttrInt(AttrFailures); n != 0 {
+		t.Errorf("a cancelled run on a node that stepped down was recorded as a failure")
+	}
+}
+
+func TestDropRemovesSchedule(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("daily_rollup", "1h", rollup)
+	f.tick(0)
+	note, err := f.sched.Drop("DAILY_ROLLUP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(note, "stay") {
+		t.Errorf("DROP note does not say the rows stay: %s", note)
+	}
+	if f.rowCount(repl.ScheduleTable) != 0 {
+		t.Fatal("the schedule's row is still stored")
+	}
+	if f.rowCount("daily") != 3 {
+		t.Fatal("DROP SCHEDULE removed the rows it had written")
+	}
+	f.tick(5 * time.Hour)
+	if f.runs.Load() != 1 {
+		t.Fatal("a dropped schedule ran")
+	}
+	if _, err := f.sched.Drop("daily_rollup"); err == nil {
+		t.Fatal("dropping a missing schedule succeeded")
+	}
+	// The target is free again.
+	f.mustCreate("again", "1h", rollup)
+}
+
+// The window guard: a bound on the retention attribute that reaches past the archive's age
+// retention is refused; one inside it passes silently; anything not checkable is a warning.
+func TestRetentionGuard(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	arch, err := f.cat.CreateArchiveTable("history", db.ArchiveConfig{ZoneAttrs: []string{"EnteredHistoryTime"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt := func(where string) string {
+		return `INSERT INTO daily SELECT time_bucket(EnteredHistoryTime, '1d') AS Day, Owner, COUNT(*) AS Jobs
+			FROM history ` + where + ` GROUP BY Day, Owner`
+	}
+
+	// No retention: nothing to say.
+	if note := f.mustCreate("r0", "1h", stmt("")); strings.Contains(note, "warning") {
+		t.Fatalf("warned with no retention configured: %s", note)
+	}
+	_, _ = f.sched.Drop("r0")
+
+	if err := arch.SetRetention(collections.Retention{MaxAgeAttr: "EnteredHistoryTime", MaxAge: 7 * 86400}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.create("r1", "1h", stmt("WHERE EnteredHistoryTime >= time() - 30*86400"))
+	if err == nil || !strings.Contains(err.Error(), "past the 7d history keeps") {
+		t.Fatalf("a 30d window over 7d retention: %v", err)
+	}
+	_, err = f.create("r1", "1h", stmt(`WHERE Owner != "x" && (EnteredHistoryTime > CurrentTime - 8*86400)`))
+	if err == nil {
+		t.Fatal("an 8d window inside a conjunction was accepted over 7d retention")
+	}
+	note := f.mustCreate("r2", "1h", stmt("WHERE EnteredHistoryTime >= time() - 2*86400"))
+	if strings.Contains(note, "warning") {
+		t.Fatalf("a 2d window over 7d retention warned: %s", note)
+	}
+	_, _ = f.sched.Drop("r2")
+	note = f.mustCreate("r3", "1h", stmt(""))
+	if !strings.Contains(note, "warning") || !strings.Contains(note, "no lower bound") {
+		t.Fatalf("an unbounded window over 7d retention did not warn: %s", note)
+	}
+	_, _ = f.sched.Drop("r3")
+	note = f.mustCreate("r4", "1h", stmt("WHERE QDate >= time() - 30*86400"))
+	if !strings.Contains(note, "bounded on QDate") {
+		t.Fatalf("a bound on another attribute did not warn: %s", note)
+	}
+	_, _ = f.sched.Drop("r4")
+
+	if err := arch.SetRetention(collections.Retention{MaxBytes: 1 << 30}); err != nil {
+		t.Fatal(err)
+	}
+	note = f.mustCreate("r5", "1h", stmt("WHERE EnteredHistoryTime >= time() - 2*86400"))
+	if !strings.Contains(note, "by size") {
+		t.Fatalf("size-only retention did not warn: %s", note)
+	}
+}
+
+func TestWindowLowerBound(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		where string
+		attr  string
+		reach float64
+		ok    bool
+	}{
+		{"EnteredHistoryTime >= time() - 2*86400", "EnteredHistoryTime", 2 * 86400, true},
+		{`Owner == "a" && CompletionDate > time() - 1000`, "CompletionDate", 1000, true},
+		{`(Owner == "a&&b") && (QDate >= CurrentTime - 60)`, "QDate", 60, true},
+		{"EnteredHistoryTime >= time() - 86400 || Owner == \"x\"", "", 0, false},
+		{"EnteredHistoryTime <= time()", "", 0, false},
+		{"Q >= OtherAttr", "", 0, false},
+		{"", "", 0, false},
+	}
+	for _, c := range cases {
+		attr, reach, ok := windowLowerBound(c.where)
+		if ok != c.ok || attr != c.attr || (ok && (reach < c.reach-2 || reach > c.reach+2)) {
+			t.Errorf("windowLowerBound(%q) = %q %v %v, want %q %v %v", c.where, attr, reach, ok, c.attr, c.reach, c.ok)
+		}
+	}
+}

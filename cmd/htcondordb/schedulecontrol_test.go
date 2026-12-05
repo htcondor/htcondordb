@@ -1,0 +1,291 @@
+package main
+
+import (
+	"context"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/db"
+	"github.com/htcondor/cedar/message"
+	"github.com/htcondor/cedar/security"
+	cedarserver "github.com/htcondor/cedar/server"
+	"github.com/htcondor/cedar/stream"
+
+	"github.com/htcondor/htcondordb/command"
+	"github.com/htcondor/htcondordb/repl"
+	"github.com/htcondor/htcondordb/schedule"
+	"github.com/htcondor/htcondordb/server"
+)
+
+// Creating a schedule is a standing job the daemon runs with its own authority, so who reaches
+// the command is asked over a real CEDAR handshake, as the user-function tests ask it.
+
+const (
+	scTrustDomain = "schedule.test"
+	scServerAddr  = "<127.0.0.1:9618>"
+	scIdentity    = "admin@" + scTrustDomain
+)
+
+type scHarness struct {
+	t      *testing.T
+	keyDir string
+	srv    *cedarserver.Server
+	sched  *schedule.Scheduler
+}
+
+func newSCHarness(t *testing.T, granted ...string) *scHarness {
+	t.Helper()
+	keyDir := t.TempDir()
+	key := []byte("schedule_control_test_pool_key!!")
+	if err := os.WriteFile(filepath.Join(keyDir, "POOL"), key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := db.OpenCatalog("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	if _, err := cat.CreateTable("jobs"); err != nil {
+		t.Fatal(err)
+	}
+	daily, err := cat.CreateTable("daily")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := daily.SetPrimaryKey([]string{"Owner"}); err != nil {
+		t.Fatal(err)
+	}
+	sched := schedule.New(schedule.Config{
+		Catalog: cat,
+		Run:     func(context.Context, schedule.Definition) (int, error) { return 0, nil },
+	})
+	t.Cleanup(sched.Close)
+
+	srv := cedarserver.New(&security.SecurityConfig{
+		AuthMethods:             []security.AuthMethod{security.AuthToken},
+		Authentication:          security.SecurityRequired,
+		Encryption:              security.SecurityRequired,
+		Integrity:               security.SecurityRequired,
+		CryptoMethods:           []security.CryptoMethod{security.CryptoAES},
+		TrustDomain:             scTrustDomain,
+		TokenPoolSigningKeyFile: filepath.Join(keyDir, "POOL"),
+		TokenSigningKeyDir:      keyDir,
+	})
+	srv.Authorizer = func(perm, _, user string) bool {
+		return user == scIdentity && slices.Contains(granted, perm)
+	}
+	registerScheduleControl(srv, &scheduleController{sched: sched})
+	return &scHarness{t: t, keyDir: keyDir, srv: srv, sched: sched}
+}
+
+func (h *scHarness) exchange(req *classad.ClassAd) (*classad.ClassAd, error) {
+	h.t.Helper()
+	now := time.Now().Unix()
+	tok, err := security.GenerateJWT(h.keyDir, "POOL", scIdentity, scTrustDomain, now, now+3600, nil)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	serverConn, clientConn := net.Pipe()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- h.srv.ServeConn(ctx, serverConn) }()
+	defer func() {
+		_ = clientConn.Close()
+		<-done
+	}()
+	st := stream.NewStream(clientConn)
+	st.SetPeerAddr(scServerAddr)
+	cfg := &security.SecurityConfig{
+		AuthMethods:    []security.AuthMethod{security.AuthToken},
+		Authentication: security.SecurityRequired,
+		Encryption:     security.SecurityRequired,
+		Integrity:      security.SecurityRequired,
+		CryptoMethods:  []security.CryptoMethod{security.CryptoAES},
+		Token:          tok,
+		TrustDomain:    scTrustDomain,
+		IssuerKeys:     []string{"POOL"},
+		Command:        command.DBScheduleControl,
+		PeerName:       scServerAddr,
+	}
+	if _, err := security.NewAuthenticator(cfg, st).ClientHandshake(ctx); err != nil {
+		return nil, err
+	}
+	out := message.NewMessageForStream(st)
+	if err := out.PutClassAd(ctx, req); err != nil {
+		return nil, err
+	}
+	if err := out.FinishMessage(ctx); err != nil {
+		return nil, err
+	}
+	return message.NewMessageFromStream(st).GetClassAd(ctx)
+}
+
+func createRequest(name string) *classad.ClassAd {
+	req := classad.New()
+	req.InsertAttrString("Action", "create")
+	req.InsertAttrString("Name", name)
+	req.InsertAttrString("Every", "1h")
+	req.InsertAttrString("Statement", "INSERT INTO daily SELECT Owner, COUNT(*) AS Jobs FROM jobs GROUP BY Owner")
+	return req
+}
+
+// READ, WRITE and DAEMON alone are refused: creating a schedule is the administrator's act.
+func TestScheduleControlRefusesNonAdministrators(t *testing.T) {
+	for _, level := range []string{"WRITE", "DAEMON"} {
+		t.Run(level, func(t *testing.T) {
+			h := newSCHarness(t, "READ", level)
+			if _, err := h.exchange(createRequest("refused")); err == nil {
+				t.Fatalf("a %s-authorized peer created a schedule", level)
+			}
+			if n := len(h.sched.Snapshots()); n != 0 {
+				t.Fatalf("a %s-authorized peer left %d schedules", level, n)
+			}
+		})
+	}
+}
+
+func TestScheduleControlAdmitsAdministrator(t *testing.T) {
+	h := newSCHarness(t, "READ", "WRITE", "ADMINISTRATOR")
+	resp, err := h.exchange(createRequest("hourly"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := resp.EvaluateAttrBool("Ok"); !ok {
+		msg, _ := resp.EvaluateAttrString("Error")
+		t.Fatalf("create: %s", msg)
+	}
+	snaps := h.sched.Snapshots()
+	if len(snaps) != 1 || snaps[0].CreatedBy != scIdentity || snaps[0].Target != "daily" {
+		t.Fatalf("stored: %+v", snaps)
+	}
+
+	// A refusal comes back as Ok=false with the reason, not as a dropped connection.
+	resp, err = h.exchange(createRequest("hourly"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := resp.EvaluateAttrBool("Ok"); ok {
+		t.Fatal("a duplicate name was accepted")
+	}
+	if msg, _ := resp.EvaluateAttrString("Error"); !strings.Contains(msg, "already exists") {
+		t.Fatalf("duplicate refusal: %q", msg)
+	}
+
+	drop := classad.New()
+	drop.InsertAttrString("Action", "drop")
+	drop.InsertAttrString("Name", "hourly")
+	if resp, err = h.exchange(drop); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := resp.EvaluateAttrBool("Ok"); !ok {
+		t.Fatal("drop refused")
+	}
+	if n := len(h.sched.Snapshots()); n != 0 {
+		t.Fatalf("%d schedules after drop", n)
+	}
+}
+
+// A row in the schedules table is a statement the daemon runs with its own authority, so no
+// session writes the table, DAEMON included.
+func TestScheduleTableIsOwnedByTheDaemon(t *testing.T) {
+	owners := server.NewTableOwners()
+	if err := claimScheduleTable(owners); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{repl.ScheduleTable, strings.ToUpper(repl.ScheduleTable)} {
+		if owners.Writable(name, "") {
+			t.Errorf("%s is writable by a remote session", name)
+		}
+	}
+}
+
+// Schedules run where writes are accepted: always standalone, the leader in leader-follower,
+// and only the raft leader in consistent mode (a node with no coordinator yet is not one).
+func TestSchedulesRunWhereWritesAreAccepted(t *testing.T) {
+	cases := []struct {
+		h    haRuntime
+		want bool
+	}{
+		{haRuntime{mode: modeStandalone}, true},
+		{haRuntime{mode: modeLeaderFollower, role: "leader"}, true},
+		{haRuntime{mode: modeLeaderFollower, role: "follower", forceReadOnly: true}, false},
+		{haRuntime{mode: modeConsistent}, false},
+	}
+	for _, c := range cases {
+		if got := c.h.acceptsWrites(); got != c.want {
+			t.Errorf("%s/%s: acceptsWrites = %v, want %v", c.h.mode, c.h.role, got, c.want)
+		}
+	}
+}
+
+// The daemon's runner, end to end: the run goes through the service's own dbrpc server at the
+// options the daemon builds, writes the roll-up, and reads without private attributes.
+func TestDaemonSchedulerRunsThroughTheService(t *testing.T) {
+	svc, err := server.New(server.Config{
+		Dir:            t.TempDir(),
+		Authorize:      func(string, string, string) bool { return true },
+		PoolKeys:       []db.KEK{{ID: "POOL", Material: []byte("schedule-control-test-key-material")}},
+		EncryptedAttrs: []string{"Secret"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	cat := svc.Catalog()
+	jobs, err := cat.CreateTable("jobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, owner := range []string{"alice", "alice", "bob"} {
+		a := classad.New()
+		a.InsertAttrString("Owner", owner)
+		a.InsertAttrString("Secret", "s3cr3t")
+		tx := jobs.Begin()
+		tx.NewClassAd(string(rune('a'+i)), a)
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	daily, err := cat.CreateTable("daily")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := daily.SetPrimaryKey([]string{"Owner"}); err != nil {
+		t.Fatal(err)
+	}
+	sched := newScheduler(svc, func() bool { return true }, nil)
+	t.Cleanup(sched.Close)
+	if _, err := sched.Create(schedule.Request{Name: "by_owner", EveryText: "1h",
+		Statement: "INSERT INTO daily SELECT Owner, COUNT(*) AS Jobs, COUNT(Secret) AS Secrets FROM jobs GROUP BY Owner"},
+		scIdentity); err != nil {
+		t.Fatal(err)
+	}
+	sched.Tick(time.Now())
+	sched.Wait()
+	s := sched.Snapshots()[0]
+	if s.LastError != "" || s.LastRows != 2 {
+		t.Fatalf("run: %+v", s.Status)
+	}
+	for _, k := range daily.Keys() {
+		a, ok := daily.LookupClassAd(k)
+		if !ok || db.IsSystemKey(k) {
+			continue
+		}
+		owner, _ := a.EvaluateAttrString("Owner")
+		jobs, _ := a.EvaluateAttrInt("Jobs")
+		secrets, _ := a.EvaluateAttrInt("Secrets")
+		if (owner == "alice" && jobs != 2) || (owner == "bob" && jobs != 1) {
+			t.Errorf("%s: %d jobs", owner, jobs)
+		}
+		if secrets != 0 {
+			t.Errorf("%s: the run counted %d private values; it must read without them", owner, secrets)
+		}
+	}
+}

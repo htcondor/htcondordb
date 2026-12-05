@@ -153,6 +153,10 @@ const (
 	// StmtExplain wraps another statement: EXPLAIN [ANALYZE] <stmt> reports the chosen
 	// execution plan (and, with ANALYZE, runs it and reports where the time and work went).
 	StmtExplain
+	// Scheduled roll-ups: CREATE SCHEDULE <name> EVERY '<interval>' AS INSERT ... SELECT, and
+	// DROP SCHEDULE <name>. The daemon stores and runs them; see schedule.go.
+	StmtCreateSchedule
+	StmtDropSchedule
 )
 
 // Statement is one parsed SQL-like statement.
@@ -186,6 +190,9 @@ type Statement struct {
 	// ViewRetention bounds how much sealed history the archive keeps.
 	ViewGrace     int64
 	ViewRetention int64
+
+	// Schedule is the CREATE/DROP SCHEDULE payload (nil for every other statement).
+	Schedule *ScheduleSpec
 
 	// MatchResource is the resource table for a MATCH statement (Table is the
 	// request table); TargetWhere is the pushed-down resource-side filter; Key,
@@ -772,6 +779,9 @@ func (p *parser) parseWatch() (*Statement, error) {
 // parseCreate parses CREATE TABLE <name> or
 // CREATE [VALUE|CATEGORICAL] INDEX ON <table> (<attr>, ...).
 func (p *parser) parseCreate() (*Statement, error) {
+	if p.takeKeyword("SCHEDULE") {
+		return p.parseCreateSchedule()
+	}
 	if p.takeKeyword("MATERIALIZED") {
 		if err := p.expectKeyword("VIEW"); err != nil {
 			return nil, fmt.Errorf("expected VIEW after MATERIALIZED")
@@ -956,6 +966,9 @@ func (p *parser) expectPrimaryKey() error {
 }
 
 func (p *parser) parseDrop() (*Statement, error) {
+	if p.takeKeyword("SCHEDULE") {
+		return p.parseDropSchedule()
+	}
 	if p.takeKeyword("MATERIALIZED") {
 		if err := p.expectKeyword("VIEW"); err != nil {
 			return nil, fmt.Errorf("expected VIEW after MATERIALIZED")

@@ -65,6 +65,7 @@ every client — DAEMON included:
 | schedd sync | `syncstatus` (the heartbeat); `jobs`, `users`, `jobsets`, `clusters`, `header`, `clusterprivate`, `logmeta` (job_queue.log); `job_metrics` (`HTCONDORDB_JOB_METRICS`); `history`; `epoch_history` | `HTCONDORDB_SYNC_SCHEDD` is on (`syncstatus`), and the source file is configured (the rest) |
 | federation hub | `federation_sources` and each table in `HTCONDORDB_FEDERATE_TABLES` (`jobs`, `history`, `syncstatus`, `epoch_history`) | `HTCONDORDB_FEDERATE_SCHEDD_CONSTRAINT` or `HTCONDORDB_FEDERATE_SPOKES` is set |
 | replication (cedar-sync) | each `HTCONDORDB_REPLICATE_<NAME>_TARGET` | the source is listed in `HTCONDORDB_REPLICATE_SOURCES` |
+| schedules | `schedules` (definitions and status of [scheduled roll-ups](schedules.md)) | always |
 | history import | each managed `HTCONDORDB_HISTORY_IMPORT_<NAME>_TABLE` | the job is configured and the daemon runs the importer (not with `HTCONDORDB_MANAGE_HISTORY_IMPORT = false` or no `htcondordb-history-import` binary) |
 
 Ownership follows configuration: it is re-evaluated on every reconfigure, and a
@@ -116,6 +117,9 @@ refused:
 | `DBControl` | 74003 | WRITE | Consistent-mode control (leader discovery, peer registration, write-batch apply). |
 | `DBSyncControl` | 74004 | DAEMON | Sync control: `resync` a schedd-sync tailer or exporter; `truncate`/`rotate`/`retention.set` an owned table through its owner; `owner` (who owns a table); `retire` a federation hub's source. |
 | `DBSyncStatus` | 74005 | READ | Sync health ad. |
+| `DBUserFuncControl` | 74006 | DAEMON or ADMINISTRATOR | Register, replace, remove and list stored user functions. |
+| `DBBackupControl` | 74007 | DAEMON | Take a snapshot now; verify snapshots. |
+| `DBScheduleControl` | 74008 | ADMINISTRATOR | `CREATE SCHEDULE` / `DROP SCHEDULE` ([scheduled roll-ups](schedules.md)). |
 
 ## Getting WRITE
 

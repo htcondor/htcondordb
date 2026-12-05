@@ -84,6 +84,8 @@ func (s *session) runDiagMeta(console io.Writer, cmd, arg string) bool {
 		s.convertToMemory(console, arg)
 	case ".views":
 		s.showViews(console)
+	case ".schedules":
+		s.showSchedules(console)
 	case ".export":
 		s.exportViews(console, arg)
 	case ".timetravel":

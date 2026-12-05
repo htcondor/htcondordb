@@ -146,5 +146,9 @@ Raft state is kept under `<HTCONDORDB_DIR>/raft/`, so a restarted node rejoins
 with its committed log rather than bootstrapping again. Both modes need a
 persistent `HTCONDORDB_DIR`.
 
+[Scheduled roll-ups](schedules.md) run only on the node that accepts writes:
+always in `standalone`, on the leader in `leader-follower`, on the raft leader
+in `consistent` (see that page for what `consistent` mode does not replicate).
+
 See [Configuration](configuration.md) for every knob and
 [Authorization](authorization.md) for the DAEMON-level replication surface.
