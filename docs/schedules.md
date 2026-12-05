@@ -107,11 +107,11 @@ waits until that cancelled run has returned (see below).
   SCHEDULE`, or by the node stepping down, may still be writing. Until it
   returns, no run starts on that table and `CREATE SCHEDULE` naming it is
   refused.
-- **Only where writes are accepted:** always on a standalone daemon; on the
-  leader in `leader-follower` mode; on the current raft leader in `consistent`
-  mode. Elsewhere nothing runs and `CREATE`/`DROP` are refused. A node that
-  becomes the writer picks the schedules up from the replicated `schedules`
-  table.
+- **Only where writes are accepted and replicate:** always on a standalone
+  daemon, and on the leader in `leader-follower` mode. A follower runs nothing
+  and refuses `CREATE`/`DROP`; a follower promoted to leader picks the
+  schedules up from the replicated `schedules` table. `consistent` mode does
+  not support schedules (see below).
 
 A run executes the stored statement inside the daemon, through the same
 server-side `INSERT … SELECT` a client's statement takes, over a session at
@@ -232,8 +232,8 @@ command, which requires ADMINISTRATOR. DAEMON alone is not enough. Reading the
 In `leader-follower` mode the `schedules` table and the roll-up's writes
 replicate to followers like any other table.
 
-In `consistent` mode, `INSERT … SELECT` and the `schedules` table are written on
-the leader's local store and are not proposed through raft. Another node does
-not have the definitions or the summary rows the leader wrote, and a schedule
-created on one leader is not run by the next. Use `standalone` or
-`leader-follower` for schedules.
+`consistent` mode does not support schedules: `CREATE SCHEDULE` is refused, and
+nothing runs. A server-side `INSERT … SELECT` and the `schedules` table are
+written to the local store rather than proposed through raft, so the other
+nodes would have neither the definitions nor the summary rows. Use `standalone`
+or `leader-follower` for schedules.

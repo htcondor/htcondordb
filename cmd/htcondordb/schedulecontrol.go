@@ -61,17 +61,30 @@ func newScheduler(svc *server.Service, active func() bool, log *slog.Logger) *sc
 	})
 }
 
-// acceptsWrites reports whether this node takes writes under its HA mode, which is where
-// schedules run: always in standalone, on the leader in leader-follower, and on the current raft
-// leader in consistent mode.
-func (h *haRuntime) acceptsWrites() bool {
+// runsSchedules reports whether this node runs schedules: always in standalone, on the leader in
+// leader-follower, and never in consistent mode (see restrictSchedules). It reads only fields
+// fixed before the scheduler starts.
+func (h *haRuntime) runsSchedules() bool {
 	switch h.mode {
+	case modeStandalone:
+		return true
 	case modeLeaderFollower:
 		return h.role == "leader"
-	case modeConsistent:
-		return h.coord != nil && h.coord.IsLeader()
 	default:
-		return true
+		return false
+	}
+}
+
+// errConsistentSchedules is why consistent mode runs no schedules.
+const errConsistentSchedules = "schedules are not supported in consistent HA mode: a server-side " +
+	"INSERT ... SELECT and the schedules table are written to the local store, not proposed through " +
+	"raft, so the other nodes would not have them; use standalone or leader-follower"
+
+// restrictSchedules disables schedules in an HA mode that cannot run them correctly, so CREATE
+// SCHEDULE is refused with the reason rather than accepted and never run.
+func (h *haRuntime) restrictSchedules(sched *schedule.Scheduler) {
+	if h.mode == modeConsistent {
+		sched.Disable(errConsistentSchedules)
 	}
 }
 

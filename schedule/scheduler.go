@@ -132,7 +132,7 @@ func (s *Scheduler) Disable(reason string) {
 	s.disabled = reason
 	s.entries = map[string]*entry{}
 	s.loaded = true
-	s.log.Error("schedules are disabled", "reason", reason)
+	s.log.Warn("schedules are disabled", "reason", reason)
 }
 
 // Adoptable reports why the existing table named schedules is not one this scheduler may take

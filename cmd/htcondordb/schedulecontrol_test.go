@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -206,8 +207,8 @@ func TestScheduleTableIsOwnedByTheDaemon(t *testing.T) {
 	}
 }
 
-// Schedules run where writes are accepted: always standalone, the leader in leader-follower,
-// and only the raft leader in consistent mode (a node with no coordinator yet is not one).
+// Schedules run where writes are accepted and replicate: standalone, and the leader in
+// leader-follower. Never in consistent mode, where they would not reach the other nodes.
 func TestSchedulesRunWhereWritesAreAccepted(t *testing.T) {
 	cases := []struct {
 		h    haRuntime
@@ -219,10 +220,50 @@ func TestSchedulesRunWhereWritesAreAccepted(t *testing.T) {
 		{haRuntime{mode: modeConsistent}, false},
 	}
 	for _, c := range cases {
-		if got := c.h.acceptsWrites(); got != c.want {
-			t.Errorf("%s/%s: acceptsWrites = %v, want %v", c.h.mode, c.h.role, got, c.want)
+		if got := c.h.runsSchedules(); got != c.want {
+			t.Errorf("%s/%s: runsSchedules = %v, want %v", c.h.mode, c.h.role, got, c.want)
 		}
 	}
+}
+
+// In consistent mode CREATE SCHEDULE is refused, saying why, rather than accepted and never run.
+func TestConsistentModeRefusesSchedules(t *testing.T) {
+	cat, err := db.OpenCatalog("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	h := &haRuntime{mode: modeConsistent}
+	sched := schedule.New(schedule.Config{Catalog: cat, Active: func() bool { return true },
+		Run: func(context.Context, schedule.Definition, *repl.Statement) (int, error) { return 0, nil }})
+	t.Cleanup(sched.Close)
+	h.restrictSchedules(sched)
+	_, err = sched.Create(schedule.Request{Name: "x", EveryText: "1h",
+		Statement: "INSERT INTO t SELECT a, COUNT(*) AS n FROM u GROUP BY a"}, "admin")
+	if err == nil || !strings.Contains(err.Error(), "consistent HA mode") {
+		t.Fatalf("CREATE SCHEDULE in consistent mode: %v", err)
+	}
+}
+
+// The scheduler's leadership check reads nothing the HA start-up writes: in consistent mode
+// startConsistent assigns h.coord while the scheduler may already be asking. Run with -race.
+func TestRunsSchedulesDoesNotReadCoordinator(t *testing.T) {
+	h := &haRuntime{mode: modeConsistent}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 1000; i++ {
+			_ = h.runsSchedules()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 1000; i++ {
+			h.coord = nil // stands in for startConsistent's assignment
+		}
+	}()
+	wg.Wait()
 }
 
 // The daemon's runner, end to end: the run goes through the service's own dbrpc server at the
