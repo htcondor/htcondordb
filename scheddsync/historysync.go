@@ -290,8 +290,15 @@ func (s *HistorySync) Run(ctx context.Context) error {
 	}
 }
 
-// Poll reads any newly-completed jobs and appends them. Exported for tests.
+// Poll reads any newly-completed jobs and appends them, and publishes the outcome as the status's
+// LastError. Exported for tests.
 func (s *HistorySync) Poll(ctx context.Context) error {
+	err := s.poll(ctx)
+	noteResult(&s.status, err)
+	return err
+}
+
+func (s *HistorySync) poll(ctx context.Context) error {
 	if !s.started {
 		if err := s.restore(); err != nil {
 			return err

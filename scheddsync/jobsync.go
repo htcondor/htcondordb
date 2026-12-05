@@ -423,9 +423,15 @@ func nextDelay(cur, base, idleMax time.Duration, progressed bool) time.Duration 
 	return next
 }
 
-// Poll probes the log and applies any new committed changes. Exported for synchronous
-// control in tests.
+// Poll probes the log and applies any new committed changes, and publishes the outcome as the
+// status's LastError. Exported for synchronous control in tests.
 func (s *JobSync) Poll(ctx context.Context) error {
+	err := s.poll(ctx)
+	noteResult(&s.status, err)
+	return err
+}
+
+func (s *JobSync) poll(ctx context.Context) error {
 	start := nowFn()
 	defer func() { s.mPollNanos.Add(int64(nowFn().Sub(start))) }()
 	if !s.restored {

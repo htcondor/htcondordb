@@ -1,6 +1,8 @@
 package scheddsync
 
 import (
+	"context"
+	"errors"
 	"sync/atomic"
 	"time"
 )
@@ -20,6 +22,10 @@ type SyncStatus struct {
 	LastSync   time.Time // wall-clock of the last read pass that verified the mirror against the source
 	Resyncs    int64     // cumulative durability-gap (resync) events seen (history only)
 	LastResync time.Time // time of the most recent resync event, zero if none
+	// LastError is the error the most recent read pass failed with, "" once a pass succeeds. A
+	// source that fails every pass (unreadable, or a path that names a directory) otherwise looks
+	// exactly like one that has not caught up yet: no LastSync, and a lag nobody can measure.
+	LastError string
 
 	// Diagnostics for the "partial-ad / orphan" investigation (jobs present but missing JobStatus).
 	// All are cumulative since process start, observe-only (they do not change behavior). A
@@ -101,7 +107,7 @@ func (s *JobSync) publishStatus(progressed bool) {
 	st.ReconcileSeconds = float64(s.mReconcileNanos.Load()) / 1e9
 	st.Metrics = s.metrics.status()
 	if prev := s.status.Load(); prev != nil {
-		st.LastSync = prev.LastSync
+		st.LastSync, st.LastError = prev.LastSync, prev.LastError
 	}
 	if progressed {
 		st.LastSync = now
@@ -142,12 +148,34 @@ func (s *HistorySync) publishStatus(progressed bool) {
 	st.Resyncs, st.LastResync = s.resyncs, s.lastResync
 	st.TooDeep = s.tooDeep.Load()
 	if prev := s.status.Load(); prev != nil {
-		st.LastSync = prev.LastSync
+		st.LastSync, st.LastError = prev.LastSync, prev.LastError
 	}
 	if progressed {
 		st.LastSync = nowFn()
 	}
 	s.status.Store(&st)
+}
+
+// noteResult records a read pass's outcome as the published LastError. A cancelled pass says
+// nothing about the source and leaves it as it was.
+func noteResult(p *atomic.Pointer[SyncStatus], err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	prev := p.Load()
+	if prev != nil && prev.LastError == msg {
+		return
+	}
+	var st SyncStatus
+	if prev != nil {
+		st = *prev
+	}
+	st.LastError = msg
+	p.Store(&st)
 }
 
 // nowFn is time.Now, indirected so a test can pin the clock.

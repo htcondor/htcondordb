@@ -790,6 +790,60 @@ func staleness(row *classad.ClassAd, now time.Time) (int64, bool) {
 	return min(since, maxStaleness) + min(lag, maxStaleness) + min(iv, maxStaleness), true
 }
 
+// unmeasuredReason says why staleness(row, now) is unknown, in the words a source's Reason uses.
+//
+// "No heartbeat" was the only reason given, and it was wrong whenever heartbeats were arriving on
+// time without a lag in them: the spoke withholds SpokeLagSeconds while any of its sources has no
+// measurable lag -- one not seen caught up since the spoke started, or one failing every read pass
+// -- and the row says which. The result must not change from pass to pass while nothing changes:
+// it is persisted, and a new reason rewrites the row.
+func unmeasuredReason(row *classad.ClassAd, now time.Time) string {
+	if row == nil {
+		return "no heartbeat received yet"
+	}
+	recv, ok := row.EvaluateAttrInt(HubReceivedTimeAttr)
+	if !ok {
+		return "no live heartbeat received yet"
+	}
+	if lag, ok := row.EvaluateAttrInt(syncstatus.AttrSpokeLagSeconds); ok {
+		if lag < 0 {
+			return "the spoke's heartbeat carries a negative lag"
+		}
+		if now.Unix() < recv {
+			return "the hub's clock is behind the last heartbeat's receipt time"
+		}
+		return ""
+	}
+	var parts []string
+	for _, src := range []struct{ prefix, name string }{
+		{syncstatus.Prefix("job_queue.log"), "job queue log"},
+		{syncstatus.Prefix("history"), "history file"},
+		{syncstatus.Prefix("job_epoch"), "epoch history file"},
+	} {
+		if present, ok := row.EvaluateAttrBool(src.prefix + syncstatus.SuffixFilePresent); ok && !present {
+			if src.prefix == syncstatus.Prefix("job_queue.log") {
+				parts = append(parts, "the job queue log does not exist")
+			}
+			continue
+		}
+		if _, ok := row.Lookup(src.prefix + syncstatus.SuffixCaughtUp); !ok {
+			continue // not a source this spoke tails
+		}
+		if _, ok := row.EvaluateAttrInt(src.prefix + syncstatus.SuffixLagSeconds); ok {
+			continue
+		}
+		if msg, ok := row.EvaluateAttrString(src.prefix + syncstatus.SuffixLastError); ok && msg != "" {
+			parts = append(parts, "syncing the "+src.name+" fails: "+msg)
+		} else {
+			parts = append(parts, "the "+src.name+" has not been caught up since the spoke started")
+		}
+	}
+	if len(parts) == 0 {
+		return "the spoke's heartbeat carries no measured lag"
+	}
+	return "the spoke cannot measure its lag: " + strings.Join(parts, "; ")
+}
+
 // maxStaleness caps each term of staleness (about 100 years), so a nonsense spoke value cannot
 // overflow the sum into a negative -- fresh -- staleness.
 const maxStaleness = 100 * 365 * 24 * 3600
@@ -842,8 +896,10 @@ func (h *Hub) refreshState() {
 		}
 		var stale int64
 		staleKnown := false
+		var hbRow *classad.ClassAd
 		if hb != nil {
 			if row, ok := hb.lookup(HubKey(s.schedd, syncstatus.Key)); ok {
+				hbRow = row
 				stale, staleKnown = staleness(row, now)
 				if v, ok := row.EvaluateAttrString(syncstatus.AttrSpokeVersion); ok {
 					s.spokeVersion = v
@@ -862,7 +918,11 @@ func (h *Hub) refreshState() {
 			streams[streamKey{table: t, schedd: s.schedd}] = cedarsyncStatus{
 				connected: st.Connected, synced: st.Synced, stalled: st.StalledSessions}
 		}
-		state, reason := h.stateOf(s, statuses, stale, staleKnown, fresh)
+		unmeasured := ""
+		if !staleKnown {
+			unmeasured = unmeasuredReason(hbRow, now)
+		}
+		state, reason := h.stateOf(s, statuses, stale, staleKnown, unmeasured, fresh)
 		h.logSourceState(s, state, reason)
 		byState[state]++
 		sum.Total++
@@ -999,8 +1059,8 @@ func lastSeen(s *source) time.Time {
 // stateOf decides a source's state. Precedence: retiring, then absent (not in the AP set), then a
 // restored address not yet revalidated (untrusted), then absent/untrusted for a schedd with no
 // paired spoke, then stale by measured staleness, then stale while a mutable table's stream is not
-// caught up (see notCaughtUp), else fresh.
-func (h *Hub) stateOf(s *source, statuses map[string]cedarsync.Status, stale int64, staleKnown bool, fresh int64) (string, string) {
+// caught up (see notCaughtUp), else fresh. unmeasured is why staleness is unknown, when it is.
+func (h *Hub) stateOf(s *source, statuses map[string]cedarsync.Status, stale int64, staleKnown bool, unmeasured string, fresh int64) (string, string) {
 	switch {
 	case !s.retiringSince.IsZero():
 		return StateRetiring, "left the AP set; rows are deleted when the retirement delay passes"
@@ -1015,7 +1075,10 @@ func (h *Hub) stateOf(s *source, statuses map[string]cedarsync.Status, stale int
 	case s.spokeAddress == "":
 		return StateAbsent, "no spoke advertises MirroredScheddName for this schedd"
 	case !staleKnown:
-		return StateStale, "no heartbeat with a measured lag received yet"
+		if unmeasured == "" {
+			unmeasured = "no heartbeat received yet"
+		}
+		return StateStale, unmeasured
 	case stale > fresh:
 		// No number that moves every pass: the reason is persisted, and only a change of state or
 		// reason rewrites the row. StalenessSeconds carries the amount.

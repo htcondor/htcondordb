@@ -356,6 +356,9 @@ func AddAttrs(ad *classad.ClassAd, in Input) {
 		ad.InsertAttr(p+"FileSize", s.FileSize)
 		ad.InsertAttr(p+"LagBytes", s.LagBytes)
 		ad.InsertAttrBool(p+"CaughtUp", s.CaughtUp)
+		if s.LastError != "" {
+			ad.InsertAttrString(p+"LastError", s.LastError)
+		}
 		// Partial-ad ("orphan") diagnostics (observe-only counters).
 		ad.InsertAttr(p+"SetAttrAbsentKey", s.SetAttrAbsentKey)
 		ad.InsertAttr(p+"Reconciles", s.Reconciles)
