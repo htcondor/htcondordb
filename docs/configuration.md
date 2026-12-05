@@ -138,6 +138,7 @@ there.
 | `HTCONDORDB_FEDERATE_FRESH_SECONDS` | `60` | A hub source at or under this staleness is `fresh`. |
 | `HTCONDORDB_FEDERATE_DISCOVER_INTERVAL` | `60` | Seconds between a hub's collector discovery passes. |
 | `HTCONDORDB_FEDERATE_STATE_INTERVAL` | `5` | Seconds between a hub's source-state refreshes (`federation_sources`, ad summary, metrics). |
+| `HTCONDORDB_FEDERATE_TOKEN_FILE` | — | The only IDTOKEN a hub offers its spokes; unset, it uses `SEC_TOKEN_DIRECTORY` like every other connection. |
 | `HTCONDORDB_ARCHIVE_ROTATE_INTERVAL` | `3600` | Archive-table retention sweep interval (seconds; `0` disables). |
 | `HTCONDORDB_ARCHIVE_INDEX_MIN_DEMAND` | `100` | Query count at which the maintenance pass adds an index to an archive table on its own. Demand decays with a 7-day half-life, so the default asks for a sustained read pattern rather than one afternoon of ad-hoc queries. An auto-added archive index is never auto-dropped. A negative value turns archive index auto-tune off. |
 | `HTCONDORDB_ARCHIVE_CATEGORICAL_ATTRS` | — | Categorical (string-equality) indexes on the `history` and `epoch_history` archives **in addition to** each table's built-in set (see [Schedd sync](schedd-sync.md#built-in-indexes)). Name grouping dimensions such as `AccountingGroup` or `ProjectName`: an unindexed `GROUP BY` is a full scan. Naming an attribute here that the built-in set indexes as a value index makes it categorical. Applied to an existing archive on the next start or `condor_reconfig`, backfilled in the background. Add-only. |

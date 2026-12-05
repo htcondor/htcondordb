@@ -252,11 +252,21 @@ func (m *federationManager) apply(cfg *config.Config) error {
 }
 
 // dial is the hub's spoke dial: a fresh authenticated DBSession per call, with the security
-// configuration current at the time of the call.
+// configuration current at the time of the call. HTCONDORDB_FEDERATE_TOKEN_FILE gives the hub an
+// identity for its spokes apart from the one it advertises to the collector with.
 func (m *federationManager) dial(addr string) cedarsync.Dial {
 	return func(ctx context.Context) (*dbrpc.Client, func(), error) {
-		return dbSessionDial(m.parent, m.cfg.Load(), addr, "federate")(ctx)
+		cfg := m.cfg.Load()
+		return dbSessionDial(m.parent, cfg, addr, "federate", federateTokenFile(cfg))(ctx)
 	}
+}
+
+// federateTokenFile is HTCONDORDB_FEDERATE_TOKEN_FILE, trimmed; "" when unset.
+func federateTokenFile(cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	return strings.TrimSpace(getStr(cfg, "HTCONDORDB_FEDERATE_TOKEN_FILE"))
 }
 
 // forget clears a hub whose Run returned on its own (it could not open its tables), so the next

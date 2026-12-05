@@ -14,6 +14,7 @@ import (
 	"github.com/PelicanPlatform/classad/db/replicate"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	cedarclient "github.com/htcondor/cedar/client"
+	"github.com/htcondor/cedar/security"
 	htcondor "github.com/htcondor/golang-htcondor"
 	"github.com/htcondor/golang-htcondor/config"
 
@@ -205,19 +206,24 @@ func (m *cedarSyncManager) run(ctx context.Context, cfg *config.Config, s cedarS
 
 // dialFor builds a cedarsync.Dial to the leader at addr; see dbSessionDial.
 func (m *cedarSyncManager) dialFor(cfg *config.Config, addr string) cedarsync.Dial {
-	return dbSessionDial(m.parent, cfg, addr, "cedar-sync")
+	return dbSessionDial(m.parent, cfg, addr, "cedar-sync", "")
 }
 
 // dbSessionDial builds a cedarsync.Dial that opens a fresh authenticated dbrpc session to the
 // htcondordb at addr: a normal DBSession, so any htcondordb is a source, and the level it is granted
 // is whatever the source's ALLOW_* policy gives this daemon's identity. A fresh dial per session lets
 // a reconnect recover from a dropped connection. parent bounds the connection's lifetime.
-func dbSessionDial(parent context.Context, cfg *config.Config, addr, who string) cedarsync.Dial {
+//
+// tokenFile, when set, is the only IDTOKEN the dial offers: SEC_TOKEN_DIRECTORY is not consulted,
+// so a missing or rejected file fails visibly instead of falling back to the daemon's other
+// identity.
+func dbSessionDial(parent context.Context, cfg *config.Config, addr, who, tokenFile string) cedarsync.Dial {
 	return func(dctx context.Context) (*dbrpc.Client, func(), error) {
 		sec, err := htcondor.GetSecurityConfig(cfg, command.DBSession, "CLIENT")
 		if err != nil {
 			return nil, nil, fmt.Errorf("%s: security config: %w", who, err)
 		}
+		onlyToken(sec, tokenFile)
 		sec.Command = command.DBSession
 		sec.WantSessionAttrs = dbrpc.ClientSessionAttrNames()
 		cl, err := cedarclient.ConnectAndAuthenticate(dctx, addr, sec)
@@ -228,6 +234,15 @@ func dbSessionDial(parent context.Context, cfg *config.Config, addr, who string)
 			dbrpc.WithPeerSessionAttrs(dbpeer.Attrs(cl)))
 		return c, func() { _ = c.Close(); _ = cl.Close() }, nil
 	}
+}
+
+// onlyToken makes tokenFile, when set, the only IDTOKEN sec offers.
+func onlyToken(sec *security.SecurityConfig, tokenFile string) {
+	if tokenFile == "" {
+		return
+	}
+	sec.TokenFile = tokenFile
+	sec.TokenDir = ""
 }
 
 // sinkFor creates (or reuses) the local target table/archive and a durable per-source cursor store,

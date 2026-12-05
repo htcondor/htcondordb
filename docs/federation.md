@@ -71,6 +71,7 @@ HTCONDORDB_FEDERATE_SPOKE_AP2_SCHEDD  = ap2.example.org
 | `HTCONDORDB_FEDERATE_FRESH_SECONDS` | `60` | Staleness at or under this is `fresh`. |
 | `HTCONDORDB_FEDERATE_DISCOVER_INTERVAL` | `60` | Seconds between collector discovery passes. |
 | `HTCONDORDB_FEDERATE_STATE_INTERVAL` | `5` | Seconds between recomputations of source state (`federation_sources`, the collector ad summary, metrics). |
+| `HTCONDORDB_FEDERATE_TOKEN_FILE` | unset | The only IDTOKEN the hub offers its spokes. Unset, it offers the first usable token in `SEC_TOKEN_DIRECTORY`, the same one it advertises to the collector with. Set it when the spokes should see an identity of the hub's own. |
 
 The hub's archives take the same tuning knobs as schedd sync's: `HTCONDORDB_ARCHIVE_MAX_BYTES`,
 `HTCONDORDB_HISTORY_MAX_BYTES`, `HTCONDORDB_EPOCH_HISTORY_MAX_BYTES`,
