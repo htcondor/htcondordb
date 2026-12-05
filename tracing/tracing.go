@@ -6,9 +6,9 @@
 // a caller chose to trace. The sampler is ParentBased(NeverSample) to keep it that way.
 //
 // A span carries the operation, its outcome and response size, and for a query the table,
-// row counts, scan counters and where the query's time went (its phases). It never carries the
-// constraint, which can name private attributes and their values, or the peer identity: spans
-// are exported off the host.
+// row counts, scan counters, a top-K's ORDER BY, and where the query's time went: the passes
+// it ran (its steps) and its phases. It never carries the constraint, which can name private
+// attributes and their values, or the peer identity: spans are exported off the host.
 package tracing
 
 import (
@@ -190,7 +190,7 @@ func Hook(tp trace.TracerProvider) func(context.Context, dbrpc.TracedRequest) fu
 		_, span := tracer.Start(trace.ContextWithRemoteSpanContext(ctx, parent), op.name, op.opts...)
 		return func(res dbrpc.TraceResult) {
 			if res.HasQuery {
-				phaseSpans(tracer, span, &res.Query.Phases)
+				childSpans(tracer, span, &res.Query.Phases)
 			}
 			finishSpan(span, res)
 		}
@@ -220,7 +220,51 @@ var phaseSpanNames = func() (names [collections.NumPhases]string) {
 
 func millis(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 
-// phaseSpans draws the query's sequential phases as child spans of span, at the times they ran.
+// stepSpanNames are the names of the spans drawn for a query's steps, dbrpc.<name>: for example
+// dbrpc.topk.cutoff.
+var stepSpanNames = func() (names [collections.NumSteps]string) {
+	for s := range collections.NumSteps {
+		names[s] = "dbrpc." + s.Name()
+	}
+	return names
+}()
+
+// childSpans draws what ran inside a traced query under its server span: a span per step (each
+// pass of a multi-pass query, such as a top-K's cutoff scan, its projection and its encode), and
+// the sequential phases, each under the step it ran in or, outside every step, under span.
+func childSpans(tracer trace.Tracer, span trace.Span, p *collections.QueryPhases) {
+	if !span.IsRecording() {
+		return
+	}
+	steps := p.RecordedSteps()
+	if len(steps) == 0 {
+		phaseSpans(tracer, span, p, nil, nil)
+		return
+	}
+	ctx := trace.ContextWithSpan(context.Background(), span)
+	stepSpans := make([]trace.Span, len(steps))
+	for i, st := range steps {
+		attrs := make([]attribute.KeyValue, 0, 4)
+		attrs = append(attrs,
+			attribute.Int("dbrpc.step.rows", int(st.Rows)),
+			attribute.Int("dbrpc.step.segments_scanned", int(st.SegmentsScanned)),
+			attribute.Int("dbrpc.step.segments_skipped", int(st.SegmentsSkipped)),
+		)
+		if o := st.Outcome.Name(); o != "" {
+			attrs = append(attrs, attribute.String("dbrpc.step.outcome", o))
+		}
+		_, stepSpans[i] = tracer.Start(ctx, stepSpanNames[st.Step],
+			trace.WithTimestamp(p.Start.Add(st.First)), trace.WithSpanKind(trace.SpanKindInternal),
+			trace.WithAttributes(attrs...))
+	}
+	phaseSpans(tracer, span, p, steps, stepSpans)
+	for i, st := range steps {
+		stepSpans[i].End(trace.WithTimestamp(p.Start.Add(st.End)))
+	}
+}
+
+// phaseSpans draws the query's sequential phases as child spans, at the times they ran: each
+// under the step (steps[i], drawn as stepSpans[i]) whose interval holds it, else under span.
 //
 // Only a phase that is sequential by kind (collections.Phase.Sequential: planning, the declined
 // aggregate strategies, encoding a finished answer) AND ran in one unbroken stretch this time
@@ -232,17 +276,24 @@ func millis(d time.Duration) float64 { return float64(d) / float64(time.Millisec
 //
 // The times come from the phases' own offsets from the handler's start, so a child is placed
 // where the server spent it rather than where this hook happened to run.
-func phaseSpans(tracer trace.Tracer, span trace.Span, p *collections.QueryPhases) {
+func phaseSpans(tracer trace.Tracer, span trace.Span, p *collections.QueryPhases, steps []collections.StepSpan, stepSpans []trace.Span) {
 	if !span.IsRecording() || p.Accounted() == 0 {
 		return
 	}
-	ctx := trace.ContextWithSpan(context.Background(), span)
 	for ph := range collections.NumPhases {
 		if !ph.Sequential() || !p.Contiguous(ph) {
 			continue
 		}
-		start := p.Start.Add(p.First[ph])
-		_, child := tracer.Start(ctx, phaseSpanNames[ph],
+		parent := span
+		first, end := p.First[ph], p.First[ph]+p.Dur[ph]
+		for i, st := range steps {
+			if st.First <= first && end <= st.End {
+				parent = stepSpans[i]
+				break
+			}
+		}
+		start := p.Start.Add(first)
+		_, child := tracer.Start(trace.ContextWithSpan(context.Background(), parent), phaseSpanNames[ph],
 			trace.WithTimestamp(start), trace.WithSpanKind(trace.SpanKindInternal))
 		child.End(trace.WithTimestamp(start.Add(p.Dur[ph])))
 	}
@@ -293,7 +344,7 @@ func finishSpan(span trace.Span, res dbrpc.TraceResult) {
 	case dbrpc.TraceError, dbrpc.TraceBadRequest:
 		span.SetStatus(codes.Error, status)
 	}
-	attrs := make([]attribute.KeyValue, 0, 54)
+	attrs := make([]attribute.KeyValue, 0, 56)
 	attrs = append(attrs,
 		attribute.String("dbrpc.status", status),
 		attribute.Int("dbrpc.response.frames", res.Frames),
@@ -308,6 +359,13 @@ func finishSpan(span trace.Span, res dbrpc.TraceResult) {
 			attribute.Int("dbrpc.query.limit", q.Limit),
 			attribute.Int("dbrpc.query.projection", q.Projection),
 		)
+		if q.OrderAttr != "" {
+			// A top-K's ORDER BY: an attribute name, never a value. dbrpc.query.limit is its k.
+			attrs = append(attrs,
+				attribute.String("dbrpc.query.order_attr", q.OrderAttr),
+				attribute.Bool("dbrpc.query.order_desc", q.Desc),
+			)
+		}
 		if sc := q.Scan; sc.SegmentsTotal > 0 {
 			attrs = append(attrs,
 				attribute.Int("dbrpc.scan.segments_total", sc.SegmentsTotal),
