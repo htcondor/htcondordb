@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/db"
 
 	"github.com/htcondor/htcondordb/repl"
 )
@@ -144,57 +145,93 @@ func (s *Scheduler) sourceExists(source string) bool {
 	return ok
 }
 
-// checkRetention compares the window a schedule reads with the age retention of the archive it
-// reads.
+// checkRetention compares the window a schedule reads with the retention of the archive it
+// reads -- a history archive, or the sealed archive of a continuous-aggregate view.
 //
-// The hazard: a rerun over a window that reaches past the archive's retention recomputes the
+// The hazard: a rerun over a window that reaches past what retention keeps recomputes the
 // oldest buckets from whatever rows rotation has left, and replaces the complete rows an earlier
 // run wrote with partial ones. INSERT ... SELECT never deletes, so a bucket the window no longer
-// reaches is left alone; the danger is only the part of the window older than retention.
+// reaches is left alone; the danger is only the part of the window retention may already have cut.
 //
-// What is derivable is narrow, and only that is acted on. The window's lower bound is read from
-// a top-level conjunct of the WHERE clause of the form `Attr >= <expr>` or `Attr > <expr>` whose
-// right side evaluates to a number with no row to read from -- `time() - 2*86400`,
-// `CurrentTime - 86400`, or a constant. When that bound is on the attribute the archive's age
-// retention is measured against and reaches further back than the retention keeps, the schedule
-// is refused. Every other case on an archive with retention -- no bound, a bound on another
-// attribute, a size-only retention -- is accepted with a warning naming the hazard, because the
-// window cannot be shown to be safe.
+// What is derivable is narrow, and only that is acted on. Every top-level conjunct of the WHERE
+// clause of the form `Attr >= <expr>` or `Attr > <expr>`, whose right side is arithmetic over
+// numbers and the clock, is a lower bound; the one on the attribute age retention is measured
+// against is the one that counts. When it reaches further back than the age retention keeps,
+// the schedule is refused. Everything that makes the window impossible to show safe is a
+// warning instead: no such bound, a bound only on other attributes, and any retention that is
+// not by age -- a size or segment cap, or a GC floor -- which can cut inside any window.
 func (s *Scheduler) checkRetention(source, where string) (string, error) {
-	arch, ok := s.cfg.Catalog.ArchiveTable(source)
-	if !ok {
+	arch := s.retainedArchive(source)
+	if arch == nil {
 		return "", nil
 	}
 	r := arch.Retention()
-	if r.MaxAge <= 0 && r.MaxBytes == 0 && r.MaxSegments == 0 {
+	sizeCap := r.MaxBytes > 0 || r.MaxSegments > 0
+	gcFloor := r.MinAgeAttr != "" || arch.GCFloor() > 0
+	if r.MaxAge <= 0 && !sizeCap && !gcFloor {
 		return "", nil
 	}
 	hazard := "a rerun over rows that retention has rotated out replaces complete summary rows with partial ones"
-	if r.MaxAge <= 0 {
-		return fmt.Sprintf("warning: %s's retention is by size, so whether this window reaches past it "+
-			"cannot be checked; %s", source, hazard), nil
+	var warns []string
+	if sizeCap {
+		warns = append(warns, "its retention by size (MaxBytes/MaxSegments) can drop rows inside any window")
 	}
-	attr, reach, ok := windowLowerBound(where)
-	switch {
-	case !ok:
-		return fmt.Sprintf("warning: %s keeps %s of %s, and this statement's WHERE states no lower bound "+
-			"(such as %s >= time() - <seconds>) that can be checked against it; %s",
-			source, fmtSeconds(r.MaxAge), r.MaxAgeAttr, r.MaxAgeAttr, hazard), nil
-	case !strings.EqualFold(attr, r.MaxAgeAttr):
-		return fmt.Sprintf("warning: %s's retention is measured on %s and this window is bounded on %s, "+
-			"so whether it reaches past retention cannot be checked; %s", source, r.MaxAgeAttr, attr, hazard), nil
-	case reach > r.MaxAge:
-		return "", fmt.Errorf("the window reaches %s back on %s, past the %s %s keeps; %s. "+
-			"Narrow the window to at most %s",
-			fmtSeconds(reach), attr, fmtSeconds(r.MaxAge), source, hazard, fmtSeconds(r.MaxAge))
+	if gcFloor {
+		warns = append(warns, "its GC floor can collect rows inside any window")
 	}
-	return "", nil
+	if r.MaxAge > 0 {
+		bounds := windowLowerBounds(where)
+		var on *lowerBound
+		for i := range bounds {
+			if strings.EqualFold(bounds[i].attr, r.MaxAgeAttr) && (on == nil || bounds[i].reach < on.reach) {
+				on = &bounds[i] // the tightest bound on the retention attribute is the window
+			}
+		}
+		switch {
+		case on != nil && on.reach > r.MaxAge:
+			return "", fmt.Errorf("the window reaches %s back on %s, past the %s %s keeps; %s. "+
+				"Narrow the window to at most %s",
+				fmtSeconds(on.reach), on.attr, fmtSeconds(r.MaxAge), source, hazard, fmtSeconds(r.MaxAge))
+		case on != nil:
+		case len(bounds) == 0:
+			warns = append(warns, fmt.Sprintf("it keeps %s of %s, and this statement's WHERE states no "+
+				"lower bound (such as %s >= time() - <seconds>) that can be checked against it",
+				fmtSeconds(r.MaxAge), r.MaxAgeAttr, r.MaxAgeAttr))
+		default:
+			warns = append(warns, fmt.Sprintf("its retention is measured on %s and this window is bounded "+
+				"on %s, so whether it reaches past retention cannot be checked", r.MaxAgeAttr, bounds[0].attr))
+		}
+	}
+	if len(warns) == 0 {
+		return "", nil
+	}
+	return fmt.Sprintf("warning: %s: %s; %s", source, strings.Join(warns, "; "), hazard), nil
 }
 
-// windowLowerBound finds the WHERE clause's lower bound on an attribute and how far before now
-// it reaches, in seconds. The reach is evaluated as one expression, time() - (bound), so a bound
-// written over time() or CurrentTime reads the same clock it is subtracted from.
-func windowLowerBound(where string) (string, float64, bool) {
+// retainedArchive is the archive whose retention bounds what source holds: source itself when it
+// is an archive, a continuous-aggregate view's sealed archive, or nil.
+func (s *Scheduler) retainedArchive(source string) *db.ArchiveTable {
+	if arch, ok := s.cfg.Catalog.ArchiveTable(source); ok {
+		return arch
+	}
+	if v, ok := s.cfg.Catalog.View(source); ok {
+		if arch, ok := v.SealedArchive(); ok {
+			return arch
+		}
+	}
+	return nil
+}
+
+type lowerBound struct {
+	attr  string
+	reach float64 // seconds before now
+}
+
+// windowLowerBounds finds the WHERE clause's lower bounds and how far before now each reaches,
+// in seconds. The reach is evaluated as one expression, time() - (bound), so a bound written
+// over time() or CurrentTime reads the same clock it is subtracted from.
+func windowLowerBounds(where string) []lowerBound {
+	var out []lowerBound
 	for _, conj := range topLevelConjuncts(where) {
 		m := lowerBoundRE.FindStringSubmatch(strings.TrimSpace(stripParens(conj)))
 		if m == nil || !clockArithmetic(m[3]) {
@@ -208,7 +245,15 @@ func windowLowerBound(where string) (string, float64, bool) {
 		if err != nil {
 			continue
 		}
-		return m[1], reach, true
+		out = append(out, lowerBound{attr: m[1], reach: reach})
+	}
+	return out
+}
+
+// windowLowerBound is the first of windowLowerBounds.
+func windowLowerBound(where string) (string, float64, bool) {
+	if b := windowLowerBounds(where); len(b) > 0 {
+		return b[0].attr, b[0].reach, true
 	}
 	return "", 0, false
 }

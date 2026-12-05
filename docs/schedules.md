@@ -189,14 +189,17 @@ A window that reaches past the source archive's age retention is a hazard: once
 rotation has dropped part of an old bucket, a rerun recomputes that bucket from
 what is left and replaces the complete row with a partial one.
 
-`CREATE` checks for this where it can be derived. When the `WHERE` clause has a
-top-level `Attr >= <bound>` (or `>`) whose bound is arithmetic over numbers and
-`time()`/`CurrentTime`, on the attribute the archive's age retention is measured
-against, and the window reaches further back than retention keeps, the schedule
-is refused. In every other case on an archive with retention — no such bound, a
-bound on another attribute, a retention by size only — the schedule is accepted
-with a warning. The check runs at `CREATE` only; shortening an archive's
-retention later is not checked against existing schedules.
+`CREATE` checks for this where it can be derived, on an archive source and on
+a continuous-aggregate view's sealed history. Every top-level `Attr >= <bound>`
+(or `>`) in the `WHERE` clause whose bound is arithmetic over numbers and
+`time()`/`CurrentTime` is a lower bound; the tightest one on the attribute the
+age retention is measured against is the window. When that window reaches
+further back than the age retention keeps, the schedule is refused. The
+schedule is accepted with a warning when the window cannot be shown safe: no
+such bound, bounds only on other attributes, or any retention that is not by
+age (a size or segment cap, or a GC floor), which can drop rows inside any
+window. The check runs at `CREATE` only; changing retention later is not
+checked against existing schedules.
 
 Keep the window shorter than the archive's retention, with room for how late
 rows can arrive.

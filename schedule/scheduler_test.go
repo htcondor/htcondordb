@@ -918,3 +918,67 @@ func TestDropCancelsRunningRun(t *testing.T) {
 		t.Errorf("DROP note does not say the run was cancelled: %s", note)
 	}
 }
+
+// The guard's false negatives: a size cap or GC floor beside an age limit, a checkable bound
+// hidden behind an unrelated one, and a continuous-aggregate view's sealed retention.
+func TestRetentionGuardSeesEveryLimit(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	arch, err := f.cat.CreateArchiveTable("history", db.ArchiveConfig{ZoneAttrs: []string{"EnteredHistoryTime", "QDate"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt := func(where string) string {
+		return `INSERT INTO daily SELECT time_bucket(EnteredHistoryTime, '1d') AS Day, Owner, COUNT(*) AS Jobs
+			FROM history ` + where + ` GROUP BY Day, Owner`
+	}
+	// An age limit with a size cap: the 6d window is inside the age limit, and the cap can still
+	// cut it.
+	if err := arch.SetRetention(collections.Retention{MaxAgeAttr: "EnteredHistoryTime", MaxAge: 7 * 86400, MaxBytes: 1 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	note := f.mustCreate("a", "1h", stmt("WHERE EnteredHistoryTime >= time() - 6*86400"))
+	if !strings.Contains(note, "warning") || !strings.Contains(note, "by size") {
+		t.Fatalf("a size cap beside an age limit did not warn: %q", note)
+	}
+	_, _ = f.sched.Drop("a")
+
+	// A GC floor beside an age limit.
+	if err := arch.SetRetention(collections.Retention{MaxAgeAttr: "EnteredHistoryTime", MaxAge: 7 * 86400,
+		MinAgeAttr: "EnteredHistoryTime", MinAge: 3600}); err != nil {
+		t.Fatal(err)
+	}
+	note = f.mustCreate("g", "1h", stmt("WHERE EnteredHistoryTime >= time() - 6*86400"))
+	if !strings.Contains(note, "GC floor") {
+		t.Fatalf("a GC floor did not warn: %q", note)
+	}
+	_, _ = f.sched.Drop("g")
+
+	// An unrelated bound first does not hide the one on the retention attribute.
+	if err := arch.SetRetention(collections.Retention{MaxAgeAttr: "EnteredHistoryTime", MaxAge: 7 * 86400}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.create("b", "1h", stmt("WHERE QDate >= time() - 60 && EnteredHistoryTime >= time() - 30*86400")); err == nil {
+		t.Fatal("a 30d bound on the retention attribute was accepted because another bound came first")
+	}
+	// The tighter of two bounds on the attribute is the window.
+	if note := f.mustCreate("c", "1h", stmt("WHERE EnteredHistoryTime >= time() - 30*86400 && EnteredHistoryTime >= time() - 86400")); strings.Contains(note, "warning") {
+		t.Fatalf("a 1d window warned: %q", note)
+	}
+	_, _ = f.sched.Drop("c")
+
+	// A continuous-aggregate view seals into an archive with its own retention.
+	if err := f.cat.CreateView("hourly", db.ViewSpec{BaseTable: "jobs",
+		Groups:      []db.ViewGroupCol{{Attr: "Day", Alias: "time", BucketWidth: 3600}, {Attr: "Owner", Alias: "label_owner"}},
+		Metrics:     []db.ViewMetric{{Func: db.ViewCount, Arg: "*", Alias: "metric_jobs"}},
+		Cardinality: 1000, Retention: 86400}); err != nil {
+		t.Fatal(err)
+	}
+	other, _ := f.cat.CreateTable("rollup2")
+	_ = other.SetPrimaryKey([]string{"label_owner"})
+	_, err = f.create("v", "1h", `INSERT INTO rollup2 SELECT label_owner, SUM(metric_jobs) AS Jobs FROM hourly
+		WHERE time >= time() - 7*86400 GROUP BY label_owner`)
+	if err == nil || !strings.Contains(err.Error(), "past the 1d hourly keeps") {
+		t.Fatalf("a 7d window over a view keeping 1d: %v", err)
+	}
+}
