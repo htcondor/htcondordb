@@ -104,7 +104,7 @@ func arrowColumn(it SelectItem, byName map[string]arrowtype.Decision) (arrowtype
 		// x and COUNT(x) reports how many rows have it, so skipping the check here
 		// because the RESULT type does not depend on the column was a disclosure: an
 		// unprivileged peer could count a private attribute it cannot read.
-		if it.Col != "" && it.Col != "*" {
+		if it.Col != "" && it.Col != "*" && !it.AggArgExpr {
 			if _, err := sourceColumn(it.Col, byName, "count"); err != nil {
 				return arrowtype.Decision{}, err
 			}
@@ -114,6 +114,11 @@ func arrowColumn(it SelectItem, byName map[string]arrowtype.Decision) (arrowtype
 		// A mean is not the column's type even when the column is an integer, and
 		// declaring it int64 would truncate every result that is not whole.
 		return realColumn("aggregate-avg", "a mean is a real number whatever it averaged"), nil
+	case it.AggArgExpr || it.BucketExpr:
+		// An aggregate or a bucket over an expression: no measurement of the table types it,
+		// as for any computed expression below. The server refuses one reading a private
+		// attribute for a reader not entitled to it.
+		return textColumn("expression", "an aggregate or bucket over a computed expression, which no measurement of the table types"), nil
 	case it.Agg == "SUM", it.Agg == "MIN", it.Agg == "MAX":
 		src, err := sourceColumn(it.Col, byName, strings.ToLower(it.Agg))
 		if err != nil {

@@ -454,9 +454,18 @@ func (p *parser) peekAheadOp(n int, op string) bool {
 // takes an attribute name, not an expression -- is still the right one there.
 func validateAggArgs(st *Statement) error {
 	if st.IsJoin() {
+		for _, a := range aggCallOrder(st) {
+			if a.ArgExpr {
+				return fmt.Errorf("%s(%s): an expression argument is not supported in a join; "+
+					"aggregate a qualified attribute", a.Func, a.Arg)
+			}
+		}
 		return nil
 	}
 	for _, a := range aggCallOrder(st) {
+		if a.ArgExpr {
+			continue // an expression; the server evaluates it over the one table
+		}
 		if strings.Contains(a.Arg, ".") {
 			return fmt.Errorf("%s(%s) is only meaningful in a join, where an attribute has "+
 				"to say which table it comes from; over one table an aggregate takes a bare "+

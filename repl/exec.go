@@ -1542,6 +1542,10 @@ func aggregateTierLine(s collections.ScanStats) string {
 	case collections.TierScan:
 		return fmt.Sprintf("  answered by: record scan (%d record(s) read, %d reassembled) -- the accelerator "+
 			"did not cover this aggregate", s.RecordsVisited, s.RecordsReassembled)
+	case collections.TierVector:
+		return fmt.Sprintf("  answered by: columnar accelerator, expressions vectorized (expression-blocks: "+
+			"%d vectorized, %d record by record; %d exception record(s); %d record(s) in windows without columns)",
+			s.ExprBlocksVector, s.ExprBlocksRecord, s.ExprRecordExceptions, s.ExprRowRecords)
 	}
 	// TierUnreported: a server that predates the tier field. Fall back to the inference.
 	if s.SegmentsTotal == 0 && s.RecordsVisited == 0 {
@@ -1641,9 +1645,14 @@ func (e *Executor) describePlan(st *Statement) []string {
 		}
 	}
 	switch {
+	case aggregate && computedGroupKey(st) && st.AsOf == "":
+		// The server evaluates the key (GroupCol.Expr); a server too old to falls back to the
+		// client-side grouping below at run time.
+		out = append(out, "  path: server-side grouping on a computed key (the server evaluates the "+
+			"expression; only the grouped result crosses the wire)")
 	case aggregate && computedGroupKey(st):
-		// execSelect groups a computed key here, over fetched rows: the server groups by
-		// attribute values only, so every matching row crosses the wire.
+		// An AS OF read groups a computed key here, over fetched rows: the server aggregate has no
+		// point-in-time variant, so every matching row crosses the wire.
 		if proj := e.scanAttrs(st); proj != nil {
 			transport := "old-ClassAd text projection"
 			if e.wireEligible(st.Table) {
@@ -1743,12 +1752,14 @@ func (e *Executor) execSelect(st *Statement) (*Result, error) {
 			//
 			// A computed group key is the exception whichever table it is: the server groups
 			// by raw attribute values, so an expression key cannot be pushed down at all.
-			if st.AsOf == "" && !exprKey {
+			// A computed key is grouped by the server evaluating it (GroupCol.Expr); a server
+			// too old to do so refuses, and the rows are grouped here instead.
+			if st.AsOf == "" {
 				res, err := e.execAggregateBucketServer(st)
 				if err == nil {
 					return res, nil
 				}
-				if !bucketPushdownUnsupported(err) {
+				if !bucketPushdownUnsupported(err) && !exprPushdownUnsupported(err) {
 					return nil, err
 				}
 			}
@@ -2036,6 +2047,9 @@ func (e *Executor) execAggregate(st *Statement, groupBy []string) (*Result, erro
 	}
 	aggs, groupIdx := aggSpecs(st, groupBy)
 	rows, err := e.c.AggregateTable(e.opCtx(), st.Table, constraint(st.Where), groupBy, aggs)
+	if exprPushdownUnsupported(err) {
+		return e.execAggregateAsOf(st, groupBy) // client-side fetch-and-reduce
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2049,7 +2063,7 @@ func (e *Executor) execAggregate(st *Statement, groupBy []string) (*Result, erro
 func (e *Executor) execArchiveAggregate(st *Statement, groupBy []string) (*Result, error) {
 	aggs, groupIdx := aggSpecs(st, groupBy)
 	rows, err := e.archiveAggregateRows(st.Table, constraint(st.Where), groupBy, aggs)
-	if errors.Is(err, dbrpc.ErrArchiveAggregateUnsupported) {
+	if errors.Is(err, dbrpc.ErrArchiveAggregateUnsupported) || exprPushdownUnsupported(err) {
 		return e.execAggregateAsOf(st, groupBy) // client-side fetch-and-reduce fallback
 	}
 	if err != nil {
@@ -2341,6 +2355,12 @@ func bucketPushdownUnsupported(err error) bool {
 		errors.Is(err, dbrpc.ErrFilteredAggregateUnsupported)
 }
 
+// exprPushdownUnsupported reports whether err means the server cannot evaluate a group or
+// argument expression itself, so the caller should reduce client-side over the rows instead.
+func exprPushdownUnsupported(err error) bool {
+	return errors.Is(err, dbrpc.ErrGroupExprUnsupported) || errors.Is(err, dbrpc.ErrAggExprUnsupported)
+}
+
 func (e *Executor) execAggregateBucketServer(st *Statement) (*Result, error) {
 	proj, err := positionalGroupProjector(st)
 	if err != nil {
@@ -2352,8 +2372,17 @@ func (e *Executor) execAggregateBucketServer(st *Statement) (*Result, error) {
 		if it.GroupLevel() {
 			continue
 		}
-		// A plain group column has BucketWidth 0; a time_bucket item carries its width.
-		groups = append(groups, dbrpc.GroupCol{Attr: it.Col, BucketWidth: it.BucketWidth})
+		// A plain group column has BucketWidth 0; a time_bucket item carries its width. A
+		// computed key -- an expression, or a time_bucket over one -- is grouped by the server
+		// evaluating it (dbrpc.GroupCol.Expr).
+		g := dbrpc.GroupCol{Attr: it.Col, BucketWidth: it.BucketWidth}
+		switch {
+		case it.Expr != "":
+			g.Expr = it.Expr
+		case it.Bucket && it.BucketExpr:
+			g.Expr = it.Col
+		}
+		groups = append(groups, g)
 	}
 	// Archives and mutable tables have separate aggregate opcodes; both carry group bucket
 	// widths, so the only difference here is which one to call. The archive goes through
@@ -2432,7 +2461,13 @@ func (e *Executor) execAggregateBucket(st *Statement) (*Result, error) {
 				continue
 			}
 			if it.Bucket {
-				sec, ok := ad.EvaluateAttrNumber(it.Col)
+				var sec float64
+				var ok bool
+				if it.BucketExpr {
+					sec, ok = bucketExprNumber(it.Col, ad)
+				} else {
+					sec, ok = ad.EvaluateAttrNumber(it.Col)
+				}
 				if !ok {
 					drop = true // undefined bucket timestamp: row falls out of the series
 					break
@@ -2518,7 +2553,7 @@ func bucketFloorSec(sec float64, width int64) (int64, bool) {
 // select over the row's member ad, so it is compiled once and evaluated per row. An argument
 // that does not compile reads as undefined, which the reducers already skip.
 func aggArgEval(arg string) func(*classad.ClassAd) classad.Value {
-	if !strings.Contains(arg, ".") {
+	if isBareIdent(arg) {
 		return func(ad *classad.ClassAd) classad.Value { return ad.EvaluateAttr(arg) }
 	}
 	ex, err := classad.ParseExpr(arg)
@@ -3266,4 +3301,14 @@ func unquoteClassAd(lit string) string {
 func trimFloat(f float64) string {
 	s := strconv.FormatFloat(f, 'g', -1, 64)
 	return s
+}
+
+// bucketExprNumber evaluates a time_bucket expression over one ad, as a number.
+func bucketExprNumber(src string, ad *classad.ClassAd) (float64, bool) {
+	ex, err := classad.ParseExpr(src)
+	if err != nil {
+		return 0, false
+	}
+	f, err := ex.Eval(ad).NumberValue()
+	return f, err == nil
 }

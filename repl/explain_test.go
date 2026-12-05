@@ -63,10 +63,8 @@ func TestExplainAnalyze(t *testing.T) {
 	mustContain(t, plan, "returned=1")
 }
 
-// TestExplainComputedGroupKey pins the report for a grouping the server cannot do. A DISTINCT or
-// GROUP BY over an expression fetches every matching row and groups it here, so the plan must not
-// name a server-side aggregate, and ANALYZE must report the rows fetched and the server's scan --
-// it printed "only the result crosses the wire" with no row counts.
+// TestExplainComputedGroupKey pins the report for a grouping by an expression: the server
+// evaluates the key, so the plan names a server-side grouping and fetches no rows.
 func TestExplainComputedGroupKey(t *testing.T) {
 	e, cleanup := filterExec(t) // jobs: 7 rows, Cpus 1,2,4,8,1,2,16
 	defer cleanup()
@@ -76,17 +74,10 @@ func TestExplainComputedGroupKey(t *testing.T) {
 		"SELECT Cpus * 2 AS c2, COUNT(*) FROM jobs GROUP BY c2",
 	} {
 		plan := explainText(t, e, "EXPLAIN "+sql)
-		mustContain(t, plan, "path: client-side grouping on a computed key")
-		mustContain(t, plan, "attrs=[Cpus]")
-		if strings.Contains(plan, "server-side aggregate") {
-			t.Errorf("%s: plan names a server-side aggregate:\n%s", sql, plan)
-		}
-
+		mustContain(t, plan, "path: server-side grouping on a computed key")
 		out := explainText(t, e, "EXPLAIN ANALYZE "+sql)
-		mustContain(t, out, "rows: fetched=7  returned=5")
-		mustContain(t, out, "group=")
-		if strings.Contains(out, "only the result crosses the wire") {
-			t.Errorf("%s: ANALYZE reports a server-side aggregate:\n%s", sql, out)
+		if strings.Contains(out, "rows: fetched=") {
+			t.Errorf("%s: ANALYZE reports fetched rows for a server-side grouping:\n%s", sql, out)
 		}
 	}
 	// The plain-attribute DISTINCT is still the server's.
@@ -99,15 +90,11 @@ func TestExplainComputedGroupKeyArchive(t *testing.T) {
 	defer cleanup()
 
 	plan := explainText(t, e, "EXPLAIN SELECT DISTINCT JobStatus + 1 FROM history")
-	mustContain(t, plan, "path: client-side grouping on a computed key (projected row scan, old-ClassAd text projection")
-	if strings.Contains(plan, "columnar aggregate") {
-		t.Errorf("plan names the archive's columnar aggregate:\n%s", plan)
-	}
+	mustContain(t, plan, "path: server-side grouping on a computed key")
 	out := explainText(t, e, "EXPLAIN ANALYZE SELECT DISTINCT JobStatus + 1 FROM history")
-	mustContain(t, out, fmt.Sprintf("rows: fetched=%d  returned=1", days*perDay))
-	mustContain(t, out, fmt.Sprintf("records visited=%d", days*perDay))
-	if strings.Contains(out, "only the result crosses the wire") {
-		t.Errorf("ANALYZE reports a server-side aggregate:\n%s", out)
+	mustContain(t, out, "answered by:")
+	if strings.Contains(out, "rows: fetched=") {
+		t.Errorf("ANALYZE reports fetched rows for a server-side grouping:\n%s", out)
 	}
 }
 
