@@ -160,7 +160,9 @@ Times are Unix seconds and are absent until the event first happens.
 ### `CoveredThrough`
 
 `CoveredThrough` is the instant the latest successful run started. Every source
-row committed to htcondordb before that instant was visible to that run.
+row committed to htcondordb before that instant was visible to that run. For an
+archive that includes rows appended but not yet flushed to disk, which is how
+schedd sync appends history: an appended row is readable at once.
 
 What a reader may conclude, for a summary row whose bucket ends before
 `CoveredThrough` and which the run's `WHERE` still reached:

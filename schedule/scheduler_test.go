@@ -982,3 +982,59 @@ func TestRetentionGuardSeesEveryLimit(t *testing.T) {
 		t.Fatalf("a 7d window over a view keeping 1d: %v", err)
 	}
 }
+
+// CoveredThrough's premise: a run sees every archive row appended before it starts -- rows in
+// sealed segments, rows read through the columnar accelerator, and rows appended with
+// AppendDeferred (schedd sync's path) and not yet flushed.
+func TestRunSeesEveryArchiveRowAppendedBeforeStart(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	arch, err := f.cat.CreateArchiveTable("history", db.ArchiveConfig{SegmentSize: 64 << 10,
+		ZoneAttrs: []string{"EnteredHistoryTime"}, ValueAttrs: []string{"EnteredHistoryTime"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	add := func(k int, deferred bool) {
+		for i := 0; i < k; i++ {
+			a := classad.New()
+			a.InsertAttrString("Owner", []string{"alice", "bob", "carol"}[n%3])
+			a.InsertAttr("Day", 1)
+			a.InsertAttr("RemoteWallClockTime", 1)
+			a.InsertAttr("EnteredHistoryTime", time.Now().Unix())
+			a.InsertAttrString("Pad", strings.Repeat("x", 200)) // several sealed segments
+			if deferred {
+				err = arch.AppendDeferred(a)
+			} else {
+				err = arch.Append(a)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			n++
+		}
+	}
+	add(800, false)
+	if !arch.BuildAndEnableSchemaScan(4096, 32) {
+		t.Fatal("the columnar accelerator did not build")
+	}
+	add(150, false)
+	add(37, true) // appended, not flushed
+	f.mustCreate("h", "1h", `INSERT INTO daily SELECT Day, Owner, COUNT(*) AS Jobs, SUM(RemoteWallClockTime) AS WallSec
+		FROM history WHERE EnteredHistoryTime >= time() - 86400 GROUP BY Day, Owner`)
+	f.tick(0)
+	total := int64(0)
+	tbl, _ := f.cat.Table("daily")
+	for _, k := range tbl.Keys() {
+		if a, ok := tbl.LookupClassAd(k); ok && !db.IsSystemKey(k) {
+			j, _ := a.EvaluateAttrInt("Jobs")
+			total += j
+		}
+	}
+	if segs := arch.Stats().Segments; segs < 2 {
+		t.Fatalf("the archive has %d segments; the test needs sealed ones", segs)
+	}
+	if total != int64(n) {
+		t.Fatalf("the run counted %d of the %d rows appended before it started", total, n)
+	}
+}
