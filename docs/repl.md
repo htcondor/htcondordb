@@ -732,15 +732,19 @@ query shapes (all tables): 18204 queries aggregated over 4h12m, 23 shape(s) trac
 #1  QueryRawWire jobs   count 8421   total 12m4s   mean 86ms   max 1.4s   rows 2101340
     where: (completiondate >= ? && owner == ?)
     projection: none -- every attribute of every matched ad crossed the wire
-    segments: 101052 scanned, 0 pruned (0% skipped) over 8421 measured instance(s)
+    segments: 101052 scanned, 0 pruned (0% pruned) over 8421 measured instance(s)
     slowest: 1.4s  rows 18420  user alice@example  segments 12/12 scanned  at 09:40:11
       CompletionDate >= 1761300000 && Owner == "alice"
 ```
 
 Two of those lines are what make the report diagnostic rather than descriptive:
 `projection:` says whether the client pulled whole ads instead of projecting
-server-side, and `segments:` says how much of the scan was skipped — which
+server-side, and `segments:` says how much of the scan the zone maps pruned — which
 separates "slow because the window is big" from "slow because nothing pruned".
+An ordered top-K (`ORDER BY ... LIMIT`) also skips the segments whose bound on
+the order attribute cannot beat the rows already in hand; those are not in the
+`segments:` ratio, and an exemplar names them (`segments 3/67 scanned, 64
+skipped by order`). `EXPLAIN ANALYZE` reports them as `skipped-by-order=`.
 
 An aggregate (a `GROUP BY`, or any query that reduces rather than returns rows)
 is reported with its grouping, because here the grouping decides the work rather
@@ -752,7 +756,7 @@ does not cover, rebuilds every matched record:
 #2  ArchiveAggregate history   count 288   total 6m2s   mean 1.2s   max 4.1s   groups 11520
     where: (enteredhistorytime >= ?)
     group by: owner, enteredhistorytime/3600   aggregates: count(*), sum(remotewallclocktime)
-    segments: 228096 scanned, 0 pruned (0% skipped) over 288 measured instance(s)
+    segments: 228096 scanned, 0 pruned (0% pruned) over 288 measured instance(s)
     slowest: 4.1s  groups 40  user alice@example  segments 792/792 scanned  tier scan  at 09:41:02
       EnteredHistoryTime >= 1761300000
 ```

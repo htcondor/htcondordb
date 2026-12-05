@@ -188,10 +188,14 @@ func scanLine(sh dbrpc.QueryShapeStat) string {
 	if total > 0 {
 		pct = 100 * float64(sh.SegmentsPruned) / float64(total)
 	}
-	// Reported as counts and a ratio, with no verdict attached: whether 0% skipped is a
+	// Reported as counts and a ratio, with no verdict attached: whether 0% pruned is a
 	// problem depends on whether the table has zone maps on the filtered attribute at
 	// all, which this report cannot see. The ratio next to the duration is the signal.
-	return fmt.Sprintf("segments: %d scanned, %d pruned (%.0f%% skipped) over %d measured instance(s)",
+	//
+	// The ratio is of zone-map pruning alone. The shape aggregate does not total the segments
+	// an ordered top-K walk never reached, so a top-K shape can read "0% pruned" while it
+	// skipped nearly every segment; its exemplars carry that count.
+	return fmt.Sprintf("segments: %d scanned, %d pruned (%.0f%% pruned) over %d measured instance(s)",
 		sh.SegmentsScanned, sh.SegmentsPruned, pct, sh.ScanSamples)
 }
 
@@ -206,6 +210,10 @@ func exemplarScan(ex dbrpc.QueryExemplar) string {
 	out := ""
 	if ex.Scan.SegmentsTotal > 0 {
 		out = fmt.Sprintf("  segments %d/%d scanned", ex.Scan.SegmentsScanned, ex.Scan.SegmentsTotal)
+		// The total includes the segments an ordered top-K walk never reached.
+		if ex.Scan.SegmentsOrderSkipped > 0 {
+			out += fmt.Sprintf(", %d skipped by order", ex.Scan.SegmentsOrderSkipped)
+		}
 	}
 	// Which strategy answered, for the paths that report one. It is the difference
 	// between an aggregate served from segment metadata and the same aggregate rebuilding
