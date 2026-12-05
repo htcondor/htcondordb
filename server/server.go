@@ -1,7 +1,7 @@
 // Package server is the htcondordb service: it wraps the embedded ClassAd-log
 // database (package db) and its RPC server (package dbrpc) behind an HTCondor
-// CEDAR command, enforcing HTCondor's READ / WRITE / DAEMON authorization on
-// every connection.
+// CEDAR command, enforcing HTCondor's READ / WRITE / ADMINISTRATOR / DAEMON
+// authorization on every connection.
 //
 // One authenticated CEDAR connection carries an entire dbrpc multiplex. The
 // access level is decided once, at connection time: the highest level the
@@ -14,8 +14,12 @@
 //     constraint that references one is refused.
 //   - WRITE -> read/write of ads in tables no in-process writer owns; private
 //     attributes are still stripped, and administrative actions are refused.
-//   - DAEMON -> WRITE plus private attributes, the administrative table
-//     actions (indexes, encryption, truncate, retention, ...), and the
+//   - ADMINISTRATOR -> WRITE plus operator maintenance (indexes, compaction,
+//     schema, truncate, retention, snapshot of an encrypted table, restore, ...);
+//     private attributes are still stripped, and the DAEMON-only requests
+//     (encryption, backup key, exporters) are refused.
+//   - DAEMON -> WRITE plus private attributes, every administrative table
+//     action (operator maintenance and the DAEMON-only ones), and the
 //     HA/replication surface (separate commands).
 //
 // The level is recomputed per connection, so a reconfigure that changes the
@@ -43,7 +47,7 @@ import (
 // Authorizer reports whether an authenticated peer is allowed at an HTCondor
 // authorization level. It has the same shape as cedarserver.Server.Authorizer
 // (and authz.Policy.Authorize): perm is a DCpermission name ("READ", "WRITE",
-// "DAEMON"), peerAddr is the peer's "host:port", user is the mapped FQU.
+// "ADMINISTRATOR", "DAEMON"), peerAddr is the peer's "host:port", user is the mapped FQU.
 type Authorizer func(perm, peerAddr, user string) bool
 
 // Level is the effective access a connection was authorized at.
@@ -54,7 +58,12 @@ const (
 	LevelRead Level = iota
 	// LevelWrite is full read/write access.
 	LevelWrite
-	// LevelDaemon is WRITE plus the daemon/HA control surface.
+	// LevelAdministrator is WRITE plus operator maintenance, with private attributes still
+	// stripped. In HTCondor neither ADMINISTRATOR nor DAEMON implies the other; it is ordered
+	// below DAEMON because DAEMON is served everything ADMINISTRATOR is.
+	LevelAdministrator
+	// LevelDaemon is WRITE plus private attributes, every admin action, and the daemon/HA
+	// control surface.
 	LevelDaemon
 )
 
@@ -62,6 +71,8 @@ func (l Level) String() string {
 	switch l {
 	case LevelDaemon:
 		return "DAEMON"
+	case LevelAdministrator:
+		return "ADMINISTRATOR"
 	case LevelWrite:
 		return "WRITE"
 	default:
@@ -76,7 +87,7 @@ type Config struct {
 	Dir string
 
 	// Authorize escalates an authenticated connection's level: after the CEDAR
-	// server has gated the command at READ, the handler probes WRITE then DAEMON
+	// server has gated the command at READ, the handler probes DAEMON, ADMINISTRATOR, then WRITE
 	// on the peer's identity. Pass authz.Policy.Authorize. Required.
 	Authorize Authorizer
 
@@ -464,7 +475,7 @@ func (s *Service) RPC() *dbrpc.Server { return s.rpc }
 
 // RegisterOn wires the DB session command onto a CEDAR command server. It is
 // registered at READ: the server's Authorizer admits any authorized reader, and
-// the handler escalates to WRITE/DAEMON per identity.
+// the handler escalates to WRITE/ADMINISTRATOR/DAEMON per identity.
 func (s *Service) RegisterOn(srv *cedarserver.Server) {
 	srv.Handle(command.DBSession, s.handleSession, "READ")
 }
@@ -612,6 +623,11 @@ func serveOptionsFor(level Level) dbrpc.ServeOptions {
 		// HTCondor daemons, where secret material is a DAEMON-level capability, not WRITE.
 		// DAEMON also carries the privileged admin surface (e.g. the encryption toggle).
 		return dbrpc.ServeOptions{ReadOnly: false, IncludePrivate: true, Privileged: true}
+	case LevelAdministrator:
+		// ADMINISTRATOR is the people operating the daemon: operator maintenance (indexes,
+		// compaction, truncate, retention, ...) but not private attributes, and not the
+		// DAEMON-only requests that hand out or change what keeps secrets.
+		return dbrpc.ServeOptions{ReadOnly: false, IncludePrivate: false, Administrator: true}
 	case LevelWrite:
 		// WRITE may read and write ads but does NOT see private attributes: a submitter
 		// can add/update jobs without gaining visibility into other principals' secrets.
@@ -624,7 +640,7 @@ func serveOptionsFor(level Level) dbrpc.ServeOptions {
 // effectiveLevel returns the level the connection is served at, and the level the ALLOW_/DENY_
 // tables alone grant its identity. The command was already gated at READ -- by the server's
 // Authorizer and by the session's authorization bounding set -- so a peer that reaches here holds
-// at least READ; we escalate by probing DAEMON, then WRITE.
+// at least READ; we escalate by probing DAEMON, then ADMINISTRATOR, then WRITE.
 //
 // A level counts only if the identity is authorized at it AND it lies inside the session's
 // bounding set, which is how an HTCondor daemon decides a level inside a command handler
@@ -650,12 +666,14 @@ func (s *Service) effectiveLevel(c *cedarserver.Conn) (level, allowed Level) {
 	return s.levelWithin(addr, user, c.InAuthorizationBoundingSet), allowed
 }
 
-// levelWithin returns the highest of DAEMON and WRITE that inBound admits and the identity is
-// authorized at, or READ.
+// levelWithin returns the highest of DAEMON, ADMINISTRATOR and WRITE that inBound admits and the
+// identity is authorized at, or READ.
 func (s *Service) levelWithin(addr, user string, inBound func(perm string) bool) Level {
 	switch {
 	case inBound("DAEMON") && s.authorize("DAEMON", addr, user):
 		return LevelDaemon
+	case inBound("ADMINISTRATOR") && s.authorize("ADMINISTRATOR", addr, user):
+		return LevelAdministrator
 	case inBound("WRITE") && s.authorize("WRITE", addr, user):
 		return LevelWrite
 	default:

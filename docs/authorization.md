@@ -12,12 +12,21 @@ connection):
 - **WRITE** — read/write of ads in tables no in-process writer owns (see
   below). Private attributes are still stripped: a submitter can add and update
   jobs without seeing other principals' secrets.
-- **DAEMON** — WRITE plus private attributes, the administrative table actions
-  (index/hot/compact/retrain, encryption, truncate, retention, rotate), and the
+- **ADMINISTRATOR** — WRITE plus operator maintenance: the administrative table
+  actions other than `encrypt.set` and `backup.key` (index/hot/compact/rewrite/
+  retrain/schema/analyze, time travel, truncate, retention, rotate),
+  convert-to-memory, snapshot of an encrypted table, restore, and resetting
+  query statistics. Private attributes are still stripped.
+- **DAEMON** — WRITE plus private attributes, every administrative table action
+  (operator maintenance, encryption, backup key), exporter management, and the
   HA/replication surface (commit stream, raft transport, cluster control).
 
-The command is registered at READ; the handler escalates to WRITE/DAEMON by
-re-checking the `ALLOW_`/`DENY_` policy on the peer. Private stripping and
+Neither ADMINISTRATOR nor DAEMON implies the other in HTCondor; an identity
+authorized at both is served at DAEMON, which admits everything ADMINISTRATOR
+does.
+
+The command is registered at READ; the handler escalates to
+WRITE/ADMINISTRATOR/DAEMON by re-checking the `ALLOW_`/`DENY_` policy on the peer. Private stripping and
 read-only enforcement are implemented in `dbrpc` via per-connection
 `ServeOptions`.
 

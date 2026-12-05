@@ -313,6 +313,7 @@ func finishSpan(span trace.Span, res dbrpc.TraceResult) {
 				attribute.Int("dbrpc.scan.segments_total", sc.SegmentsTotal),
 				attribute.Int("dbrpc.scan.segments_pruned", sc.SegmentsPruned),
 				attribute.Int("dbrpc.scan.segments_scanned", sc.SegmentsScanned),
+				attribute.Int("dbrpc.scan.segments_order_skipped", sc.SegmentsOrderSkipped),
 				attribute.Int("dbrpc.scan.segments_indexed", sc.SegmentsIndexed),
 				attribute.Int("dbrpc.scan.records_visited", sc.RecordsVisited),
 				attribute.Int("dbrpc.scan.records_reassembled", sc.RecordsReassembled),

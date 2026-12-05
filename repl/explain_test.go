@@ -220,3 +220,30 @@ func TestAggregateTierLineNamesTheTier(t *testing.T) {
 		}
 	}
 }
+
+// TestExplainAnalyzeTopKNamesOrderSkipped: an ordered top-K over a zone-mapped archive reaches
+// only the segments whose bound on the order attribute can beat the k-th value in hand. Those it
+// never reached are in the segment total, so the scan line names them; without that it reads
+// "scanned=1 pruned=0 of 77" and the rest are unaccounted for.
+func TestExplainAnalyzeTopKNamesOrderSkipped(t *testing.T) {
+	e, cleanup, _ := archiveExecBucketed(t, 10, 200)
+	defer cleanup()
+
+	out := explainText(t, e, "EXPLAIN ANALYZE SELECT Owner, CompletionDate FROM history ORDER BY CompletionDate DESC LIMIT 5")
+	var scanned, pruned, skipped, total int
+	found := false
+	for _, line := range strings.Split(out, "\n") {
+		if _, err := fmt.Sscanf(strings.TrimSpace(line), "scan: segments scanned=%d pruned=%d skipped-by-order=%d of %d",
+			&scanned, &pruned, &skipped, &total); err == nil {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("the top-K scan line does not name the order-skipped segments:\n%s", out)
+	}
+	if skipped == 0 || scanned+pruned+skipped != total {
+		t.Errorf("scanned=%d pruned=%d skipped-by-order=%d do not account for %d segments:\n%s",
+			scanned, pruned, skipped, total, out)
+	}
+}

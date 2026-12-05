@@ -2,11 +2,12 @@
 //
 // It serves the embedded ClassAd-log database (a transactional key/ad store with
 // constraint queries, matchmaking, ordered indexes, and change watches) over a
-// single CEDAR command, enforcing HTCondor READ / WRITE / DAEMON authorization:
+// single CEDAR command, enforcing HTCondor READ / WRITE / ADMINISTRATOR / DAEMON authorization:
 //
 //   - READ  clients get a read-only view with private attributes stripped;
 //   - WRITE clients get full read/write;
-//   - DAEMON clients additionally reach the HA/replication surface.
+//   - ADMINISTRATOR clients additionally run operator maintenance (indexes, compaction, ...);
+//   - DAEMON clients additionally see private attributes and reach the HA/replication surface.
 //
 // It runs under condor_master like any DaemonCore daemon (shared-port endpoint,
 // DC_SET_READY / DC_CHILDALIVE, privilege drop on start, SIGHUP reconfigure),

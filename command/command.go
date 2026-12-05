@@ -15,9 +15,10 @@ const (
 	// DBSession is the multiplexed dbrpc session. A single authenticated CEDAR
 	// connection carries the whole dbrpc mux (transactions, queries, watches).
 	// It is registered at READ so any authorized reader may open it; the
-	// handler then re-checks WRITE/DAEMON on the authenticated identity to pick
-	// the effective access level (read-only + private-stripped at READ, full at
-	// WRITE, replication/administrative surface at DAEMON).
+	// handler then re-checks WRITE/ADMINISTRATOR/DAEMON on the authenticated
+	// identity to pick the effective access level (read-only + private-stripped at
+	// READ, full at WRITE, operator maintenance at ADMINISTRATOR, private
+	// attributes and the replication/administrative surface at DAEMON).
 	DBSession = Base + 0 // 74000
 
 	// DBReplicate is the leader->follower commit stream in "leader-follower" HA

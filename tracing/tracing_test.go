@@ -214,6 +214,7 @@ func TestFinishSpan(t *testing.T) {
 	q.Scan.RecordsVisited, q.Scan.RecordsReassembled, q.Scan.RecordsColumnDecided, q.Scan.RowsMatched = 100, 7, 90, 1
 	q.Scan.RecordsConjunctRejected, q.Scan.RecordsNarrowMatched, q.Scan.RecordsClosureReassembled = 11, 12, 13
 	q.Scan.SegmentsIndexSkipped, q.Scan.SegmentsUnindexed, q.Scan.IndexCandidates = 14, 15, 16
+	q.Scan.SegmentsOrderSkipped = 17
 	q.Scan.Tier = collections.TierIndex
 	q.Columns.Rows, q.Columns.VectorBlocks, q.Columns.ScopeBlocks, q.Columns.PrunedBlocks, q.Columns.RowWindows = 1, 2, 1, 5, 1
 	q.Columns.ChurnBlocks, q.Columns.EmptyBlocks, q.Columns.PrunedSegs = 21, 22, 23
@@ -226,8 +227,8 @@ func TestFinishSpan(t *testing.T) {
 		"dbrpc.scan.records_conjunct_rejected": 11, "dbrpc.scan.records_narrow_matched": 12,
 		"dbrpc.scan.records_closure_reassembled": 13, "dbrpc.scan.segments_index_skipped": 14,
 		"dbrpc.scan.segments_unindexed": 15, "dbrpc.scan.index_candidates": 16,
-		"dbrpc.columns.vector_blocks": 2, "dbrpc.columns.scope_blocks": 1, "dbrpc.columns.pruned_blocks": 5,
-		"dbrpc.columns.row_windows": 1, "dbrpc.columns.churn_blocks": 21, "dbrpc.columns.empty_blocks": 22,
+		"dbrpc.scan.segments_order_skipped": 17, "dbrpc.columns.vector_blocks": 2, "dbrpc.columns.scope_blocks": 1,
+		"dbrpc.columns.pruned_blocks": 5, "dbrpc.columns.row_windows": 1, "dbrpc.columns.churn_blocks": 21, "dbrpc.columns.empty_blocks": 22,
 		"dbrpc.columns.pruned_segments": 23, "dbrpc.columns.column_cells": 24, "dbrpc.columns.record_cells": 25,
 		"dbrpc.columns.record_reads": 26,
 	} {
