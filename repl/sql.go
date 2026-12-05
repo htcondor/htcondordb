@@ -2124,6 +2124,14 @@ func groupByHasExpr(st *Statement) bool {
 	return false
 }
 
+// computedGroupKey reports whether a grouped SELECT groups by a computed key -- a GROUP BY
+// expression or a DISTINCT over one. The server groups by attribute values only, so such a
+// statement is grouped client-side over fetched rows; execSelect routes on this and
+// describePlan reports on it, so the two cannot disagree.
+func computedGroupKey(st *Statement) bool {
+	return groupByHasExpr(st) || distinctHasExpr(st)
+}
+
 // distinctHasExpr reports whether a DISTINCT supplies the grouping and at least one of the
 // columns it de-duplicates on is computed rather than a plain attribute.
 //
