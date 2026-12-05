@@ -1038,3 +1038,71 @@ func TestRunSeesEveryArchiveRowAppendedBeforeStart(t *testing.T) {
 		t.Fatalf("the run counted %d of the %d rows appended before it started", total, n)
 	}
 }
+
+// crashDuringRun starts a run of name at offset and leaves the schedules row as a daemon that
+// died during the run would: LastStart written, no finish, no resume mark. The fixture is then
+// reopened as a restart.
+func (f *fixture) crashDuringRun(name string, offset time.Duration) {
+	f.t.Helper()
+	f.gate = make(chan struct{})
+	f.clock.Store(t0.Add(offset).Unix())
+	f.sched.Tick(t0.Add(offset))
+	tbl, _ := f.cat.Table(repl.ScheduleTable)
+	row, ok := tbl.LookupClassAd(Key(name))
+	if !ok {
+		f.t.Fatalf("no row for %s", name)
+	}
+	if st, _ := row.EvaluateAttrInt(AttrLastStart); st != t0.Add(offset).Unix() {
+		f.t.Fatalf("the run's start was not stored before it ran")
+	}
+	died := row // a decoded copy, not a view of the store
+	close(f.gate)
+	f.gate = nil
+	f.close()
+	f.open()
+	tbl, _ = f.cat.Table(repl.ScheduleTable)
+	tx := tbl.Begin()
+	tx.NewClassAd(Key(name), died)
+	if err := tx.Commit(); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// A run the daemon does not live through is a failure, said in LastError; the first is retried
+// at once and consecutive ones back off, so a run that crashes the daemon does not do so at
+// every restart. A clean shutdown is neither (TestInterruptedRunIsRetriedAtStart).
+func TestCrashDuringRunBacksOff(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("poison", "1d", rollup)
+
+	f.crashDuringRun("poison", 0)
+	f.clock.Store(t0.Add(time.Hour).Unix())
+	s := f.snap("poison") // the restarted daemon loads it
+	if s.Failures != 1 || s.Crashes != 1 || !strings.Contains(s.LastError, "stopped during the run") {
+		t.Fatalf("after one crash: %+v", s.Status)
+	}
+	// The retry, at once, crashes too.
+	before := f.runs.Load()
+	f.crashDuringRun("poison", time.Hour)
+	if f.runs.Load() != before+1 {
+		t.Fatal("the first crashed run was not retried at once")
+	}
+	f.clock.Store(t0.Add(2 * time.Hour).Unix())
+	if s := f.snap("poison"); s.Crashes != 2 || s.Failures != 2 {
+		t.Fatalf("after two crashes in a row: %+v", s.Status)
+	}
+	before = f.runs.Load()
+	f.tick(2 * time.Hour)
+	if f.runs.Load() != before {
+		t.Fatal("a second consecutive crash was retried at once, with no backoff")
+	}
+	f.tick(2*time.Hour + time.Minute)
+	if f.runs.Load() != before+1 {
+		t.Fatal("not retried after the backoff")
+	}
+	// A finished run ends the streak.
+	if s := f.snap("poison"); s.Crashes != 0 || s.LastError != "" {
+		t.Fatalf("after a finished run: %+v", s.Status)
+	}
+}

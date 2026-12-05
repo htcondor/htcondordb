@@ -98,11 +98,16 @@ has finished (see below).
 - **A failed run is retried sooner**: one minute after the failure, then after
   a delay that doubles with each consecutive failure, never longer than the
   interval. A success puts the schedule back on its interval.
-- **An interrupted run is retried at once.** A run cut short by shutdown, a
-  crash or a lost leadership leaves `LastStart` later than `LastFinish`; it is
-  not counted as a failure, and it runs again as soon as the daemon (or the new
-  leader) loads the schedules. A `LastStart` in the future, written by a clock
-  that was running fast, delays the next run by at most one interval.
+- **A clean shutdown is not a failure.** A run the shutdown stopped before it
+  reached the server is retried as soon as the daemon starts again. A run that
+  had reached the server finishes first; the daemon waits for it.
+- **A run the daemon did not live through is a failure.** If the daemon dies
+  (or leadership moves) during a run, the next load counts a failure, says so in
+  `LastError`, and retries at once. If that retry dies too, retries back off
+  like failed runs, so a run that takes the daemon down does not do so at every
+  restart. `ConsecutiveCrashes` counts them; any finished run resets it.
+- A `LastStart` in the future, written by a clock that was running fast, delays
+  the next run by at most one interval.
 - **A run that has started finishes.** Once its request reaches the server, a
   server-side `INSERT … SELECT` runs to the end and writes, whatever happens to
   the schedule. After `DROP SCHEDULE`, or the node stepping down, the run's
@@ -149,13 +154,15 @@ another writer in the daemon holds the name. Neither stops the daemon.
 | `Statement`, `Target`, `Source` | The `INSERT … SELECT` as written, the table it writes, and the table it reads. |
 | `Dialect` | How the `WHERE` clause is read (`classad` or `ansi`): the dialect of the session that created it. |
 | `CreatedBy`, `CreatedAt` | The authenticated identity that created it, and when. |
-| `LastStart` | When the latest run began. Later than `LastFinish` means a run is in progress, or the daemon stopped during one. |
+| `LastStart` | When the latest run began. |
+| `RunInProgress` | True from a run's start until its outcome is stored. |
+| `ConsecutiveCrashes` | Runs in a row the daemon stopped during. Absent when zero. |
 | `LastFinish` | When the latest finished run ended, successful or not. |
 | `LastSuccess` | When the latest successful run ended. |
 | `LastRows` | How many rows the latest successful run wrote. |
 | `LastDurationSeconds` | How long the latest finished run took. |
 | `LastError` | The latest finished run's error. Absent once a run succeeds. |
-| `Runs`, `Failures`, `Skips` | Runs started, runs that failed, and intervals skipped because a run was still going. Totals since the schedule was created. |
+| `Runs`, `Failures`, `Skips` | Runs started, runs that failed or did not finish, and intervals skipped because a run was still going. Totals since the schedule was created. |
 | `CoveredThrough` | The start of the latest successful run (see below). |
 | `Unusable` | Why the stored row will not be run. Absent on a usable schedule. |
 | `ScheduleFormat` | Marks the row as written by the scheduler. |

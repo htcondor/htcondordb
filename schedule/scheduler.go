@@ -2,6 +2,7 @@ package schedule
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -316,6 +317,7 @@ func (s *Scheduler) startLocked(e *entry, now time.Time) {
 		return
 	}
 	e.running = true
+	e.status.InProgress = true
 	s.persistOrLogLocked(e)
 
 	ctx, cancel := context.WithCancel(s.ctx)
@@ -333,9 +335,9 @@ func (s *Scheduler) startLocked(e *entry, now time.Time) {
 }
 
 // finish records a run's outcome. A run whose schedule was dropped, or reloaded from the table
-// after this node stopped and resumed running schedules, records nothing; neither does one
-// cut short by Close, so its stored LastStart stays after LastFinish and the next load retries
-// it at once rather than counting a failure.
+// after this node stopped and resumed running schedules, records nothing. A run Close cut short
+// before it reached the server records only Resume, so the next load retries it at once and
+// counts no failure; one that reached the server ran to the end and is recorded as usual.
 func (s *Scheduler) finish(e *entry, target string, start time.Time, rows int, err error) {
 	end := s.now()
 	s.mu.Lock()
@@ -345,9 +347,16 @@ func (s *Scheduler) finish(e *entry, target string, start time.Time, rows int, e
 	}
 	e.running = false
 	e.cancel = nil
-	if s.closed || s.entries[e.key] != e {
+	if s.entries[e.key] != e {
 		return
 	}
+	e.status.InProgress = false
+	if s.closed && errors.Is(err, context.Canceled) {
+		e.status.Resume = true
+		s.persistOrLogLocked(e)
+		return
+	}
+	e.status.Crashes = 0
 	e.status.LastFinish = end
 	e.status.LastDuration = end.Sub(start)
 	if err != nil {
@@ -470,22 +479,47 @@ func (s *Scheduler) loadLocked() {
 		if _, _, err := checkStored(def); err != nil {
 			s.markBrokenLocked(e, err)
 		} else {
-			e.nextDue = s.dueAfterLoad(e)
+			var changed bool
+			if e.nextDue, changed = s.dueAfterLoad(e); changed {
+				s.persistOrLogLocked(e)
+			}
 		}
 	}
 }
 
-// dueAfterLoad is when a schedule read back from the table is next due.
+// dueAfterLoad is when a schedule read back from the table is next due, and whether it changed
+// the status (which the caller then stores).
 //
-//   - Never started, or interrupted (LastStart after LastFinish: the daemon stopped or lost
-//     leadership mid-run): now.
+//   - Never started, or stopped by a clean shutdown before its request was sent (Resume): now.
+//   - Its run never finished (InProgress, no Resume): the daemon died during it, or
+//     leadership moved. That counts as a failure and is said in LastError. The first
+//     such run is retried now; consecutive ones back off (retryDelay), so a run that takes the
+//     daemon down with it does not take it down at every restart.
 //   - Last run failed: after the first retry delay, or at the interval if that is sooner.
 //   - Otherwise one interval after the last start -- but never more than one interval from
 //     now, so a LastStart stamped by a clock that was running fast does not stall it.
-func (s *Scheduler) dueAfterLoad(e *entry) time.Time {
+func (s *Scheduler) dueAfterLoad(e *entry) (time.Time, bool) {
 	st, now := e.status, s.now()
-	if st.LastStart.IsZero() || st.LastStart.After(st.LastFinish) {
-		return time.Time{}
+	switch {
+	case st.LastStart.IsZero():
+		return time.Time{}, false
+	case st.Resume:
+		e.status.Resume = false
+		return time.Time{}, true
+	case st.InProgress:
+		e.status.InProgress = false
+		e.status.Crashes++
+		e.status.Failures++
+		e.status.LastFinish = now
+		e.status.LastError = fmt.Sprintf("the daemon stopped during the run started at %s, before it "+
+			"finished (%d run(s) in a row)", st.LastStart.UTC().Format(time.RFC3339), e.status.Crashes)
+		e.failStreak = int(e.status.Crashes)
+		s.log.Error("schedule run did not finish: the daemon stopped during it", "name", e.def.Name,
+			"started", st.LastStart, "in_a_row", e.status.Crashes)
+		if e.status.Crashes <= 1 {
+			return time.Time{}, true
+		}
+		return now.Add(retryDelay(int(e.status.Crashes)-1, e.def.Every)), true
 	}
 	due := st.LastStart.Add(e.def.Every)
 	if st.LastError != "" {
@@ -497,7 +531,7 @@ func (s *Scheduler) dueAfterLoad(e *entry) time.Time {
 	if limit := now.Add(e.def.Every); due.After(limit) {
 		due = limit
 	}
-	return due
+	return due, false
 }
 
 // tableLocked opens the schedule table, creating it on first use.
@@ -567,8 +601,9 @@ func (s *Scheduler) Start(interval time.Duration) {
 // Wait blocks until every run started so far has finished and recorded its outcome.
 func (s *Scheduler) Wait() { s.wg.Wait() }
 
-// Close stops the scheduler: nothing starts or is written after it begins, the Start loop and
-// the runs in progress are cancelled, and Close returns once all of them have. A run whose
+// Close stops the scheduler: nothing starts after it begins, the Start loop and the runs in
+// progress are cancelled, and Close returns once all of them have -- including writing their
+// outcomes, so every write the scheduler makes precedes Close's return. A run whose
 // request already reached the server returns only when the server has finished it (see
 // LoopbackRunner), which the server's own shutdown would wait for anyway. A run cut short here
 // is retried at the next start, not counted as a failure.

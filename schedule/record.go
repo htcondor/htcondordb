@@ -50,6 +50,12 @@ const (
 	AttrFormat = "ScheduleFormat"
 	// AttrUnusable is why a stored row will not be run; absent on a usable row.
 	AttrUnusable = "Unusable"
+	// AttrResume marks a run a clean shutdown stopped before it was sent: due at the next load.
+	AttrResume = "ResumeAtStart"
+	// AttrCrashes counts consecutive runs the daemon did not live to finish.
+	AttrCrashes = "ConsecutiveCrashes"
+	// AttrInProgress is true from a run's start until its outcome is stored.
+	AttrInProgress = "RunInProgress"
 )
 
 // rowFormat is the current value of AttrFormat.
@@ -87,9 +93,17 @@ type Status struct {
 	LastDuration time.Duration
 	// LastError is the latest finished run's error, and empty once a run succeeds.
 	LastError string
-	// Runs counts runs started, Failures runs that returned an error, and Skips the intervals
-	// that came due while the previous run was still going.
+	// Runs counts runs started, Failures runs that returned an error or did not finish, and
+	// Skips the intervals that came due while the previous run was still going.
 	Runs, Failures, Skips int64
+	// Crashes counts consecutive runs the daemon stopped during (a crash, a kill); it backs
+	// off their retries. Reset by any finished run.
+	Crashes int64
+	// Resume is set when a clean shutdown stopped a run before it was sent.
+	Resume bool
+	// InProgress is set from a run's start until its outcome is stored. Read back set, with no
+	// Resume, it means the daemon stopped during the run.
+	InProgress bool
 }
 
 // Key is the row key of a schedule: its name folded, since names are matched without case.
@@ -125,6 +139,13 @@ func ad(def Definition, st Status) *classad.ClassAd {
 	a.InsertAttr(AttrRuns, st.Runs)
 	a.InsertAttr(AttrFailures, st.Failures)
 	a.InsertAttr(AttrSkips, st.Skips)
+	if st.Crashes > 0 {
+		a.InsertAttr(AttrCrashes, st.Crashes)
+	}
+	if st.Resume {
+		a.InsertAttrBool(AttrResume, true)
+	}
+	a.InsertAttrBool(AttrInProgress, st.InProgress)
 	return a
 }
 
@@ -155,6 +176,9 @@ func fromAd(a *classad.ClassAd) (Definition, Status) {
 	st.Runs, _ = a.EvaluateAttrInt(AttrRuns)
 	st.Failures, _ = a.EvaluateAttrInt(AttrFailures)
 	st.Skips, _ = a.EvaluateAttrInt(AttrSkips)
+	st.Crashes, _ = a.EvaluateAttrInt(AttrCrashes)
+	st.Resume, _ = a.EvaluateAttrBool(AttrResume)
+	st.InProgress, _ = a.EvaluateAttrBool(AttrInProgress)
 	return def, st
 }
 
