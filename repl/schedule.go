@@ -3,6 +3,7 @@ package repl
 import (
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 )
 
@@ -25,8 +26,11 @@ import (
 // The daemon owns it, so no session writes it; any reader may SELECT from it.
 const ScheduleTable = "schedules"
 
-// MinScheduleInterval is the shortest interval a schedule may run at, in seconds.
-const MinScheduleInterval = 60
+// MinScheduleInterval and MaxScheduleInterval bound a schedule's interval, in seconds.
+const (
+	MinScheduleInterval = 60
+	MaxScheduleInterval = 366 * 86400
+)
 
 // ScheduleSpec is the payload of CREATE SCHEDULE and DROP SCHEDULE.
 type ScheduleSpec struct {
@@ -101,16 +105,47 @@ func (p *parser) parseDropSchedule() (*Statement, error) {
 }
 
 // ParseScheduleInterval reads an interval such as '90s', '15m', '1h', '1d' or '1w' into
-// seconds, refusing one shorter than MinScheduleInterval.
+// seconds, refusing one outside [MinScheduleInterval, MaxScheduleInterval].
+//
+// The unit is one of s, m, h, d, w (S, H, D, W too). An upper-case M is refused: it reads as
+// months as readily as minutes, and a schedule that runs 43200 times more often than meant is
+// not a typo to guess about.
 func ParseScheduleInterval(s string) (int64, error) {
-	n, err := parseBucketWidth(s)
-	if err != nil {
-		return 0, fmt.Errorf("invalid interval %q (want a positive count with s, m, h, d or w, e.g. '1h')", s)
+	text := strings.TrimSpace(s)
+	bad := fmt.Errorf("invalid interval %q (want a positive count with one of the units s, m, h, d, w, "+
+		"e.g. '1h')", s)
+	if text == "" {
+		return 0, bad
 	}
-	if n < MinScheduleInterval {
+	var mult int64
+	switch text[len(text)-1] {
+	case 's', 'S':
+		mult = 1
+	case 'm':
+		mult = 60
+	case 'M':
+		return 0, fmt.Errorf("interval %q is ambiguous: M could mean minutes or months; write m for "+
+			"minutes (months are not a unit here)", s)
+	case 'h', 'H':
+		mult = 3600
+	case 'd', 'D':
+		mult = 86400
+	case 'w', 'W':
+		mult = 604800
+	default:
+		return 0, bad
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(text[:len(text)-1]), 10, 64)
+	if err != nil || n <= 0 {
+		return 0, bad
+	}
+	if n > MaxScheduleInterval/mult {
+		return 0, fmt.Errorf("interval %q is longer than the maximum of %dd", s, MaxScheduleInterval/86400)
+	}
+	if n*mult < MinScheduleInterval {
 		return 0, fmt.Errorf("interval %q is shorter than the minimum of %ds", s, MinScheduleInterval)
 	}
-	return n, nil
+	return n * mult, nil
 }
 
 // ScheduledStatement parses text as the statement of a schedule and applies every check

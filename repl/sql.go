@@ -124,6 +124,7 @@ import (
 	"github.com/PelicanPlatform/classad/db"
 
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -2194,7 +2195,7 @@ func parseBucketWidth(s string) (int64, error) {
 		mult, s = 604800, s[:len(s)-1]
 	}
 	n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-	if err != nil || n <= 0 {
+	if err != nil || n <= 0 || n > math.MaxInt64/mult {
 		return 0, fmt.Errorf("invalid time_bucket width %q", orig)
 	}
 	return n * mult, nil

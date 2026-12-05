@@ -569,3 +569,40 @@ func TestWindowLowerBound(t *testing.T) {
 		}
 	}
 }
+
+// An interval past the maximum is refused at CREATE. Unbounded, '10000000000s' overflowed
+// time.Duration into a negative Every that ran on every tick and wedged the skip path.
+func TestIntervalOverflowRefused(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	for _, every := range []string{"10000000000s", "9223372036854775807w", "1M"} {
+		if _, err := f.create("huge", every, rollup); err == nil {
+			t.Errorf("EVERY '%s' was accepted", every)
+		}
+	}
+	if n := len(f.sched.Snapshots()); n != 0 {
+		t.Fatalf("%d schedules stored", n)
+	}
+}
+
+// A skipped interval defers the next attempt one interval from the skip, computed directly
+// rather than by stepping, so no stored interval can make Tick loop.
+func TestSkipDefersOneIntervalFromNow(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.gate = make(chan struct{})
+	f.mustCreate("daily_rollup", "1h", rollup)
+	f.sched.Tick(t0)
+	f.sched.Tick(t0.Add(70 * time.Minute)) // skipped; next attempt at t0+2h10m
+	close(f.gate)
+	f.sched.Wait()
+	f.gate = nil
+	f.tick(2*time.Hour + 5*time.Minute)
+	if f.runs.Load() != 1 {
+		t.Fatalf("ran at t0+2h05m, before one interval had passed since the skip")
+	}
+	f.tick(2*time.Hour + 10*time.Minute)
+	if f.runs.Load() != 2 {
+		t.Fatalf("did not run one interval after the skip (%d runs)", f.runs.Load())
+	}
+}

@@ -193,9 +193,7 @@ func (s *Scheduler) Tick(now time.Time) {
 		}
 		if e.running {
 			e.status.Skips++
-			for !now.Before(e.nextDue) {
-				e.nextDue = e.nextDue.Add(e.def.Every)
-			}
+			e.nextDue = now.Add(e.def.Every)
 			s.log.Warn("schedule skipped: its previous run is still going", "name", e.def.Name,
 				"started", e.status.LastStart, "skips", e.status.Skips)
 			s.persistOrLogLocked(e)

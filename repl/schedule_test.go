@@ -92,3 +92,33 @@ func TestExecScheduleUsesTheControlHook(t *testing.T) {
 		t.Errorf("without a control hook: %v", err)
 	}
 }
+
+// An interval is bounded on both sides, overflow included, and an upper-case M -- minutes or
+// months -- is refused rather than guessed.
+func TestParseScheduleIntervalBounds(t *testing.T) {
+	good := map[string]int64{"60s": 60, "15m": 900, "1h": 3600, "2H": 7200, "1d": 86400, "1w": 604800, "366d": 366 * 86400}
+	for in, want := range good {
+		if got, err := ParseScheduleInterval(in); err != nil || got != want {
+			t.Errorf("ParseScheduleInterval(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	bad := map[string]string{
+		"10000000000s":         "longer than the maximum",
+		"9223372036854775807w": "longer than the maximum",
+		"367d":                 "longer than the maximum",
+		"53w":                  "longer than the maximum",
+		"1M":                   "ambiguous",
+		"59s":                  "shorter than the minimum",
+		"1y":                   "invalid interval",
+		"-1h":                  "invalid interval",
+	}
+	for in, want := range bad {
+		if _, err := ParseScheduleInterval(in); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("ParseScheduleInterval(%q) = %v, want an error saying %q", in, err, want)
+		}
+	}
+	// time_bucket keeps its units but no longer wraps on overflow.
+	if _, err := parseBucketWidth("9223372036854775807w"); err == nil {
+		t.Error("parseBucketWidth accepted a width that overflows int64")
+	}
+}

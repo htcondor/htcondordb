@@ -72,7 +72,8 @@ where a fraction is wanted.
   schedules writing one table would erase each other's columns. A second
   schedule naming the same target is refused.
 - **The interval** is a count with `s`, `m`, `h`, `d` or `w` (`'15m'`, `'1d'`),
-  at least one minute.
+  from one minute to 366 days. An upper-case `M` is refused: it could mean
+  minutes or months.
 
 `CREATE` checks all of this against the catalog, so a schedule that is accepted
 starts out runnable. A table dropped or a key changed later shows up as a
