@@ -3,6 +3,8 @@ package scheddsync
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,6 +70,8 @@ type HistorySync struct {
 	file         *os.File    // current open handle (survives a rename of filename)
 	fi           os.FileInfo // its FileInfo, for SameFile rotation detection
 	offset       int64       // bytes consumed from file
+	head         string      // fingerprint of file's first headLen bytes, saved with the position
+	headLen      int64       // bytes head covers; recomputed until it reaches headFingerprintMax
 	partial      []byte      // buffered bytes of an incomplete trailing record
 	dedup        bool        // while true, skip records the archive already holds (recovery)
 	started      bool        // whether restore() has run this process
@@ -147,9 +151,100 @@ type HistorySyncConfig struct {
 }
 
 // historyPos is HistorySync's persisted resume point.
+//
+// Dev+Ino alone do not identify a file across a restart. Once retention deletes the saved file,
+// the next file created on that filesystem can reuse its inode (a small dedicated history
+// filesystem does this almost immediately), and resuming at Offset in the new file lands
+// mid-record. Head is the SHA-256 (hex) of the file's first HeadLen bytes (at most
+// headFingerprintMax), taken when the position was saved; restore trusts the position only if
+// the file at that inode still starts with those bytes. Head is empty in positions saved before
+// it existed.
 type historyPos struct {
-	File   fileIdentity `json:"file"`
-	Offset int64        `json:"offset"`
+	File    fileIdentity `json:"file"`
+	Offset  int64        `json:"offset"`
+	Head    string       `json:"head,omitempty"`
+	HeadLen int64        `json:"head_len,omitempty"`
+}
+
+// headFingerprintMax is how many leading bytes of a history file its fingerprint covers. Its
+// first records name cluster/proc ids and timestamps, which no other history file repeats.
+const headFingerprintMax = 4096
+
+// boundaryWindow is how far before a saved offset restore looks for the banner line that must
+// end there. A banner is one short line; a window holding no newline at all is not one.
+const boundaryWindow = 16 << 10
+
+// readHead returns up to n leading bytes of r (fewer if the file is shorter).
+func readHead(r io.ReaderAt, n int64) ([]byte, error) {
+	buf := make([]byte, n)
+	m, err := r.ReadAt(buf, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return buf[:m], nil
+}
+
+func fingerprint(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// headMatches reports whether the file at path starts with the HeadLen bytes fingerprinted as
+// head. A file now shorter than HeadLen does not match.
+func headMatches(path, head string, headLen int64) (bool, error) {
+	f, err := os.Open(path) //nolint:gosec // operator-controlled history path
+	if err != nil {
+		return false, err
+	}
+	defer f.Close() //nolint:errcheck
+	b, err := readHead(f, headLen)
+	if err != nil {
+		return false, err
+	}
+	return int64(len(b)) == headLen && fingerprint(b) == head, nil
+}
+
+// recordBoundaryProblem returns why off is not a place a history file can be resumed from, or ""
+// if it is. A saved offset is 0 or just past a record's banner line (checkpoint saves the end of
+// the last complete record), so the byte before it is a newline ending a "*** " line, and it is
+// within the file.
+func recordBoundaryProblem(path string, off int64) string {
+	if off < 0 {
+		return "negative offset"
+	}
+	if off == 0 {
+		return ""
+	}
+	f, err := os.Open(path) //nolint:gosec // operator-controlled history path
+	if err != nil {
+		return err.Error()
+	}
+	defer f.Close() //nolint:errcheck
+	fi, err := f.Stat()
+	if err != nil {
+		return err.Error()
+	}
+	if off > fi.Size() {
+		return fmt.Sprintf("offset is beyond the end of the file (%d bytes)", fi.Size())
+	}
+	start := max(off-boundaryWindow, 0)
+	buf := make([]byte, off-start)
+	if _, err := f.ReadAt(buf, start); err != nil {
+		return err.Error()
+	}
+	if buf[len(buf)-1] != '\n' {
+		return "the byte before the offset is not a newline"
+	}
+	line := buf[:len(buf)-1]
+	if i := bytes.LastIndexByte(line, '\n'); i >= 0 {
+		line = line[i+1:]
+	} else if start > 0 {
+		return "the line ending at the offset is too long to be a record banner"
+	}
+	if !bytes.HasPrefix(line, bannerPrefix) {
+		return "the line ending at the offset is not a record banner"
+	}
+	return ""
 }
 
 // NewHistorySync creates a syncer that appends completed jobs from cfg.Filename to
@@ -382,21 +477,86 @@ func (s *HistorySync) rewindToHead(dedup bool) {
 	}
 }
 
+// savedPosVerdict is what restore concludes about a saved position from the files on disk.
+type savedPosVerdict int
+
+const (
+	posNone      savedPosVerdict = iota // no saved position
+	posTrusted                          // the saved file is on disk and the offset is a record boundary in it
+	posGone                             // the saved file is no longer on disk (rotated out of retention)
+	posUntrusted                        // cannot tell where the offset points: re-derive from the archive
+)
+
+// checkSavedPosition locates pos's file in the chain and decides whether restore may resume from
+// pos.Offset in it. start is the file's index when the verdict is posTrusted.
+//
+// The file at the saved (dev, ino) is the saved file only if it still starts with the
+// fingerprinted bytes; if not, retention deleted the saved file and a newer one reused the inode,
+// which is posGone. A matching file must also have a record boundary at the offset; one that does
+// not was truncated or rewritten in place (posUntrusted). A position with no fingerprint (saved by
+// an older release) is never trusted: if its offset is not a record boundary of the file now at
+// its inode, that inode was reused (posGone), else posUntrusted.
+func (s *HistorySync) checkSavedPosition(files []historyEntry, pos historyPos) (start int, verdict savedPosVerdict) {
+	idx := -1
+	for i, f := range files {
+		if sameFileIdentity(f.id, pos.File) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return 0, posGone
+	}
+	path := files[idx].path
+	attrs := []any{"kind", s.kind, "file", path, "dev", pos.File.Dev, "ino", pos.File.Ino, "offset", pos.Offset}
+	legacy := pos.Head == ""
+	if !legacy {
+		ok, err := headMatches(path, pos.Head, pos.HeadLen)
+		if err != nil {
+			s.log.Warn("scheddsync: cannot verify the saved position's file; re-deriving the resume point from the archive",
+				append(attrs, "err", err.Error())...)
+			return 0, posUntrusted
+		}
+		if !ok {
+			s.log.Warn("scheddsync: saved position rejected: its inode was reused by a different file (the saved file was deleted)",
+				attrs...)
+			return 0, posGone
+		}
+	}
+	if problem := recordBoundaryProblem(path, pos.Offset); problem != "" {
+		if legacy {
+			s.log.Warn("scheddsync: saved position rejected: its offset is not a record boundary in the file now at its inode; treating the inode as reused",
+				append(attrs, "reason", problem)...)
+			return 0, posGone
+		}
+		s.log.Warn("scheddsync: saved position rejected: its offset is not a record boundary (file truncated or rewritten?); re-deriving the resume point from the archive",
+			append(attrs, "reason", problem)...)
+		return 0, posUntrusted
+	}
+	if legacy {
+		s.log.Warn("scheddsync: saved position rejected: it has no content fingerprint (saved by an older release); re-deriving the resume point from the archive",
+			attrs...)
+		return 0, posUntrusted
+	}
+	return idx, posTrusted
+}
+
 // restore positions the syncer on startup, deduping against the archive so nothing is missed
 // or duplicated, and leaves the current file open at the right offset for live tailing. It has
-// four cases:
+// four cases (checkSavedPosition decides which applies to a saved position):
 //
-//   - Trusted position (the saved file is still in the chain): drain from it forward -- the
-//     fast, common path.
-//   - Saved file rotated out of retention: a data-loss gap. Fire a resync event and recover
-//     whatever remains on disk.
+//   - Trusted position (the saved file is still in the chain and the offset is a record
+//     boundary in it): drain from it forward -- the fast, common path.
+//   - Saved file rotated out of retention (including when a newer file reused its inode): a
+//     data-loss gap. Fire a resync event and recover whatever remains on disk.
 //   - No usable position but the archive holds prior history (the position store was lost --
-//     state dir cleared, format change, ...): re-derive the frontier from the ARCHIVE by
-//     walking the chain, skipping files the archive already holds in full. This makes the
-//     position store a fast-path hint rather than a hard dependency.
-//   - No position and an empty archive: a genuine first run -- tail the current file from its
-//     head (the archive is empty, so dedup trips off on the first record); rotated history is
-//     not back-filled.
+//     state dir cleared, format change -- or the saved position cannot be trusted): re-derive
+//     the frontier from the ARCHIVE by walking the chain, skipping files the archive already
+//     holds in full. This makes the position store a fast-path hint rather than a hard
+//     dependency.
+//   - No usable position and an empty archive: a genuine first run -- tail the current file
+//     from its head (the archive is empty, so dedup trips off on the first record); rotated
+//     history is not back-filled.
 func (s *HistorySync) restore() error {
 	s.dedup = true // recovery runs with dedup on until the first record the archive lacks
 	if s.store == nil {
@@ -421,25 +581,19 @@ func (s *HistorySync) restore() error {
 	if ferr != nil {
 		return ferr
 	}
-	// Locate our resume file when we have a usable saved position.
-	start, found := 0, false
+	start, verdict := 0, posNone
 	if havePos {
-		for i, f := range files {
-			if sameFileIdentity(f.id, pos.File) {
-				start, found = i, true
-				break
-			}
-		}
+		start, verdict = s.checkSavedPosition(files, pos)
 	}
 
 	switch {
-	case found:
+	case verdict == posTrusted:
 		s.drainChain(files, start, pos.Offset)
-	case havePos && len(files) > 0:
+	case verdict == posGone && len(files) > 0:
 		s.reportRetentionGap(files)
 		s.drainChain(files, 0, 0)
-	case !havePos && s.archiveNonEmpty():
-		// Lost position, non-empty archive: re-derive the frontier from the archive.
+	case s.archiveNonEmpty():
+		// No usable position, non-empty archive: re-derive the frontier from the archive.
 		s.drainChain(files, 0, 0)
 	default:
 		return nil // genuine first run (or nothing on disk): Poll opens the current file at 0
@@ -448,7 +602,7 @@ func (s *HistorySync) restore() error {
 	// Open the current file for tailing. If the saved position IS the current file, resume at
 	// its offset; else start at its head (dedup skips anything already archived).
 	startOff := int64(0)
-	if found && files[start].path == s.filename {
+	if verdict == posTrusted && files[start].path == s.filename {
 		startOff = pos.Offset
 	}
 	if oerr := s.openCurrent(startOff); oerr != nil && !os.IsNotExist(oerr) {
@@ -660,6 +814,7 @@ func (s *HistorySync) openCurrent(off int64) error {
 		}
 	}
 	s.file, s.fi, s.offset, s.partial = f, fi, off, nil
+	s.head, s.headLen = "", 0
 	return nil
 }
 
@@ -805,7 +960,21 @@ func (s *HistorySync) checkpoint() {
 	if s.flushArchive() != nil {
 		return
 	}
-	pos := historyPos{File: identityFromInfo(s.fi), Offset: s.offset - int64(len(s.partial))}
+	if s.headLen < headFingerprintMax {
+		// Bytes a history file has are never rewritten, so once the fingerprint covers the full
+		// headFingerprintMax it is final for this handle.
+		if b, err := readHead(s.file, headFingerprintMax); err == nil {
+			s.head, s.headLen = fingerprint(b), int64(len(b))
+		} else {
+			// Saved without a fingerprint, the position is re-derived from the archive on restart.
+			s.log.Warn("scheddsync: fingerprinting history file failed", "kind", s.kind, "err", err.Error())
+			s.head, s.headLen = "", 0
+		}
+	}
+	pos := historyPos{
+		File: identityFromInfo(s.fi), Offset: s.offset - int64(len(s.partial)),
+		Head: s.head, HeadLen: s.headLen,
+	}
 	blob, err := json.Marshal(pos)
 	if err != nil {
 		return
@@ -819,5 +988,6 @@ func (s *HistorySync) close() {
 	if s.file != nil {
 		_ = s.file.Close()
 		s.file, s.fi, s.offset, s.partial = nil, nil, 0, nil
+		s.head, s.headLen = "", 0
 	}
 }
