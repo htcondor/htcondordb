@@ -2623,8 +2623,49 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 		default:
 			return trimFloat(max)
 		}
+	case "MEDIAN", "PERCENTILE", "APPROX_MEDIAN", "APPROX_PERCENTILE", "STDDEV":
+		// Client-side, the exact answer stands in for the approximate one.
+		var xs []float64
+		for _, ad := range ads {
+			if f, ok := numValue(argOf(ad)); ok {
+				xs = append(xs, f)
+			}
+		}
+		return distributionText(strings.ToUpper(it.Func), it.Param, xs)
 	}
 	return ""
+}
+
+// distributionText is the client-side MEDIAN/PERCENTILE/STDDEV over xs, with the server's
+// semantics (db.AggMedian): "" for no number (STDDEV: fewer than two).
+func distributionText(fn string, p float64, xs []float64) string {
+	n := len(xs)
+	if n == 0 || fn == "STDDEV" && n < 2 {
+		return ""
+	}
+	sort.Float64s(xs)
+	rank := func(p float64) float64 {
+		r := int(math.Floor(p * float64(n)))
+		return xs[min(max(r, 0), n-1)]
+	}
+	switch fn {
+	case "MEDIAN":
+		if n%2 == 1 {
+			return trimFloat(xs[n/2])
+		}
+		return trimFloat((xs[n/2-1] + xs[n/2]) / 2)
+	case "APPROX_MEDIAN":
+		return trimFloat(rank(0.5))
+	case "STDDEV":
+		var sum, sq float64
+		for _, x := range xs {
+			sum += x
+			sq += x * x
+		}
+		v := (sq - sum*sum/float64(n)) / float64(n-1)
+		return trimFloat(math.Sqrt(math.Max(v, 0)))
+	}
+	return trimFloat(rank(p))
 }
 
 // numValue extracts a float from an integer/real ClassAd value.
@@ -2678,6 +2719,16 @@ func aggFunc(name string) dbrpc.AggFunc {
 		return dbrpc.AggCountDistinct
 	case "COUNT":
 		return dbrpc.AggCount
+	case "MEDIAN":
+		return dbrpc.AggMedian
+	case "PERCENTILE":
+		return dbrpc.AggPercentile
+	case "APPROX_MEDIAN":
+		return dbrpc.AggApproxMedian
+	case "APPROX_PERCENTILE":
+		return dbrpc.AggApproxPercentile
+	case "STDDEV":
+		return dbrpc.AggStddev
 	}
 	// A name the site installed. It has to be checked AFTER the built-ins, which may not be
 	// shadowed, and before the fallback below -- an aggregate mapped to the wrong selector is

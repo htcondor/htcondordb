@@ -102,7 +102,7 @@ func aggSpecsFor(st *Statement) []dbrpc.AggSpec {
 	}
 	out := make([]dbrpc.AggSpec, len(calls))
 	for i, a := range calls {
-		spec := dbrpc.AggSpec{Func: aggFunc(a.Func), Arg: a.Arg, Filter: a.Filter}
+		spec := dbrpc.AggSpec{Func: aggFunc(a.Func), Arg: a.Arg, Filter: a.Filter, Param: a.Param}
 		if a.ArgExpr {
 			// Arg stays the expression's text, the column's label; Expr is what the server
 			// evaluates.
