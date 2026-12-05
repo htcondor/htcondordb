@@ -8,8 +8,10 @@ import (
 	"math"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/db/replicate"
 
@@ -21,15 +23,14 @@ import (
 //
 //   - every record gets ScheddName overwritten from the source's identity;
 //   - from session start until Synced -- which covers both a Reset replay of the spoke's whole
-//     retained archive and the at-least-once overlap a cursor resume re-delivers -- each record is
-//     checked against what the hub archive held BEFORE the catch-up, by identity (see
-//     recordIdentity) and by count: an identity is not unique (one run instance writes a
-//     CHECKPOINT epoch record per checkpoint, a COMMON one per common-files group), so if the hub
-//     held k records of an identity, the first k replayed records of it are dropped and the rest
-//     appended. Records this catch-up appends never count as already held. The count of an
-//     identity is read when the catch-up first meets it -- before it can have appended any -- by
-//     an exact query. A query per record costs about a millisecond -- the archive's active segment
-//     is scanned, not indexed;
+//     retained archive and the at-least-once overlap a cursor resume re-delivers -- records are
+//     checked against what the hub archive held BEFORE the catch-up;
+//   - a Reset replay checks each record by identity (see recordIdentity) and by count: an identity
+//     is not unique (one run instance writes a CHECKPOINT epoch record per checkpoint, a COMMON one
+//     per common-files group), so if the hub held k records of an identity, the first k replayed
+//     records of it are dropped and the rest appended. Records this catch-up appends never count as
+//     already held. The count of an identity is read when the catch-up first meets it -- before it
+//     can have appended any -- by an exact query (a probe: see probe);
 //   - a Reset replay runs that check per record until probeBudget queries are spent and then loads
 //     every identity count this schedd has in the hub archive once (one projected scan of the
 //     schedd's rows, bounded by maxLoadedIdentities) and checks the rest in memory. Nothing about
@@ -38,10 +39,14 @@ import (
 //     find and every record has to be checked;
 //   - a resume's catch-up skips by batch instead (see drainBatch): it re-delivers the records
 //     since the committed cursor in append order, so the ones the hub already holds are a PREFIX of
-//     it, and only the boundary has to be found. Records are buffered up to catchupBatchBytes and
-//     the LAST of each batch is probed: if the hub holds it the whole batch is prefix and is
-//     dropped unprobed, and once a batch's last record is missing, that batch is checked record by
-//     record and everything after the first miss is new;
+//     it, and only the boundary has to be found. Records are buffered up to catchupBatchBytes (or
+//     catchupDrainAge) and the LAST of each batch is probed: if the hub holds it the whole batch is
+//     prefix and is dropped unprobed, and once a batch's last record is missing, the boundary is
+//     found in it by strides (narrowBoundary) and then record by record, asking whether the hub
+//     holds that record -- its identity and timestamp, not a count (see resumeHeld) -- and
+//     everything after the first miss is new;
+//   - a resume after a session that committed the cursor of everything it handled re-delivers
+//     nothing the hub holds, and is not checked at all (see cleanResume);
 //   - during a Reset replay into a capped archive that has reached its cap, a record older than
 //     the oldest the hub still holds for this schedd (by floorAttr: EnteredHistoryTime,
 //     EpochWriteDate for epochs, SampleTime for job_metrics) is skipped: the cap already dropped it, and re-appending it would make it the newest
@@ -49,6 +54,10 @@ import (
 //     spoke restart;
 //   - live-tail records are new by construction and are appended without a probe;
 //   - a record with no identity is appended and counted (it cannot be deduplicated).
+//
+// Every check is a query over the hub's archive, and on a hub whose archives no longer fit in
+// memory each one reads index and column pages from disk, so the sinks of one hub run only a few at
+// once (probeGate), and each one's cost is in the dedup_probe_* metrics.
 //
 // Appends are not transactional, so a flush only commits the cursor -- after the appends it
 // covers, which is what makes a crash between the two a re-delivery (deduplicated) rather than a
@@ -100,6 +109,28 @@ type archiveSink struct {
 	// pastBoundary is set once a resume's catch-up has met a record the hub does not hold. Every
 	// record after it is new, and is appended without a probe -- see drainBatch.
 	pastBoundary bool
+	// batchCur is the newest cursor that arrived while records were buffered. It covers them, so it
+	// is not committed until they are drained (it becomes nextCur then). batchSince is when the
+	// oldest buffered record arrived, and drainAge how long a flush leaves a batch to fill before
+	// draining it anyway (see flush). now is the clock; a seam.
+	batchCur   []byte
+	batchSince time.Time
+	drainAge   time.Duration
+	now        func() time.Time
+	// Whether a resume can have an overlap at all (see cleanResume). Upserts are numbered as they
+	// arrive (recv); handled is the number of the last one handled or buffered, and nextCurRecv,
+	// batchCurRecv and committedRecv the number of the last upsert nextCur, batchCur and the
+	// committed cursor cover. frontier is set once this process has seen where the hub's copy of
+	// the stream ends: the end of a catch-up (Synced), or a resume's boundary.
+	recv          uint64
+	handled       uint64
+	nextCurRecv   uint64
+	batchCurRecv  uint64
+	committedRecv uint64
+	frontier      bool
+	cleanResumes  int // sessions that resumed with nothing to deduplicate (for tests)
+	// gate is the hub-wide bound on concurrent probes; nil admits every probe (tests).
+	gate *probeGate
 	// floor is the oldest floorAttr value the hub holds for this schedd, read when a Reset begins;
 	// floorOK only when the archive is capped and at its cap (see retentionDropped).
 	floor   float64
@@ -134,7 +165,8 @@ func newArchiveSink(ctx context.Context, arch *db.ArchiveTable, table, schedd st
 	}
 	s := &archiveSink{arch: arch, table: table, schedd: schedd, store: store, metrics: m, log: log, onReset: onReset,
 		syncData: archiveSync(arch), cur: cur, batchLimit: catchupBatchBytes, budget: budget,
-		identityChunk: identityReserveChunk, ctx: ctx, cancelEvery: dedupCancelEvery}
+		identityChunk: identityReserveChunk, ctx: ctx, cancelEvery: dedupCancelEvery,
+		drainAge: catchupDrainAge, now: time.Now}
 	s.startCatchup() // a sink starts in catch-up, as after BeginSession
 	return s, nil
 }
@@ -167,6 +199,17 @@ const probeBudget = 256
 // be collected. approxAdBytes measures them (approximately, and deliberately on the high side).
 const catchupBatchBytes = 4 << 20
 
+// catchupDrainAge is how long a resume's catch-up may hold a partly filled batch across flushes.
+//
+// A flush commits the cursor, and a cursor may not cover a buffered record, so a flush that drained
+// the batch every time -- once a second -- also probed its tail once a second. A catch-up slower
+// than a batch a second then cost a probe per second per stream instead of one per batch: on a hub
+// where a probe is slow, twelve APs catching up kept the probes running back to back. A flush now
+// commits only the cursor of what has been drained, and drains a batch only once it has waited this
+// long, so the cursor still advances on a slow stream and a catch-up costs one probe per batch or
+// per this interval, whichever is fewer. A session's end drains whatever is left (EndSession).
+const catchupDrainAge = 30 * time.Second
+
 // bytesPerIdentity is what one entry of the identity set costs, measured by
 // BenchmarkJobMetricsIdentitySet: 73 MiB at a million entries and 276 MiB at five million, i.e.
 // 58-77 bytes per entry for the map alone.
@@ -176,11 +219,53 @@ const bytesPerIdentity = 80
 // discarded, since the session re-delivers what it covers. (appended is kept: those appends still
 // need their sync before any cursor that follows them.)
 func (s *archiveSink) BeginSession() {
-	s.nextCur, s.failed = nil, nil
+	s.nextCur, s.nextCurRecv, s.failed = nil, s.committedRecv, nil
 	s.startCatchup()
+	if s.cleanResume() {
+		// Nothing past the committed cursor is in the hub: no record of the resume is held.
+		s.skipAhead, s.pastBoundary = false, true
+		s.cleanResumes++
+	}
 }
 
-func (s *archiveSink) EndSession() { s.endCatchup() }
+// cleanResume reports whether a resume from the committed cursor can re-deliver nothing the hub
+// holds, so its catch-up needs no dedup at all.
+//
+// It can when this process has seen where the hub's copy of the stream ends (frontier) and the
+// committed cursor covers every record it has handled since. A resume delivers exactly the records
+// after the cursor (each catch-up record carries the cursor just past it); this sink is the only
+// writer of its AP's records into its archive; and every record it appended or found held lies at
+// or before the cursor. A record past it is therefore one nobody has appended -- unless an earlier
+// process appended it, which is what frontier rules out: the boundary it found, or the Synced it
+// reached, is past everything an earlier process left.
+//
+// This is the common reconnect: the session ended, its final flush committed the cursor of the
+// last record, and the next session starts there. Without it the first batch of every reconnect
+// cost a tail probe that missed, then a probe of its first record without the timestamp that lets
+// zone maps prune -- the most expensive probe the sink makes -- to find a boundary that is the
+// cursor itself.
+//
+// Anything else falls back to the probes: a spoke too old to put cursors on catch-up records, a
+// session that failed with appends its cursor does not cover, a Reset replay not yet finished, and
+// every stream's first session after the hub starts.
+func (s *archiveSink) cleanResume() bool {
+	return s.frontier && s.handled <= s.committedRecv
+}
+
+// EndSession drains what the session left buffered, makes it durable and commits the cursor that
+// covers it, then drops the catch-up state. The runner flushes before it calls EndSession, but a
+// flush leaves a young batch buffered (see catchupDrainAge), and dropping it would throw the work
+// away for the next session to repeat. A failure here commits nothing: the next session re-delivers.
+func (s *archiveSink) EndSession() {
+	if s.failed == nil && len(s.batch) > 0 {
+		if err := s.flushDrained(true); err != nil {
+			_ = s.fail(err)
+			s.log.Warn("federate: draining a catch-up batch at the end of a session",
+				"table", s.table, "schedd", s.schedd, "err", err)
+		}
+	}
+	s.endCatchup()
+}
 
 // fail records err as the session's failure and drops the uncommitted cursor.
 func (s *archiveSink) fail(err error) error {
@@ -198,7 +283,7 @@ func (s *archiveSink) startCatchup() {
 	s.catchup, s.full, s.probes, s.remaining, s.setLoaded = true, false, 0, map[[16]byte]int{}, false
 	s.setGaveUp, s.floorOK = false, false
 	s.skipAhead, s.pastBoundary = true, false
-	s.batch, s.batchBytes, s.batchProbes = nil, 0, 0
+	s.batch, s.batchBytes, s.batchProbes, s.batchCur = nil, 0, 0, nil
 }
 
 // endCatchup drops the catch-up state. Any records still buffered are dropped with it, so every
@@ -209,7 +294,7 @@ func (s *archiveSink) endCatchup() {
 	s.catchup, s.full, s.probes, s.remaining, s.setLoaded = false, false, 0, nil, false
 	s.setGaveUp, s.floorOK = false, false
 	s.skipAhead, s.pastBoundary = false, false
-	s.batch, s.batchBytes = nil, 0
+	s.batch, s.batchBytes, s.batchCur = nil, 0, nil
 }
 
 func (s *archiveSink) Apply(c replicate.Change) error {
@@ -223,6 +308,12 @@ func (s *archiveSink) Apply(c replicate.Change) error {
 }
 
 func (s *archiveSink) apply(c replicate.Change) error {
+	if c.Kind == replicate.KindUpsert {
+		// Numbered on arrival, and counted as handled at once: a record only buffered so far is
+		// one no committed cursor covers either, which is what cleanResume has to know.
+		s.recv++
+		s.handled = s.recv
+	}
 	switch c.Kind {
 	case replicate.KindUpsert:
 		if c.Ad == nil { // undecodable: nothing to append
@@ -246,7 +337,13 @@ func (s *archiveSink) apply(c replicate.Change) error {
 			break
 		}
 		if s.catchup && !s.pastBoundary {
-			held, _, err := s.held(c)
+			var held, decided bool
+			var err error
+			if s.full {
+				held, _, err = s.held(c)
+			} else { // a resume past its skip-ahead: see resumeHeld
+				held, decided, err = s.resumeHeld([]replicate.Change{c})
+			}
 			if err != nil {
 				return err
 			}
@@ -254,14 +351,18 @@ func (s *archiveSink) apply(c replicate.Change) error {
 				s.metrics.DedupHits.WithLabelValues(s.table, s.schedd).Inc()
 				break
 			}
+			if decided {
+				s.pastBoundary, s.frontier = true, true
+			}
 		}
 		if err := s.appendRecord(c.Ad); err != nil {
 			return err
 		}
 	case replicate.KindReset:
-		if err := s.flush(); err != nil {
+		if err := s.flushDrained(true); err != nil {
 			return err
 		}
+		s.frontier = false // until the replay reaches Synced
 		if err := clearCursor(s.store, &s.mu, &s.cur); err != nil {
 			return err
 		}
@@ -282,11 +383,18 @@ func (s *archiveSink) apply(c replicate.Change) error {
 			return err
 		}
 		s.endCatchup()
+		s.frontier = true // everything up to here is held or appended, and the live tail is new
 	case replicate.KindDelete, replicate.KindGap:
 		// append-only: nothing to remove
 	}
 	if len(c.Cursor) > 0 {
-		s.nextCur = c.Cursor
+		// A cursor covers every change before it, so while records are buffered it waits for them
+		// to be drained (drainBatch promotes it).
+		if len(s.batch) > 0 {
+			s.batchCur, s.batchCurRecv = c.Cursor, s.recv
+		} else {
+			s.nextCur, s.nextCurRecv = c.Cursor, s.recv
+		}
 	}
 	if c.Kind == replicate.KindSynced {
 		return s.flush()
@@ -357,6 +465,9 @@ func (s *archiveSink) appendRecord(ad *classad.ClassAd) error {
 
 // buffer holds c for the skip-ahead batch.
 func (s *archiveSink) buffer(c replicate.Change) {
+	if len(s.batch) == 0 {
+		s.batchSince = s.now()
+	}
 	s.batch = append(s.batch, c)
 	s.batchBytes += changeOverheadBytes + len(c.Key) + len(c.Cursor) + approxAdBytes(c.Ad)
 }
@@ -392,18 +503,27 @@ const changeOverheadBytes = 160
 // it means a LATER record of an identity whose earlier occurrences were dropped would be matched
 // against copies the prefix already accounts for. That is why nothing after the boundary is probed
 // at all: by the prefix property every record after it is new, so probing there would be not
-// merely wasteful but wrong. Up to the boundary the exact per-record path runs as always, and the
-// one case it can still get wrong is a record at the boundary itself whose identity also occurs
-// among the dropped records (a CHECKPOINT or COMMON epoch record of a run instance that straddles
-// it): its count is spent on occurrences the prefix already covered, and it is dropped. That costs
-// that record, not the batch -- the first record whose identity the hub holds nothing of ends the
-// probing for good.
+// merely wasteful but wrong. For the same reason the records up to the boundary are not checked by
+// count either: a count would include the copies of an identity in dropped batches and before the
+// cursor (the CHECKPOINT and COMMON epoch records of a run instance straddling either), and drop a
+// new record on them. They are checked for presence instead, by identity and timestamp (see
+// resumeHeld), and the first one the hub does not hold ends the probing for good.
 func (s *archiveSink) drainBatch() error {
-	buf := s.batch
-	s.batch, s.batchBytes = nil, 0
+	buf, cur, curRecv := s.batch, s.batchCur, s.batchCurRecv
+	s.batch, s.batchBytes, s.batchCur = nil, 0, nil
 	if len(buf) == 0 {
 		return nil
 	}
+	if err := s.drain(buf); err != nil {
+		return err
+	}
+	if len(cur) > 0 {
+		s.nextCur, s.nextCurRecv = cur, curRecv
+	}
+	return nil
+}
+
+func (s *archiveSink) drain(buf []replicate.Change) error {
 	// The probe point is the last buffered record that can be probed exactly (holdsTail). It is
 	// normally the last record of the batch; a trailing record that cannot be probed leaves the
 	// few records after the probe point to the exact path rather than giving up the skip.
@@ -414,7 +534,7 @@ func (s *archiveSink) drainBatch() error {
 	exactFrom := 0
 	if probe >= 0 {
 		s.batchProbes++
-		held, err := s.holdsTail(buf[probe])
+		held, err := s.holdsTail(buf[:probe+1])
 		if err != nil {
 			return err
 		}
@@ -425,11 +545,15 @@ func (s *archiveSink) drainBatch() error {
 			// The hub does not hold the probe point, so the boundary is at or before it and
 			// nothing later in this catch-up is held either.
 			s.skipAhead = false
+			if exactFrom, err = s.narrowBoundary(buf[:probe]); err != nil {
+				return err
+			}
 		}
 	}
-	for _, c := range buf[exactFrom:] {
+	for i := exactFrom; i < len(buf); i++ {
+		c := buf[i]
 		if !s.pastBoundary {
-			held, decided, err := s.held(c)
+			held, decided, err := s.resumeHeld(buf[:i+1])
 			if err != nil {
 				return err
 			}
@@ -440,7 +564,7 @@ func (s *archiveSink) drainBatch() error {
 			// A record with no identity says nothing about where the boundary is: append it, but
 			// keep checking the ones that follow.
 			if decided {
-				s.pastBoundary, s.skipAhead = true, false
+				s.pastBoundary, s.skipAhead, s.frontier = true, false, true
 			}
 		}
 		if err := s.appendRecord(c.Ad); err != nil {
@@ -450,8 +574,55 @@ func (s *archiveSink) drainBatch() error {
 	return nil
 }
 
-// holdsTail reports whether the hub already holds the record at the probe point of a skip-ahead
-// batch -- the one probe that condemns or spares every record before it.
+// boundarySteps are the strides narrowBoundary walks a boundary batch in, coarse then fine.
+var boundarySteps = []int{32, 4}
+
+// narrowBoundary finds, in the records of a batch before a probe point the hub does not hold,
+// where the boundary falls, and returns where the exact per-record path has to start: every record
+// before it is held and has been dropped.
+//
+// It applies the batch's own argument at a finer grain. The held records are a prefix, so if the
+// hub holds the last probeable record of a stride it holds the whole stride, which is dropped on
+// one probe; the first stride whose last record is missing holds the boundary, and is walked again
+// at the next, finer stride. Without this the exact path started at the top of the batch and probed
+// every held record before the boundary one at a time, with a probe that cannot be narrowed by
+// timestamp (it counts an identity's occurrences at any time) and so consults every segment's
+// index: a batch of a few hundred history records, or a couple of thousand samples, cost that many
+// of the most expensive probe there is. Now it costs about len/32 + 8 tail probes and at most 4
+// exact ones.
+//
+// The stride probes are tail probes, wrong only in the same direction as the batch probe and for
+// the same reason. Each stride walks forward, so it probes at most one point past the boundary.
+func (s *archiveSink) narrowBoundary(buf []replicate.Change) (int, error) {
+	start, end := 0, len(buf)
+	for _, step := range boundarySteps {
+		for start+step < end {
+			p := start + step - 1
+			for p >= start && !probeable(s.table, buf[p].Ad) {
+				p--
+			}
+			if p < start {
+				break // nothing here to probe: leave it to the finer stride, then the exact path
+			}
+			s.batchProbes++
+			held, err := s.holdsTail(buf[:p+1])
+			if err != nil {
+				return 0, err
+			}
+			if !held {
+				end = p // the boundary is at or before p
+				break
+			}
+			s.metrics.DedupHits.WithLabelValues(s.table, s.schedd).Add(float64(p + 1 - start))
+			start = p + 1
+		}
+	}
+	return start, nil
+}
+
+// holdsTail reports whether the hub already holds the last record of upto, the probe point of a
+// skip-ahead batch (or of a stride of one) -- the one probe that condemns or spares every record
+// before it.
 //
 // It may only be wrong in one direction. Saying "not held" of a record the hub holds costs the
 // batch its skip: its records go through the exact per-record path, which is what they would have
@@ -459,9 +630,46 @@ func (s *archiveSink) drainBatch() error {
 // including new ones past the boundary, and nothing re-delivers them. So the probe asks for more
 // than the identity: narrowed by the record's retention timestamp, a false "held" needs a held
 // record matching on identity AND timestamp -- a record indistinguishable from this one, not
-// merely a sibling of it. Two CHECKPOINT records of one run instance share an identity but not the
-// second they were written in.
-func (s *archiveSink) holdsTail(c replicate.Change) (bool, error) {
+// merely a sibling of it. Two CHECKPOINT records of one run instance share an identity but not,
+// as a rule, the second they were written in.
+//
+// When they do, the batch itself says so: if k records up to and including the probe point are
+// indistinguishable from it, the hub holds the probe point only if it holds k of them -- one held
+// twin is not enough. Twins on either side of a batch boundary, or of the committed cursor, are
+// beyond what the batch can see: the hub cannot tell which of two identical records it holds.
+//
+// Only presence matters, so the probe stops once it has found k. The archive is read newest first,
+// and the record at the tail of a held batch is normally recent -- the overlap is what the last
+// session appended -- so the matches come early and the older segments, which a full count would
+// go on to consult one by one, are never touched.
+func (s *archiveSink) holdsTail(upto []replicate.Change) (bool, error) {
+	return s.holdsAt(probeTail, upto)
+}
+
+// resumeHeld reports whether the hub holds the last record of upto, a resume's record before its
+// boundary, the records before it in upto being the rest of its batch. decided is false for a
+// record with no identity, as for held.
+//
+// A resume asks whether the hub holds THIS record, which is not what held answers. held counts an
+// identity's copies in the hub and drops a record while the count lasts: right for a full replay,
+// which re-delivers every copy the hub was ever sent, and wrong for a resume, which starts at the
+// committed cursor -- the copies before the cursor are counted and never re-delivered to use the
+// count up. A run instance's CHECKPOINT epoch records share one identity, so a crash committing
+// the cursor between two of them made the restarted hub drop the second as held. A resume's check
+// is holdsAt's instead: the record's identity and timestamp, with its twins in the batch counted.
+// Only a record with no timestamp to narrow by falls back to held.
+func (s *archiveSink) resumeHeld(upto []replicate.Change) (held, decided bool, err error) {
+	c := upto[len(upto)-1]
+	if !probeable(s.table, c.Ad) {
+		return s.held(c)
+	}
+	h, err := s.holdsAt(probeRecord, upto)
+	return h, true, err
+}
+
+// holdsAt is holdsTail for a probe of the given kind.
+func (s *archiveSink) holdsAt(kind string, upto []replicate.Change) (bool, error) {
+	c := upto[len(upto)-1]
 	id, ok := archiveIdentity(s.table, c.Ad)
 	if !ok {
 		return false, nil
@@ -470,8 +678,24 @@ func (s *archiveSink) holdsTail(c replicate.Change) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	n, err := s.countMatching(id.constraint(s.schedd) + term)
-	return n > 0, err
+	lead := term
+	if id.pins(floorAttr(s.table)) {
+		lead = "" // the identity already pins it (job_metrics' SampleTime)
+	}
+	want, d := 0, id.digest()
+	for _, o := range upto {
+		if o.Ad == nil {
+			continue
+		}
+		if oterm, ok := retentionTerm(s.table, o.Ad); !ok || oterm != term {
+			continue
+		}
+		if oid, ok := archiveIdentity(s.table, o.Ad); ok && oid.digest() == d {
+			want++
+		}
+	}
+	n, err := s.probe(kind, id.probeConstraint(s.schedd, lead), want)
+	return n >= want, err
 }
 
 // probeable reports whether a record can be probed exactly enough to skip a batch on: it needs an
@@ -497,7 +721,7 @@ func retentionTerm(table string, ad *classad.ClassAd) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return " && " + attr + " == " + numberLit(v), true
+	return attr + " == " + numberLit(v), true
 }
 
 // numberLit writes v as a ClassAd literal, as an integer when it is one: the attribute is a
@@ -512,27 +736,80 @@ func numberLit(v float64) string {
 
 // countHeld counts the hub's records of id for this schedd.
 func (s *archiveSink) countHeld(id recordIdentity) (int, error) {
-	return s.countMatching(id.constraint(s.schedd))
+	return s.probe(probeRecord, id.constraint(s.schedd), 0)
 }
 
-func (s *archiveSink) countMatching(constraint string) (int, error) {
+// Kinds of dedup probe, for the metrics.
+const (
+	probeTail        = "tail"
+	probeRecord      = "record"
+	probeIdentitySet = "identity_set"
+)
+
+// probe counts the hub's records matching constraint, stopping at limit (0 for no limit), and
+// accounts for the query in the dedup probe metrics.
+//
+// It waits for one of the hub's probe slots first (see probeGate). It reads a single numeric
+// column of each match rather than decoding whole ads: the count is all it needs, and a whole ad
+// from a columnar segment is rebuilt from every one of its block's streams.
+func (s *archiveSink) probe(kind, constraint string, limit int) (int, error) {
 	if err := s.ctx.Err(); err != nil {
 		return 0, err
 	}
-	seq, err := s.arch.Query(constraint)
+	asked := time.Now()
+	if err := s.gate.acquire(s.ctx); err != nil {
+		return 0, err
+	}
+	defer s.gate.release()
+	start := time.Now()
+	var st collections.ScanStats
+	n, err := s.scan(constraint, []string{floorAttr(s.table)}, &st, nil, limit)
+	s.observeProbe(kind, start.Sub(asked), time.Since(start), &st)
+	return n, err
+}
+
+// scan runs a projected query, handing each row to fn (when set; false stops the scan), and
+// returns how many rows it read, stopping after limit rows when limit > 0. It checks the runner's
+// context every cancelEvery rows.
+func (s *archiveSink) scan(constraint string, attrs []string, st *collections.ScanStats, fn func([]classad.Value) bool, limit int) (int, error) {
+	seq, err := s.arch.QueryProjectStats(constraint, attrs, st)
 	if err != nil {
 		return 0, err
 	}
 	n := 0
-	for range seq {
+	for vals := range seq {
 		n++
+		if (fn != nil && !fn(vals)) || (limit > 0 && n >= limit) {
+			break
+		}
 		if n%s.cancelEvery == 0 {
 			if err := s.ctx.Err(); err != nil {
-				return 0, err
+				return n, err
 			}
 		}
 	}
 	return n, nil
+}
+
+// observeProbe adds one probe to the dedup probe metrics.
+func (s *archiveSink) observeProbe(kind string, wait, took time.Duration, st *collections.ScanStats) {
+	m := s.metrics
+	m.DedupProbes.WithLabelValues(s.table, s.schedd, kind).Inc()
+	m.DedupProbeSeconds.WithLabelValues(s.table, s.schedd, kind).Add(took.Seconds())
+	m.DedupProbeWaitSeconds.WithLabelValues(s.table, s.schedd, kind).Add(wait.Seconds())
+	m.DedupProbeSegments.WithLabelValues(s.table, s.schedd, kind).Add(float64(segmentsTouched(st)))
+	m.DedupProbeRecords.WithLabelValues(s.table, s.schedd, kind).Add(float64(st.RecordsVisited))
+}
+
+// segmentsTouched is how many segments a scan actually reached: those whose index it consulted or
+// that it walked. An indexed scan counts every segment its zone maps leave as "scanned" before it
+// starts, so for one that stops early -- a tail probe at its first match -- that count says what it
+// might have read, not what it did.
+func segmentsTouched(st *collections.ScanStats) int {
+	if n := st.SegmentsIndexed + st.SegmentsIndexSkipped + st.SegmentsUnindexed; n > 0 {
+		return n
+	}
+	return st.SegmentsScanned
 }
 
 // loadIdentities counts every identity this schedd has in the hub archive, for the identities
@@ -552,36 +829,43 @@ func (s *archiveSink) loadIdentities() error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-	seq, err := s.arch.QueryProject(scheddConstraint(s.schedd), identityAttrs(s.table))
-	if err != nil {
+	// The load is the largest scan a sink makes: it takes a probe slot like any other probe.
+	asked := time.Now()
+	if err := s.gate.acquire(s.ctx); err != nil {
 		return err
 	}
+	start := time.Now()
 	met := s.remaining
 	loaded := make(map[[16]byte]int, len(met))
 	s.remaining = loaded
-	rows := 0
-	for vals := range seq {
-		if rows++; rows%s.cancelEvery == 0 {
-			if err := s.ctx.Err(); err != nil {
-				// Stopping: put back what the replay had, as the budget give-up below does.
-				s.releaseIdentities()
-				s.remaining = met
-				return err
-			}
-		}
+	gaveUp := false
+	var st collections.ScanStats
+	_, err := s.scan(scheddConstraint(s.schedd), identityAttrs(s.table), &st, func(vals []classad.Value) bool {
 		id, ok := identityFromValues(s.table, vals)
 		if !ok {
-			continue
+			return true
 		}
 		loaded[id.digest()]++
 		if len(loaded) > s.identityHeld && !s.reserveIdentities() {
-			s.releaseIdentities()
-			s.remaining, s.setGaveUp = met, true
-			s.log.Warn("federate: the hub's identity budget cannot hold this AP's set; probing the replay instead",
-				"table", s.table, "schedd", s.schedd, "loaded", len(loaded),
-				"budget_identities", s.budget.limit, "approx_bytes_per_identity", bytesPerIdentity)
-			return nil
+			gaveUp = true
+			return false
 		}
+		return true
+	}, 0)
+	s.gate.release()
+	s.observeProbe(probeIdentitySet, start.Sub(asked), time.Since(start), &st)
+	if err != nil || gaveUp {
+		// Stopping, or over the budget: put back what the replay had.
+		s.releaseIdentities()
+		s.remaining = met
+		if err != nil {
+			return err
+		}
+		s.setGaveUp = true
+		s.log.Warn("federate: the hub's identity budget cannot hold this AP's set; probing the replay instead",
+			"table", s.table, "schedd", s.schedd, "loaded", len(loaded),
+			"budget_identities", s.budget.limit, "approx_bytes_per_identity", bytesPerIdentity)
+		return nil
 	}
 	for d, n := range met {
 		loaded[d] = n
@@ -689,12 +973,16 @@ func (s *archiveSink) Flush() error {
 	return nil
 }
 
-func (s *archiveSink) flush() error {
-	// Drain first: a cursor must never be committed over records that are still only buffered.
-	// It costs one probe, not one per buffered record, so a flush interval that fires in the
-	// middle of a long overlap does not put the catch-up back on the per-record path.
-	if err := s.drainBatch(); err != nil {
-		return err
+func (s *archiveSink) flush() error { return s.flushDrained(false) }
+
+// flushDrained is flush, draining the skip-ahead batch first when force is set or the batch has
+// waited catchupDrainAge. A batch left buffered is not lost: the cursor committed here never covers
+// it (see apply), so a crash re-delivers it.
+func (s *archiveSink) flushDrained(force bool) error {
+	if len(s.batch) > 0 && (force || s.now().Sub(s.batchSince) >= s.drainAge) {
+		if err := s.drainBatch(); err != nil {
+			return err
+		}
 	}
 	if s.appended {
 		if err := s.syncData(); err != nil {
@@ -707,7 +995,11 @@ func (s *archiveSink) flush() error {
 	}
 	cur := s.nextCur
 	s.nextCur = nil
-	return s.Commit(cur)
+	if err := s.Commit(cur); err != nil {
+		return err
+	}
+	s.committedRecv = s.nextCurRecv
+	return nil
 }
 
 func (s *archiveSink) Commit(cursor []byte) error {

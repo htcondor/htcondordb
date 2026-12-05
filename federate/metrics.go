@@ -30,6 +30,14 @@ type Metrics struct {
 	stalenessSchedds map[string]bool
 	streamsMu        sync.Mutex
 	streams          map[streamKey]bool
+
+	// The archive dedup probes' cost (see archiveSink.probe), labels: table, schedd, kind (tail,
+	// record, identity_set).
+	DedupProbes           *prometheus.CounterVec
+	DedupProbeSeconds     *prometheus.CounterVec
+	DedupProbeWaitSeconds *prometheus.CounterVec
+	DedupProbeSegments    *prometheus.CounterVec
+	DedupProbeRecords     *prometheus.CounterVec
 }
 
 // streamKey identifies one replication stream: one table of one source AP.
@@ -60,6 +68,16 @@ func NewMetrics() *Metrics {
 			"Archive records of a Reset replay not appended because they are older than anything the hub's capped archive still holds for that AP (the cap already dropped them), by table and source AP.", "table", "schedd"),
 		TooDeep: cv("too_deep_total",
 			"Archive records not appended because a value in them nests deeper than the hub can store, by table and source AP. The refusal is permanent, so the record is skipped rather than failing the session.", "table", "schedd"),
+		DedupProbes: cv("dedup_probes_total",
+			"Queries the archive sinks made against the hub's archive to deduplicate a catch-up, by table, source AP and kind: tail (one per catch-up batch, standing for the whole batch), record (one per record checked individually), identity_set (one scan of the AP's identities for a long replay).", "table", "schedd", "kind"),
+		DedupProbeSeconds: cv("dedup_probe_seconds_total",
+			"Time spent running dedup probes, by table, source AP and kind, excluding the wait for a probe slot.", "table", "schedd", "kind"),
+		DedupProbeWaitSeconds: cv("dedup_probe_wait_seconds_total",
+			"Time dedup probes waited for one of the hub's probe slots, by table, source AP and kind. The hub runs only a few probes at once so that catch-up cannot starve user queries; time here is catch-up waiting its turn.", "table", "schedd", "kind"),
+		DedupProbeSegments: cv("dedup_probe_segments_total",
+			"Archive segments dedup probes walked or consulted the index of (not ruled out by zone maps), by table, source AP and kind. Divided by dedup_probes_total, the segments one probe touches.", "table", "schedd", "kind"),
+		DedupProbeRecords: cv("dedup_probe_records_total",
+			"Archive records dedup probes visited (index candidates or walked records, each verified against the probe), by table, source AP and kind.", "table", "schedd", "kind"),
 		RejectedSpokes: cv("rejected_spokes_total",
 			"Spoke ads not paired with a schedd, by reason (host_mismatch, ha_tie); counted per discovery pass.", "reason"),
 		Retired: prometheus.NewCounter(prometheus.CounterOpts{Namespace: ns, Subsystem: sub, Name: "retired_total",
@@ -95,7 +113,8 @@ func (m *Metrics) Collect(ch chan<- prometheus.Metric) {
 
 func (m *Metrics) collectors() []prometheus.Collector {
 	return []prometheus.Collector{m.EventsApplied, m.IdenticalSkips, m.Resets, m.DedupHits, m.MissingIdentity,
-		m.PhantomDeletes, m.Undecodable, m.BelowRetention, m.TooDeep, m.RejectedSpokes, m.Retired, m.SourceStaleness, m.SourcesByState,
+		m.PhantomDeletes, m.Undecodable, m.BelowRetention, m.TooDeep,
+		m.DedupProbes, m.DedupProbeSeconds, m.DedupProbeWaitSeconds, m.DedupProbeSegments, m.DedupProbeRecords, m.RejectedSpokes, m.Retired, m.SourceStaleness, m.SourcesByState,
 		m.StreamConnected, m.StreamSynced, m.StreamStalled}
 }
 

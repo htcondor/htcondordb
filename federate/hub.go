@@ -109,6 +109,8 @@ type Hub struct {
 	// identities is the ceiling every archive sink's dedup identity set shares. Pooled rather than
 	// per sink: see identityBudget.
 	identities *identityBudget
+	// probes bounds how many archive dedup probes run at once, across every sink (see probeGate).
+	probes *probeGate
 }
 
 // source is the hub's state for one schedd.
@@ -181,6 +183,7 @@ func New(cfg Config) (*Hub, error) {
 		exited:     make(chan struct{}),
 		resetTimes: map[string]time.Time{},
 		identities: newIdentityBudget(defaultIdentityBudget),
+		probes:     newProbeGate(defaultProbeConcurrency),
 	}
 	if h.log == nil {
 		h.log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -573,7 +576,11 @@ func (h *Hub) startRunner(s *source, table string) error {
 	ctx, cancel := context.WithCancel(h.runCtx)
 	var sink replicate.Sink
 	if isArchiveTable(table) {
-		sink, err = newArchiveSink(ctx, h.ht.archives[table], table, schedd, store, h.metrics, h.log, onReset, h.identities)
+		var as *archiveSink
+		if as, err = newArchiveSink(ctx, h.ht.archives[table], table, schedd, store, h.metrics, h.log, onReset, h.identities); err == nil {
+			as.gate = h.probes
+			sink = as
+		}
 	} else {
 		sink, err = newTableSink(h.ht.mutable[table], table, schedd, store, h.metrics, h.now, onReset)
 	}
