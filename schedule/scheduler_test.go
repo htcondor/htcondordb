@@ -914,8 +914,8 @@ func TestDropCancelsRunningRun(t *testing.T) {
 		t.Fatal("DROP did not cancel the run in progress")
 	}
 	f.sched.Wait()
-	if !strings.Contains(note, "cancelled") {
-		t.Errorf("DROP note does not say the run was cancelled: %s", note)
+	if !strings.Contains(note, "cannot be stopped") {
+		t.Errorf("DROP note does not say what happens to the run in progress: %s", note)
 	}
 }
 

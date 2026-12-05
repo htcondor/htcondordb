@@ -21,6 +21,13 @@ import (
 //
 // The runner executes st, the statement the scheduler parsed and checked, and refuses anything
 // but INSERT ... SELECT even so.
+//
+// ONCE SENT, THE REQUEST IS WAITED FOR, cancelled or not. The server-side INSERT ... SELECT does
+// not stop when its client gives up -- a unary dbrpc call sends no cancel, and the write follows
+// the reduce unconditionally -- so a runner that returned on cancel would report a run finished
+// whose rows were still about to land. The scheduler's hold on the target lasts as long as the
+// runner, so the runner lasts as long as the server's work. ctx is honoured only before the
+// request is sent.
 func LoopbackRunner(srv *dbrpc.Server, opts dbrpc.ServeOptions) Runner {
 	return func(ctx context.Context, def Definition, st *repl.Statement) (int, error) {
 		if st == nil || st.Kind != repl.StmtInsert || st.Source == nil {
@@ -43,7 +50,10 @@ func LoopbackRunner(srv *dbrpc.Server, opts dbrpc.ServeOptions) Runner {
 			return 0, err
 		}
 		ex.SetDialect(d)
-		restore := ex.SetOpContext(ctx)
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		restore := ex.SetOpContext(context.WithoutCancel(ctx))
 		defer restore()
 		res, err := ex.Exec(st)
 		if err != nil {

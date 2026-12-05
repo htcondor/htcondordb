@@ -243,7 +243,8 @@ func (s *Scheduler) Drop(name string) (string, error) {
 	note := fmt.Sprintf("DROP SCHEDULE %s (the rows it wrote to %s stay)", e.def.Name, e.def.Target)
 	if e.running {
 		e.cancel()
-		note += "; its run in progress was cancelled"
+		note += "; its run in progress cannot be stopped mid-write, so the server finishes it unrecorded and " +
+			e.def.Target + " stays held until it has"
 	}
 	s.log.Info("schedule dropped", "name", e.def.Name)
 	return note, nil
@@ -566,9 +567,11 @@ func (s *Scheduler) Start(interval time.Duration) {
 // Wait blocks until every run started so far has finished and recorded its outcome.
 func (s *Scheduler) Wait() { s.wg.Wait() }
 
-// Close stops the scheduler: nothing starts or is written after it begins, the Start loop
-// and the runs in progress are cancelled, and Close returns once all of them have. A run cut
-// short here is retried at the next start, not counted as a failure.
+// Close stops the scheduler: nothing starts or is written after it begins, the Start loop and
+// the runs in progress are cancelled, and Close returns once all of them have. A run whose
+// request already reached the server returns only when the server has finished it (see
+// LoopbackRunner), which the server's own shutdown would wait for anyway. A run cut short here
+// is retried at the next start, not counted as a failure.
 func (s *Scheduler) Close() {
 	s.mu.Lock()
 	s.closed = true

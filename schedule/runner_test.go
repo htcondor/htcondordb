@@ -1,0 +1,92 @@
+package schedule
+
+import (
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/db"
+)
+
+// serverGate holds the server-side reduce of a real run: scheduleTestHold(x) blocks its first
+// caller until the gate is opened, and is true for every row. It is a registered ClassAd
+// function, so it runs inside the dbrpc server exactly where the reduce runs.
+var serverGate struct {
+	once    sync.Once
+	mu      sync.Mutex
+	entered chan struct{}
+	open    chan struct{}
+}
+
+func armServerGate(t *testing.T) (entered <-chan struct{}, open func()) {
+	t.Helper()
+	serverGate.once.Do(func() {
+		if err := classad.RegisterFunction("scheduleTestHold", 1, 1, func([]classad.Value) classad.Value {
+			serverGate.mu.Lock()
+			e, o := serverGate.entered, serverGate.open
+			serverGate.entered = nil // only the first caller waits
+			serverGate.mu.Unlock()
+			if e != nil {
+				close(e)
+				<-o
+			}
+			return classad.NewBoolValue(true)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	e, o := make(chan struct{}), make(chan struct{})
+	serverGate.mu.Lock()
+	serverGate.entered, serverGate.open = e, o
+	serverGate.mu.Unlock()
+	var once sync.Once
+	opener := func() { once.Do(func() { close(o) }) }
+	t.Cleanup(opener)
+	return e, opener
+}
+
+// A cancelled run holds its target until the SERVER has finished, not until the client gave
+// up: the server-side INSERT ... SELECT over an archive does not stop when the client cancels,
+// and its write lands afterwards. Driven through the real loopback runner.
+func TestCancelledRunHoldsTargetUntilServerFinishes(t *testing.T) {
+	f := newFixture(t)
+	arch, err := f.cat.CreateArchiveTable("hist", db.ArchiveConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50; i++ {
+		a := classad.New()
+		a.InsertAttrString("Owner", []string{"alice", "bob"}[i%2])
+		if err := arch.Append(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tgt, _ := f.cat.CreateTable("byowner")
+	_ = tgt.SetPrimaryKey([]string{"Owner"})
+	stmt := `INSERT INTO byowner SELECT Owner, COUNT(*) AS N FROM hist WHERE scheduleTestHold(Owner) GROUP BY Owner`
+	f.mustCreate("held", "1h", stmt)
+
+	entered, open := armServerGate(t)
+	f.sched.Tick(t0)
+	select {
+	case <-entered: // the server is inside the reduce
+	case <-time.After(20 * time.Second):
+		t.Fatal("the run never reached the server-side reduce")
+	}
+	if _, err := f.sched.Drop("held"); err != nil {
+		t.Fatal(err)
+	}
+	// Whatever the client does with the cancel, the server is still holding the reduce, so
+	// the target must still be held.
+	if _, err := f.create("again", "1h", stmt); err == nil || !strings.Contains(err.Error(), "still finishing") {
+		t.Fatalf("CREATE on the target while the server-side write is pending: %v", err)
+	}
+	open()
+	f.sched.Wait()
+	if n := f.rowCount("byowner"); n != 2 {
+		t.Fatalf("the cancelled run's server-side write: %d rows, want 2 (it is not stoppable)", n)
+	}
+	f.mustCreate("again", "1h", stmt)
+}

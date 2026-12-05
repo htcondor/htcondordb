@@ -79,9 +79,10 @@ where a fraction is wanted.
 starts out runnable. A table dropped or a key changed later shows up as a
 failing run.
 
-To change a schedule, `DROP` it and `CREATE` it again. `DROP SCHEDULE` cancels a
-run in progress; the rows it already wrote stay. A `CREATE` on the same table
-waits until that cancelled run has returned (see below).
+To change a schedule, `DROP` it and `CREATE` it again. A run in progress when
+the schedule is dropped still finishes on the server and its rows land; rows
+already written stay. A `CREATE` on the same table is refused until that run
+has finished (see below).
 
 ## When it runs
 
@@ -102,11 +103,15 @@ waits until that cancelled run has returned (see below).
   not counted as a failure, and it runs again as soon as the daemon (or the new
   leader) loads the schedules. A `LastStart` in the future, written by a clock
   that was running fast, delays the next run by at most one interval.
-- **A cancelled run holds its target until it returns.** A server-side
-  `INSERT … SELECT` does not stop mid-way, so a run cancelled by `DROP
-  SCHEDULE`, or by the node stepping down, may still be writing. Until it
-  returns, no run starts on that table and `CREATE SCHEDULE` naming it is
-  refused.
+- **A run that has started finishes.** Once its request reaches the server, a
+  server-side `INSERT … SELECT` runs to the end and writes, whatever happens to
+  the schedule. After `DROP SCHEDULE`, or the node stepping down, the run's
+  outcome is not recorded, but its rows still land, and until the server has
+  finished no run starts on that table and `CREATE SCHEDULE` naming it is
+  refused. A daemon shutting down waits for it.
+- **A run's write is not atomic for readers.** The rows of one run become
+  visible as they are written, so a reader during a run can see some groups
+  with this run's values and others with the last run's.
 - **Only where writes are accepted and replicate:** always on a standalone
   daemon, and on the leader in `leader-follower` mode. A follower runs nothing
   and refuses `CREATE`/`DROP`; a follower promoted to leader picks the
