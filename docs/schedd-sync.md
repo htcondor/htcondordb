@@ -245,7 +245,10 @@ records on every pass, so time since the last pass would read a mirror gigabytes
 the source is first seen caught up by this process, so a daemon that restarts behind reports no
 lag until it catches up -- and while the job_queue.log does not exist (a stopped or removed
 schedd, or a wrong path). A history or epoch file that does not exist has nothing to be behind on
-and does not hold it back. A missing file is reported as `<Source>FilePresent = false`. A federation hub replicates the row and
+and does not hold it back. A missing file is reported as `<Source>FilePresent = false`. A source
+whose latest read pass failed carries the error as `<Source>LastError` (also on the collector ad),
+until a pass succeeds: a source failing every pass is never caught up, so its lag stays unknown. A
+federation hub replicates the row and
 computes freshness from it; see [Federation](federation.md).
 
 ### Values too deep to store

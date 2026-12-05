@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"os"
 	"time"
+	"unicode/utf8"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db"
@@ -76,7 +77,14 @@ const (
 	SuffixLastSync    = "LastSyncTime"
 	SuffixGapDetected = "GapDetected"
 	SuffixFilePresent = "FilePresent"
+	// SuffixLastError is the error the source's latest read pass failed with; absent once a pass
+	// succeeds. A source failing every pass never catches up, so its lag stays unknown and
+	// SpokeLagSeconds absent: this is what tells a hub why.
+	SuffixLastError = "LastError"
 )
+
+// maxLastErrorLen bounds a LastError value on the row, which is rewritten every interval.
+const maxLastErrorLen = 512
 
 // Prefix maps a scheddsync source kind to its attribute prefix ("" for an unknown kind). It is
 // the collector ad's mapping.
@@ -178,6 +186,17 @@ func BuildAd(r Row) *classad.ClassAd {
 		}
 		ad.InsertAttrBool(p+SuffixCaughtUp, st.CaughtUp)
 		ad.InsertAttr(p+SuffixLagBytes, st.LagBytes)
+		if st.LastError != "" {
+			msg := st.LastError
+			if len(msg) > maxLastErrorLen {
+				n := maxLastErrorLen
+				for n > 0 && !utf8.RuneStart(msg[n]) {
+					n--
+				}
+				msg = msg[:n]
+			}
+			ad.InsertAttrString(p+SuffixLastError, msg)
+		}
 		if !st.LastSync.IsZero() {
 			ad.InsertAttr(p+SuffixLastSync, st.LastSync.Unix())
 		}

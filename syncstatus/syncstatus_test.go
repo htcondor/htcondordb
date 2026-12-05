@@ -4,9 +4,11 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/PelicanPlatform/classad/db"
 
@@ -274,5 +276,67 @@ func TestMissingJobQueueLogLagUnknown(t *testing.T) {
 		Missing: map[int]bool{1: true}})
 	if lag, ok := ad.EvaluateAttrInt(AttrSpokeLagSeconds); !ok || lag != 2 {
 		t.Errorf("missing history: SpokeLagSeconds = %d, %v; want 2", lag, ok)
+	}
+}
+
+// TestHeartbeatNamesAFailingSource: a spoke whose job queue and history are caught up but whose
+// epoch history source fails every read pass (its path names a directory: it opens, and every read
+// fails) never sees that source caught up, so it rightly withholds SpokeLagSeconds. The row must
+// say why, or a hub can only report a lag that was never measured.
+func TestHeartbeatNamesAFailingSource(t *testing.T) {
+	cat, err := db.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	arch, err := cat.CreateArchiveTable("epoch_history", db.ArchiveConfig{ValueAttrs: []string{"ClusterId"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	epochPath := filepath.Join(dir, "epoch_history")
+	if err := os.Mkdir(epochPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	epoch := scheddsync.NewJobEpochSync(arch, scheddsync.HistorySyncConfig{Filename: epochPath, DisableNotify: true})
+	if err := epoch.Poll(context.Background()); err == nil {
+		t.Fatal("polling a directory succeeded")
+	}
+	jqPath := filepath.Join(dir, "job_queue.log")
+	if err := os.WriteFile(jqPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jq := fixedSource{Kind: "job_queue.log", Source: jqPath, CaughtUp: true, LastSync: time.Now()}
+
+	tbl := memTable(t)
+	w := &Writer{Table: tbl, Sources: func() []dbad.StatusSource { return []dbad.StatusSource{jq, epoch} }}
+	if err := w.WriteOnce(); err != nil {
+		t.Fatal(err)
+	}
+	row, _ := tbl.LookupClassAd(Key)
+	if v, ok := row.EvaluateAttrInt(AttrSpokeLagSeconds); ok {
+		t.Errorf("SpokeLagSeconds = %d with a source that has never been read, want absent", v)
+	}
+	if _, ok := row.EvaluateAttrInt("JobQueue" + SuffixLagSeconds); !ok {
+		t.Error("JobQueueLagSeconds absent for a caught-up job queue")
+	}
+	msg, ok := row.EvaluateAttrString("Epoch" + SuffixLastError)
+	if !ok || msg == "" {
+		t.Fatalf("EpochLastError = %q, %v; want the failing pass's error", msg, ok)
+	}
+	if _, ok := row.Lookup("JobQueue" + SuffixLastError); ok {
+		t.Error("JobQueueLastError present for a healthy source")
+	}
+}
+
+// TestBuildAdBoundsLastError: the row is rewritten every interval, so a long error is cut, on a
+// rune boundary.
+func TestBuildAdBoundsLastError(t *testing.T) {
+	long := strings.Repeat("é", maxLastErrorLen) // two bytes per rune
+	ad := BuildAd(Row{Now: time.Unix(1_800_000_000, 0), Interval: time.Second,
+		Sources: []scheddsync.SyncStatus{{Kind: "history", LastError: "x" + long}}})
+	msg, ok := ad.EvaluateAttrString("History" + SuffixLastError)
+	if !ok || len(msg) > maxLastErrorLen || !utf8.ValidString(msg) || !strings.HasPrefix(msg, "xé") {
+		t.Errorf("HistoryLastError = %d bytes, valid UTF-8 %v", len(msg), utf8.ValidString(msg))
 	}
 }
