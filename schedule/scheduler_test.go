@@ -73,11 +73,11 @@ func (f *fixture) open() {
 	f.cat = cat
 	f.clock.Store(t0.Unix())
 	srv := dbrpc.NewServerCatalog(cat)
-	loop := LoopbackRunner(srv, dbrpc.ServeOptions{Privileged: true})
+	loop := LoopbackRunner(srv, dbrpc.ServeOptions{}) // WRITE level, as the daemon runs
 	f.sched = New(Config{
 		Catalog: cat,
 		Owned:   func(table string) bool { return strings.EqualFold(table, "mirror") },
-		Run: func(ctx context.Context, def Definition) (int, error) {
+		Run: func(ctx context.Context, def Definition, st *repl.Statement) (int, error) {
 			f.runs.Add(1)
 			if f.gate != nil {
 				<-f.gate
@@ -85,7 +85,7 @@ func (f *fixture) open() {
 			if f.fail != nil {
 				return 0, f.fail
 			}
-			return loop(ctx, def)
+			return loop(ctx, def, st)
 		},
 		Active: f.active.Load,
 		Now:    func() time.Time { return time.Unix(f.clock.Load(), 0) },
@@ -378,6 +378,8 @@ func TestFailingRunShowsInStatus(t *testing.T) {
 		t.Errorf("stored LastError %q, live %q", msg, s.LastError)
 	}
 
+	daily, _ := f.cat.CreateTable("daily")
+	_ = daily.SetPrimaryKey([]string{"Day", "Owner"})
 	f.fail = errors.New("injected")
 	f.tick(2 * time.Hour)
 	f.fail = nil
@@ -385,8 +387,6 @@ func TestFailingRunShowsInStatus(t *testing.T) {
 		t.Fatalf("second failure: %+v", s.Status)
 	}
 
-	daily, _ := f.cat.CreateTable("daily")
-	_ = daily.SetPrimaryKey([]string{"Day", "Owner"})
 	f.tick(3 * time.Hour)
 	s = f.snap("daily_rollup")
 	if s.LastError != "" || s.Failures != 2 || !s.CoveredThrough.Equal(t0.Add(3*time.Hour)) {
@@ -440,7 +440,7 @@ func TestDeactivationCancelsRun(t *testing.T) {
 	var cancelled atomic.Bool
 	var started sync.WaitGroup
 	started.Add(1)
-	f.sched.cfg.Run = func(ctx context.Context, def Definition) (int, error) {
+	f.sched.cfg.Run = func(ctx context.Context, def Definition, st *repl.Statement) (int, error) {
 		started.Done()
 		<-ctx.Done()
 		cancelled.Store(true)
@@ -604,5 +604,93 @@ func TestSkipDefersOneIntervalFromNow(t *testing.T) {
 	f.tick(2*time.Hour + 10*time.Minute)
 	if f.runs.Load() != 2 {
 		t.Fatalf("did not run one interval after the skip (%d runs)", f.runs.Load())
+	}
+}
+
+// putRow writes a schedules row directly, as replication, a restore or another build could.
+func (f *fixture) putRow(key string, attrs map[string]any) {
+	f.t.Helper()
+	tbl, err := f.cat.CreateTable(repl.ScheduleTable)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	a := classad.New()
+	for k, v := range attrs {
+		switch v := v.(type) {
+		case string:
+			a.InsertAttrString(k, v)
+		case int:
+			a.InsertAttr(k, int64(v))
+		}
+	}
+	tx := tbl.Begin()
+	tx.NewClassAd(key, a)
+	if err := tx.Commit(); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// A stored row is checked before it is trusted: a statement that is not an INSERT ... SELECT,
+// an interval out of range, or a statement that disagrees with the row's own target is never
+// run. Such a row is listed as unusable, holds its name, and DROP removes it.
+func TestStoredRowIsRecheckedBeforeRunning(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.putRow("evil", map[string]any{AttrFormat: 1, AttrName: "evil", AttrEvery: 3600,
+		AttrStatement: "DELETE FROM jobs", AttrTarget: "jobs", AttrSource: "jobs"})
+	f.putRow("tight", map[string]any{AttrFormat: 1, AttrName: "tight", AttrEvery: 1,
+		AttrStatement: rollup, AttrTarget: "daily", AttrSource: "jobs"})
+	f.putRow("liar", map[string]any{AttrFormat: 1, AttrName: "liar", AttrEvery: 3600,
+		AttrStatement: rollup, AttrTarget: "other", AttrSource: "jobs"})
+	before := f.rowCount("jobs")
+
+	f.tick(0)
+	f.tick(2 * time.Hour)
+	if got := f.rowCount("jobs"); got != before {
+		t.Fatalf("a stored DELETE ran: jobs went from %d to %d rows", before, got)
+	}
+	if n := f.runs.Load(); n != 0 {
+		t.Fatalf("%d runs of rows that fail the checks", n)
+	}
+	for _, name := range []string{"evil", "tight", "liar"} {
+		s := f.snap(name)
+		if s.Unusable == "" {
+			t.Errorf("%s is not reported unusable", name)
+		}
+	}
+	tbl, _ := f.cat.Table(repl.ScheduleTable)
+	if row, _ := tbl.LookupClassAd("evil"); row != nil {
+		if msg, _ := row.EvaluateAttrString(AttrUnusable); !strings.Contains(msg, "DELETE") {
+			t.Errorf("the stored row does not say why it is unusable: %q", msg)
+		}
+	}
+	if _, err := f.create("evil", "1h", rollup); err == nil {
+		t.Error("an unusable row's name was free to take")
+	}
+	if _, err := f.sched.Drop("evil"); err != nil {
+		t.Fatalf("an unusable row cannot be dropped: %v", err)
+	}
+	if _, err := f.sched.Drop("liar"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.sched.Drop("tight"); err != nil {
+		t.Fatal(err)
+	}
+	f.mustCreate("evil", "1h", rollup)
+}
+
+// A table named schedules that the scheduler did not write is not adopted: its rows are not
+// run and CREATE says why.
+func TestForeignSchedulesTableIsNotAdopted(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.putRow("mine", map[string]any{AttrName: "mine", AttrEvery: 3600, AttrStatement: rollup,
+		AttrTarget: "daily", AttrSource: "jobs"})
+	f.tick(0)
+	if n := f.runs.Load(); n != 0 {
+		t.Fatalf("a row in a foreign schedules table ran (%d runs)", n)
+	}
+	if _, err := f.create("daily_rollup", "1h", rollup); err == nil || !strings.Contains(err.Error(), "did not write") {
+		t.Fatalf("CREATE on a foreign table: %v", err)
 	}
 }

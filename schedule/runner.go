@@ -14,11 +14,18 @@ import (
 // opts, so a run takes the same server-side INSERT ... SELECT path a client's statement takes
 // and is refused by the same gates (a table an in-process writer owns, a read-only node).
 //
-// opts is the authority every run has. The daemon passes DAEMON-level write access without
-// private attributes: a run does not depend on the credential of whoever created the schedule,
-// and its output lands in a table any reader may read, so it reads what such a reader could.
+// opts is the authority every run has. The daemon passes WRITE-level options: enough for an
+// INSERT ... SELECT and nothing more -- no private attributes, no administrative or DAEMON-only
+// requests. A run does not depend on the credential of whoever created the schedule, and its
+// output lands in a table any reader may read.
+//
+// The runner executes st, the statement the scheduler parsed and checked, and refuses anything
+// but INSERT ... SELECT even so.
 func LoopbackRunner(srv *dbrpc.Server, opts dbrpc.ServeOptions) Runner {
-	return func(ctx context.Context, def Definition) (int, error) {
+	return func(ctx context.Context, def Definition, st *repl.Statement) (int, error) {
+		if st == nil || st.Kind != repl.StmtInsert || st.Source == nil {
+			return 0, fmt.Errorf("schedule %s: only INSERT ... SELECT is run", def.Name)
+		}
 		attrs, missing := loopbackPeerAttrs()
 		if len(missing) > 0 {
 			return 0, fmt.Errorf("dbrpc advertises no %v, which a client asks for", missing)
@@ -38,7 +45,7 @@ func LoopbackRunner(srv *dbrpc.Server, opts dbrpc.ServeOptions) Runner {
 		ex.SetDialect(d)
 		restore := ex.SetOpContext(ctx)
 		defer restore()
-		res, err := ex.ExecString(def.Statement)
+		res, err := ex.Exec(st)
 		if err != nil {
 			return 0, err
 		}

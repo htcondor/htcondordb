@@ -63,6 +63,36 @@ func (s *Scheduler) define(req Request, who string, now time.Time) (Definition, 
 	}, warn, nil
 }
 
+// checkStored re-checks a stored definition before it is trusted, at load and before every run.
+// A row reaches the table only through Create, but the table also arrives by replication and
+// restore, and from other builds; nothing about a row is taken on trust. It returns the
+// statement freshly parsed -- the run executes this parse, never the text -- and the attribute
+// names its columns are written under.
+//
+// An error here is a property of the row itself and does not change while the row does not:
+// the schedule is unusable until it is dropped.
+func checkStored(def Definition) (*repl.Statement, []string, error) {
+	if !nameRE.MatchString(def.Name) {
+		return nil, nil, fmt.Errorf("%q is not a usable schedule name", def.Name)
+	}
+	if def.Every < repl.MinScheduleInterval*time.Second || def.Every > repl.MaxScheduleInterval*time.Second {
+		return nil, nil, fmt.Errorf("interval %v is outside %ds..%dd", def.Every,
+			repl.MinScheduleInterval, repl.MaxScheduleInterval/86400)
+	}
+	if _, err := repl.ParseDialect(def.Dialect); err != nil {
+		return nil, nil, err
+	}
+	st, names, err := repl.ScheduledStatement(def.Statement)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !strings.EqualFold(st.Table, def.Target) || !strings.EqualFold(st.Source.Table, def.Source) {
+		return nil, nil, fmt.Errorf("the statement writes %s from %s, but the row says %s from %s",
+			st.Table, st.Source.Table, def.Target, def.Source)
+	}
+	return st, names, nil
+}
+
 // checkTarget refuses a target the run could not write, or should not.
 func (s *Scheduler) checkTarget(target string, names []string) error {
 	if strings.EqualFold(target, repl.ScheduleTable) {

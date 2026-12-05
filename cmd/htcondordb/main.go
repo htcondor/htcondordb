@@ -596,10 +596,8 @@ func run() error {
 	// schedules table, which this daemon owns so that the only way to add one is the
 	// ADMINISTRATOR command below. Runs happen only where writes are accepted under the HA mode,
 	// and stop (cancelled, then joined) before svc.Close.
-	if oerr := claimScheduleTable(svc.Owners()); oerr != nil {
-		return oerr
-	}
 	sched := newScheduler(svc, ha.acceptsWrites, d.Slog())
+	adoptSchedules(sched, svc.Owners())
 	defer sched.Close()
 	go sched.Run(ctx, scheduleTick)
 	registerScheduleControl(srv, &scheduleController{sched: sched})

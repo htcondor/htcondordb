@@ -30,12 +30,27 @@ func claimScheduleTable(owners *server.TableOwners) error {
 	return owners.Claim(ownerSchedules, []string{repl.ScheduleTable})
 }
 
-// newScheduler builds the daemon's scheduler. Each run is the stored statement executed over an
-// in-process DAEMON-level session without private attributes: the run's authority is the
-// daemon's, not its creator's, and its output lands in a table any reader may read. The owner
-// gate applies, so a schedule cannot write a table an in-process writer maintains.
+// adoptSchedules takes the schedules table for sched, or disables sched -- logged, and reported
+// by CREATE/DROP SCHEDULE -- when it cannot: a pre-existing table of that name holds rows the
+// scheduler did not write (left to its users, unclaimed), or another writer in this daemon holds
+// it. Neither stops the daemon starting.
+func adoptSchedules(sched *schedule.Scheduler, owners *server.TableOwners) {
+	if reason := sched.Adoptable(); reason != "" {
+		sched.Disable(reason)
+		return
+	}
+	if err := claimScheduleTable(owners); err != nil {
+		sched.Disable(err.Error())
+	}
+}
+
+// newScheduler builds the daemon's scheduler. Each run is the checked statement executed over an
+// in-process WRITE-level session: the run's authority is the daemon's, not its creator's, and it
+// is no more than an INSERT ... SELECT needs -- no private attributes, no administrative
+// requests. The owner gate applies, so a schedule cannot write a table an in-process writer
+// maintains.
 func newScheduler(svc *server.Service, active func() bool, log *slog.Logger) *schedule.Scheduler {
-	opts := svc.ServeOptions(server.LevelDaemon, "")
+	opts := svc.ServeOptions(server.LevelWrite, "")
 	opts.IncludePrivate = false
 	return schedule.New(schedule.Config{
 		Catalog: svc.Catalog(),

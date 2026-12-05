@@ -44,7 +44,16 @@ const (
 	AttrFailures            = "Failures"
 	AttrSkips               = "Skips"
 	AttrCoveredThrough      = "CoveredThrough"
+
+	// AttrFormat marks a row as written by this scheduler (value: rowFormat). A pre-existing
+	// table named schedules whose rows lack it is not adopted.
+	AttrFormat = "ScheduleFormat"
+	// AttrUnusable is why a stored row will not be run; absent on a usable row.
+	AttrUnusable = "Unusable"
 )
+
+// rowFormat is the current value of AttrFormat.
+const rowFormat = 1
 
 // Definition is what CREATE SCHEDULE stored.
 type Definition struct {
@@ -89,6 +98,7 @@ func Key(name string) string { return strings.ToLower(name) }
 // ad renders a schedule's row.
 func ad(def Definition, st Status) *classad.ClassAd {
 	a := classad.New()
+	a.InsertAttr(AttrFormat, rowFormat)
 	a.InsertAttrString(AttrName, def.Name)
 	a.InsertAttr(AttrEvery, int64(def.Every/time.Second))
 	a.InsertAttrString(AttrEveryText, def.EveryText)

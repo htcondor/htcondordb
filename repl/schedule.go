@@ -253,7 +253,7 @@ func (e *Executor) execSchedule(st *Statement) (*Result, error) {
 
 // scheduleListing is the query behind `.schedules`.
 const scheduleListing = "SELECT Name, EveryText, Target, Runs, Failures, Skips, LastStart, LastSuccess, " +
-	"CoveredThrough, LastRows, LastError FROM " + ScheduleTable
+	"CoveredThrough, LastRows, LastError, Unusable FROM " + ScheduleTable
 
 // showSchedules lists the schedules and their status, read from ScheduleTable over this
 // session, so it needs only the read access any other table needs.

@@ -99,12 +99,18 @@ run in progress; the rows it already wrote stay.
   becomes the writer picks the schedules up from the replicated `schedules`
   table.
 
-A run is the stored statement executed inside the daemon over a session with
-the daemon's write authority, through the same server-side `INSERT … SELECT` a
-client's statement takes. It does not depend on the credential of whoever
-created the schedule. It reads without private attributes, as any session below
-DAEMON does, because what it writes is readable by every reader of the target
-table.
+A run executes the stored statement inside the daemon, through the same
+server-side `INSERT … SELECT` a client's statement takes, over a session at
+WRITE level: no private attributes and no administrative requests. It does not
+depend on the credential of whoever created the schedule.
+
+Before every run, and when the daemon loads the table, the stored row is
+checked again: it must still be an `INSERT … SELECT` that passes the `CREATE`
+checks, with an interval in range, writing the target its row names. A row that
+fails is never run. It is listed with an `Unusable` reason, keeps its name and
+target, and `DROP SCHEDULE` removes it. A target that has since been dropped,
+lost its key, or come under a writer in the daemon fails that run without
+executing it.
 
 ## Status: the `schedules` table
 
@@ -112,6 +118,11 @@ Each schedule is one row of `schedules`, holding its definition and its status.
 It is readable like any other table, so `.schedules` and `SELECT … FROM
 schedules` need only READ. No session can write it, at any level: it changes
 only through `CREATE`/`DROP SCHEDULE` and the scheduler.
+
+If a table named `schedules` already exists with rows the scheduler did not
+write, the daemon leaves it to its users and disables schedules, logging why;
+`CREATE` and `DROP SCHEDULE` report the same reason. The same happens if
+another writer in the daemon holds the name. Neither stops the daemon.
 
 | Attribute | Meaning |
 |-----------|---------|
@@ -127,6 +138,8 @@ only through `CREATE`/`DROP SCHEDULE` and the scheduler.
 | `LastError` | The latest finished run's error. Absent once a run succeeds. |
 | `Runs`, `Failures`, `Skips` | Runs started, runs that failed, and intervals skipped because a run was still going. Totals since the schedule was created. |
 | `CoveredThrough` | The start of the latest successful run (see below). |
+| `Unusable` | Why the stored row will not be run. Absent on a usable schedule. |
+| `ScheduleFormat` | Marks the row as written by the scheduler. |
 
 Times are Unix seconds and are absent until the event first happens.
 

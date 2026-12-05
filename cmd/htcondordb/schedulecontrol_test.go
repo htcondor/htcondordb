@@ -63,7 +63,7 @@ func newSCHarness(t *testing.T, granted ...string) *scHarness {
 	}
 	sched := schedule.New(schedule.Config{
 		Catalog: cat,
-		Run:     func(context.Context, schedule.Definition) (int, error) { return 0, nil },
+		Run:     func(context.Context, schedule.Definition, *repl.Statement) (int, error) { return 0, nil },
 	})
 	t.Cleanup(sched.Close)
 
@@ -288,4 +288,54 @@ func TestDaemonSchedulerRunsThroughTheService(t *testing.T) {
 			t.Errorf("%s: the run counted %d private values; it must read without them", owner, secrets)
 		}
 	}
+}
+
+// A schedules table the daemon cannot own disables schedules rather than stopping the daemon:
+// another writer holding the name, or a pre-existing table of rows the scheduler did not write
+// (left unclaimed, so its users keep writing it).
+func TestScheduleTableConflictDisablesSchedules(t *testing.T) {
+	newSched := func(t *testing.T) (*schedule.Scheduler, *db.Catalog) {
+		cat, err := db.OpenCatalog("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cat.Close() })
+		s := schedule.New(schedule.Config{Catalog: cat,
+			Run: func(context.Context, schedule.Definition, *repl.Statement) (int, error) { return 0, nil }})
+		t.Cleanup(s.Close)
+		return s, cat
+	}
+	t.Run("held by another writer", func(t *testing.T) {
+		sched, _ := newSched(t)
+		owners := server.NewTableOwners()
+		if err := owners.Claim("replication", []string{repl.ScheduleTable}); err != nil {
+			t.Fatal(err)
+		}
+		adoptSchedules(sched, owners)
+		if _, err := sched.Create(schedule.Request{Name: "x", EveryText: "1h", Statement: "INSERT INTO t SELECT a, COUNT(*) AS n FROM u GROUP BY a"}, "a"); err == nil || !strings.Contains(err.Error(), "disabled") {
+			t.Fatalf("CREATE with the table held elsewhere: %v", err)
+		}
+	})
+	t.Run("pre-existing user table", func(t *testing.T) {
+		sched, cat := newSched(t)
+		tbl, err := cat.CreateTable(repl.ScheduleTable)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := classad.New()
+		a.InsertAttrString("Meeting", "standup")
+		tx := tbl.Begin()
+		tx.NewClassAd("m1", a)
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		owners := server.NewTableOwners()
+		adoptSchedules(sched, owners)
+		if owners.Owned(repl.ScheduleTable) {
+			t.Error("the daemon claimed a table of someone else's rows")
+		}
+		if _, err := sched.Drop("x"); err == nil || !strings.Contains(err.Error(), "disabled") {
+			t.Fatalf("DROP on a foreign table: %v", err)
+		}
+	})
 }
