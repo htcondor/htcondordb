@@ -658,10 +658,10 @@ query planner — and manage them:
 .hot                  hot attributes (front-loaded in each ad's hot header)
 .suggest              index add/drop suggestions from observed query demand
 .slow [table] [n]     costliest query shapes, ranked by total time
-.slow reset [table]   clear the aggregation window (needs DAEMON)
+.slow reset [table]   clear the aggregation window (needs ADMINISTRATOR or DAEMON)
 .explain <expr>       how the planner would run a ClassAd constraint
 
-.addindex value|categorical <attr>[, ...]   create an index (needs WRITE)
+.addindex value|categorical <attr>[, ...]   create an index (needs ADMINISTRATOR or DAEMON)
 .dropindex <attr>[, ...]                     drop an index
 .reindex                                     rebuild indexes (an archive: every segment)
 .addhot <attr>[, ...]                        pin hot attributes
@@ -768,7 +768,7 @@ because an aggregate streams no ads.
 
 Shapes carry no literals and no identities, so any reader may see them.
 Exemplars quote the real constraint and name the user who ran it, so they
-require DAEMON, as does `.slow reset`.
+require DAEMON. `.slow reset` requires ADMINISTRATOR or DAEMON.
 
 Aggregation is on by default and writes nothing to the log; set
 `HTCONDORDB_QUERY_STATS = false` to turn it off. It is independent of

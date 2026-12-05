@@ -62,6 +62,12 @@ type scopesHarness struct {
 
 func newScopesHarness(t *testing.T) *scopesHarness {
 	t.Helper()
+	return newScopesHarnessAuth(t, func(_, _, user string) bool { return user == scopesIdentity })
+}
+
+// newScopesHarnessAuth is newScopesHarness with the ALLOW_/DENY_ tables modeled by authorize.
+func newScopesHarnessAuth(t *testing.T, authorize Authorizer) *scopesHarness {
+	t.Helper()
 	keyDir := t.TempDir()
 	// A POOL signing key, scrambled as HTCondor stores it.
 	key := []byte("token_scopes_test_pool_key_32by!")
@@ -75,7 +81,7 @@ func newScopesHarness(t *testing.T) *scopesHarness {
 
 	logs := &syncBuffer{}
 	svc, err := New(Config{
-		Authorize: func(_, _, user string) bool { return user == scopesIdentity },
+		Authorize: authorize,
 		Logger:    slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	})
 	if err != nil {
@@ -115,8 +121,14 @@ func (h *scopesHarness) server(cache *security.SessionCache) *cedarserver.Server
 // levels, and no scope claim at all for nil.
 func (h *scopesHarness) token(levels []string) string {
 	h.t.Helper()
+	return h.tokenFor(scopesIdentity, levels)
+}
+
+// tokenFor is token for another identity.
+func (h *scopesHarness) tokenFor(identity string, levels []string) string {
+	h.t.Helper()
 	now := time.Now().Unix()
-	tok, err := security.GenerateJWT(h.keyDir, "POOL", scopesIdentity, scopesTrustDomain, now, now+3600, levels)
+	tok, err := security.GenerateJWT(h.keyDir, "POOL", identity, scopesTrustDomain, now, now+3600, levels)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -168,9 +180,10 @@ func (h *scopesHarness) connect(srv *cedarserver.Server, cfg *security.SecurityC
 
 // access is what a session was able to do.
 type access struct {
-	private    bool // the private attribute was served
-	write      bool // a write committed
-	privileged bool // an admin action passed the DAEMON gate
+	private  bool // the private attribute was served
+	write    bool // a write committed
+	operator bool // an admin action passed the ADMINISTRATOR-or-DAEMON gate
+	daemon   bool // a DAEMON-only admin action passed its gate
 }
 
 func (h *scopesHarness) probe(client *dbrpc.Client) access {
@@ -187,14 +200,22 @@ func (h *scopesHarness) probe(client *dbrpc.Client) access {
 	}
 	got.private = strings.Contains(rows[0], "secret-claim")
 
-	// An action no table has: a session past the DAEMON gate is told the action is unknown, one
+	// An action no table has: a session past the operator gate is told the action is unknown, one
 	// short of it is refused before the action is looked at (a READ session as read-only, a WRITE
-	// one as lacking DAEMON), so nothing is changed either way.
+	// one as lacking ADMINISTRATOR or DAEMON), so nothing is changed either way.
 	_, err = client.Admin(ctx, "no.such.action")
 	if err == nil {
 		h.t.Fatal("admin of an unknown action succeeded")
 	}
-	got.privileged = strings.Contains(err.Error(), "unknown admin action")
+	got.operator = strings.Contains(err.Error(), "unknown admin action")
+
+	// backup.key is DAEMON-only. Encryption at rest is off here, so a session past the gate is
+	// told so and is handed nothing.
+	_, err = client.Admin(ctx, "backup.key")
+	if err == nil {
+		h.t.Fatal("backup.key succeeded with encryption at rest off")
+	}
+	got.daemon = strings.Contains(err.Error(), "encryption at rest is not enabled")
 
 	if tx, err := client.Begin(ctx); err == nil {
 		if err := tx.NewClassAd(ctx, "probe."+time.Now().Format("150405.000000000"), "Owner = \"probe\""); err == nil {
@@ -209,7 +230,8 @@ func (h *scopesHarness) probe(client *dbrpc.Client) access {
 // TestTokenScopesBoundSessionLevel: the identity is in ALLOW_DAEMON, so its level is decided by
 // the token's scopes alone. A READ-scoped token gets a read-only session with private attributes
 // redacted and admin actions refused; an unscoped or DAEMON-scoped token gets DAEMON, as before
-// scopes were honored; a WRITE-scoped token gets WRITE.
+// scopes were honored; a WRITE-scoped token gets WRITE; an ADMINISTRATOR-scoped token gets
+// operator maintenance but neither private attributes nor the DAEMON-only actions.
 func TestTokenScopesBoundSessionLevel(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -217,10 +239,10 @@ func TestTokenScopesBoundSessionLevel(t *testing.T) {
 		want   access
 	}{
 		{"read-scoped", []string{"READ"}, access{}},
-		{"unscoped", nil, access{private: true, write: true, privileged: true}},
-		{"daemon-scoped", []string{"DAEMON"}, access{private: true, write: true, privileged: true}},
+		{"unscoped", nil, access{private: true, write: true, operator: true, daemon: true}},
+		{"daemon-scoped", []string{"DAEMON"}, access{private: true, write: true, operator: true, daemon: true}},
 		{"write-scoped", []string{"WRITE"}, access{write: true}},
-		{"administrator-scoped", []string{"ADMINISTRATOR"}, access{write: true}},
+		{"administrator-scoped", []string{"ADMINISTRATOR"}, access{write: true, operator: true}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -322,4 +344,56 @@ func TestTokenScopesSurviveSessionResumption(t *testing.T) {
 			t.Errorf("session resumed after a restart: access = %+v, want READ", got)
 		}
 	})
+}
+
+// TestAdministratorLevel: the level an identity's ALLOW_ entries grant decides what an unscoped
+// token's session may do. ADMINISTRATOR runs operator maintenance (index.reindex) but is served no
+// private attribute and is refused the DAEMON-only actions; WRITE is refused the maintenance;
+// DAEMON keeps everything.
+func TestAdministratorLevel(t *testing.T) {
+	grants := map[string][]string{
+		"condor@" + scopesTrustDomain: {"READ", "WRITE", "ADMINISTRATOR", "DAEMON"},
+		"admin@" + scopesTrustDomain:  {"READ", "WRITE", "ADMINISTRATOR"},
+		"writer@" + scopesTrustDomain: {"READ", "WRITE"},
+	}
+	authorize := func(perm, _, user string) bool {
+		for _, p := range grants[user] {
+			if p == perm {
+				return true
+			}
+		}
+		return false
+	}
+	cases := []struct {
+		identity    string
+		level       string
+		want        access
+		reindex     bool
+		reindexDeny string
+	}{
+		{"condor@" + scopesTrustDomain, "DAEMON", access{private: true, write: true, operator: true, daemon: true}, true, ""},
+		{"admin@" + scopesTrustDomain, "ADMINISTRATOR", access{write: true, operator: true}, true, ""},
+		{"writer@" + scopesTrustDomain, "WRITE", access{write: true}, false, "requires ADMINISTRATOR or DAEMON authorization"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.level, func(t *testing.T) {
+			h := newScopesHarnessAuth(t, authorize)
+			srv := h.server(security.NewSessionCache())
+			client, _ := h.connect(srv, clientConfig(h.tokenFor(tc.identity, nil), security.NewSessionCache()))
+			if got := h.probe(client); got != tc.want {
+				t.Errorf("session access = %+v, want %+v", got, tc.want)
+			}
+			_, err := client.Admin(context.Background(), "index.reindex")
+			if tc.reindex && err != nil {
+				t.Errorf("index.reindex: %v", err)
+			}
+			if !tc.reindex && (err == nil || !strings.Contains(err.Error(), tc.reindexDeny)) {
+				t.Errorf("index.reindex: err = %v, want a refusal naming %q", err, tc.reindexDeny)
+			}
+			if logs := h.logs.String(); !strings.Contains(logs, "htcondordb session opened") ||
+				!strings.Contains(logs, "level="+tc.level) {
+				t.Errorf("session log does not name level %s:\n%s", tc.level, logs)
+			}
+		})
+	}
 }

@@ -54,7 +54,7 @@ func (s *session) schemaCmd(console io.Writer, arg string) {
 // their churn history at READ level, read from diagnostics with no recompute: which attribute
 // clusters the accelerator actually committed to, how much the committed set has changed (with each
 // change's diff and reason), and the last per-segment agreement. `.schema groups sample [max]` runs
-// the DAEMON candidate derivation from a fresh sample instead (the old default).
+// the candidate derivation from a fresh sample instead (the old default).
 func (s *session) schemaGroups(console io.Writer, args []string) {
 	if len(args) > 0 && strings.EqualFold(args[0], "sample") {
 		s.schemaGroupsSample(console, args[1:])
@@ -64,7 +64,7 @@ func (s *session) schemaGroups(console io.Writer, args []string) {
 	s.withBasicDiag(console, table, s.showGroups)
 }
 
-// schemaGroupsSample runs the DAEMON candidate-group derivation from a fresh sample. The admin
+// schemaGroupsSample runs the operator-gated candidate-group derivation from a fresh sample. The admin
 // action returns a preformatted report (or a plain message when the accelerator is off), so print
 // it as-is.
 func (s *session) schemaGroupsSample(console io.Writer, args []string) {
@@ -90,7 +90,7 @@ func (s *session) showGroups(w io.Writer, d *dbrpc.Diagnostics) {
 	if len(ss.Groups) == 0 {
 		fmt.Fprintln(w, "no committed secondary schemas yet")
 		fmt.Fprintln(w, "  (a group is committed only after its members keep co-occurring across several")
-		fmt.Fprintln(w, "   derivations; `.schema groups sample` shows the current candidates — needs DAEMON)")
+		fmt.Fprintln(w, "   derivations; `.schema groups sample` shows the current candidates — needs ADMINISTRATOR or DAEMON)")
 	} else {
 		fmt.Fprintf(w, "committed secondary schemas: %d (%d field(s) total)\n", ss.GroupSchemas, ss.GroupSchemaFields)
 		for i, g := range ss.Groups {
@@ -165,7 +165,7 @@ func (s *session) showGroups(w io.Writer, d *dbrpc.Diagnostics) {
 		}
 	}
 
-	fmt.Fprintln(w, "run `.schema groups sample` for a fresh candidate derivation from the current data (needs DAEMON)")
+	fmt.Fprintln(w, "run `.schema groups sample` for a fresh candidate derivation from the current data (needs ADMINISTRATOR or DAEMON)")
 }
 
 // showSchema renders the derived schema: what the sampler decided the ads look like.

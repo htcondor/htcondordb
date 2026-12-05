@@ -178,7 +178,7 @@ func (s *session) retire(console io.Writer, arg string) {
 }
 
 // timeTravel handles ".timetravel on <window> [checkpoint] | off" for the current
-// table, dispatching to the DAEMON-gated timetravel.* admin actions. Durations are Go
+// table, dispatching to the timetravel.* admin actions (ADMINISTRATOR or DAEMON). Durations are Go
 // duration strings (e.g. 168h, 1m); enabling is not retroactive.
 func (s *session) timeTravel(console io.Writer, arg string) {
 	fields := strings.Fields(arg)
@@ -940,8 +940,8 @@ func (s *session) admin(console io.Writer, action string, args ...string) {
 }
 
 // convertToMemory drops a table's on-disk backing, keeping its data in RAM only. It targets
-// the argument table, or the current table if none is given. Requires DAEMON authorization
-// at the daemon; best run during low write activity (a racing write can be lost).
+// the argument table, or the current table if none is given. Requires ADMINISTRATOR or DAEMON
+// authorization at the daemon; best run during low write activity (a racing write can be lost).
 func (s *session) convertToMemory(console io.Writer, arg string) {
 	table := s.tableArg(arg)
 	if err := s.exec.ConvertTableToMemory(table); err != nil {

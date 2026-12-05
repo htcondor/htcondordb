@@ -11,23 +11,28 @@ import (
 
 // TestServeOptionsFor locks the level -> (read-only, private) mapping that is the
 // crux of the security model: READ is read-only and strips secrets; WRITE is full
-// read/write but STILL strips secrets; only DAEMON sees private (secret) attributes.
+// read/write but STILL strips secrets; ADMINISTRATOR adds operator maintenance and
+// STILL strips secrets; only DAEMON sees private (secret) attributes.
 func TestServeOptionsFor(t *testing.T) {
 	cases := []struct {
-		level          Level
-		wantReadOnly   bool
-		wantPrivate    bool
-		wantPrivileged bool
+		level     Level
+		wantRO    bool
+		wantPriv  bool
+		wantDmn   bool
+		wantAdmin bool
 	}{
-		{LevelRead, true, false, false},
-		{LevelWrite, false, false, false},
-		{LevelDaemon, false, true, true},
+		{LevelRead, true, false, false, false},
+		{LevelWrite, false, false, false, false},
+		{LevelAdministrator, false, false, false, true},
+		{LevelDaemon, false, true, true, false},
 	}
 	for _, tc := range cases {
 		got := serveOptionsFor(tc.level)
-		if got.ReadOnly != tc.wantReadOnly || got.IncludePrivate != tc.wantPrivate || got.Privileged != tc.wantPrivileged {
-			t.Errorf("serveOptionsFor(%s) = {ReadOnly:%v, IncludePrivate:%v, Privileged:%v}, want {%v, %v, %v}",
-				tc.level, got.ReadOnly, got.IncludePrivate, got.Privileged, tc.wantReadOnly, tc.wantPrivate, tc.wantPrivileged)
+		if got.ReadOnly != tc.wantRO || got.IncludePrivate != tc.wantPriv || got.Privileged != tc.wantDmn ||
+			got.Administrator != tc.wantAdmin {
+			t.Errorf("serveOptionsFor(%s) = {ReadOnly:%v, IncludePrivate:%v, Privileged:%v, Administrator:%v}, want {%v, %v, %v, %v}",
+				tc.level, got.ReadOnly, got.IncludePrivate, got.Privileged, got.Administrator,
+				tc.wantRO, tc.wantPriv, tc.wantDmn, tc.wantAdmin)
 		}
 	}
 }
@@ -38,13 +43,15 @@ func TestEffectiveLevel(t *testing.T) {
 	// grants maps user -> the single highest perm the fake authorizer will
 	// grant them (plus everything that implies it, which the fake models).
 	implies := map[string][]string{
-		"DAEMON": {"DAEMON", "WRITE", "READ"},
-		"WRITE":  {"WRITE", "READ"},
-		"READ":   {"READ"},
+		"DAEMON":        {"DAEMON", "WRITE", "READ"},
+		"ADMINISTRATOR": {"ADMINISTRATOR", "WRITE", "READ"},
+		"WRITE":         {"WRITE", "READ"},
+		"READ":          {"READ"},
 	}
 	grants := map[string]string{
 		"root@pool":   "DAEMON",
-		"admin@pool":  "WRITE",
+		"admin@pool":  "ADMINISTRATOR",
+		"bob@pool":    "WRITE",
 		"alice@pool":  "READ",
 		"nobody@pool": "",
 	}
@@ -64,9 +71,10 @@ func TestEffectiveLevel(t *testing.T) {
 		want Level
 	}{
 		{"root@pool", LevelDaemon},
-		{"admin@pool", LevelWrite},
+		{"admin@pool", LevelAdministrator},
+		{"bob@pool", LevelWrite},
 		{"alice@pool", LevelRead},
-		{"nobody@pool", LevelRead}, // no WRITE/DAEMON -> falls back to READ
+		{"nobody@pool", LevelRead}, // no WRITE/ADMINISTRATOR/DAEMON -> falls back to READ
 		{"", LevelRead},            // unauthenticated peer that reached the handler
 	}
 	for _, tc := range cases {
@@ -103,15 +111,15 @@ func TestEffectiveLevelBoundedByAuthorizationLimits(t *testing.T) {
 		limits []string
 		want   Level
 	}{
-		{nil, LevelDaemon},                        // unscoped token: no bounding set
-		{[]string{"READ"}, LevelRead},             // the web API's token
-		{[]string{"WRITE"}, LevelWrite},           // WRITE implies READ only
-		{[]string{"DAEMON"}, LevelDaemon},         // DAEMON implies WRITE and READ
-		{[]string{"ADMINISTRATOR"}, LevelWrite},   // implies WRITE, not DAEMON
-		{[]string{"ADVERTISE_STARTD"}, LevelRead}, // implies READ
-		{[]string{"READ", "WRITE"}, LevelWrite},   // the union of the limits
-		{[]string{"DENY"}, LevelRead},             // a SciToken with no condor scope
-		{[]string{}, LevelRead},                   // a bounding set naming no level
+		{nil, LevelDaemon},                              // unscoped token: no bounding set
+		{[]string{"READ"}, LevelRead},                   // the web API's token
+		{[]string{"WRITE"}, LevelWrite},                 // WRITE implies READ only
+		{[]string{"DAEMON"}, LevelDaemon},               // DAEMON implies WRITE and READ
+		{[]string{"ADMINISTRATOR"}, LevelAdministrator}, // implies WRITE, not DAEMON
+		{[]string{"ADVERTISE_STARTD"}, LevelRead},       // implies READ
+		{[]string{"READ", "WRITE"}, LevelWrite},         // the union of the limits
+		{[]string{"DENY"}, LevelRead},                   // a SciToken with no condor scope
+		{[]string{}, LevelRead},                         // a bounding set naming no level
 		{[]string{"NEGOTIATOR", "DAEMON"}, LevelDaemon},
 	}
 	for _, tc := range cases {
@@ -143,5 +151,30 @@ func TestNewRequiresAuthorize(t *testing.T) {
 func TestCommandInRetiredRange(t *testing.T) {
 	if command.DBSession != 74000 {
 		t.Fatalf("DBSession = %d, want 74000 (retired TRANSFERD_BASE)", command.DBSession)
+	}
+}
+
+// TestEffectiveLevelAdministratorBoundedByIdentity: an ADMINISTRATOR scope admits the level only
+// when the identity is authorized at it too, and an identity authorized at ADMINISTRATOR is held
+// to WRITE by a WRITE-scoped token.
+func TestEffectiveLevelAdministratorBoundedByIdentity(t *testing.T) {
+	writer := &Service{authorize: func(perm, _, _ string) bool { return perm == "WRITE" || perm == "READ" }}
+	admin := &Service{authorize: func(perm, _, _ string) bool { return perm != "DAEMON" }}
+	conn := func(limits []string) *cedarserver.Conn {
+		return &cedarserver.Conn{
+			RemoteAddr: "192.0.2.1:5000",
+			Negotiation: &security.SecurityNegotiation{
+				User: "op@pool", Authentication: true, AuthorizationLimits: limits,
+			},
+		}
+	}
+	if got, _ := writer.effectiveLevel(conn([]string{"ADMINISTRATOR"})); got != LevelWrite {
+		t.Errorf("WRITE identity, ADMINISTRATOR scope: level %s, want WRITE", got)
+	}
+	if got, allowed := admin.effectiveLevel(conn([]string{"WRITE"})); got != LevelWrite || allowed != LevelAdministrator {
+		t.Errorf("ADMINISTRATOR identity, WRITE scope: level %s (allowed %s), want WRITE (allowed ADMINISTRATOR)", got, allowed)
+	}
+	if got, _ := admin.effectiveLevel(conn([]string{"DAEMON"})); got != LevelWrite {
+		t.Errorf("ADMINISTRATOR identity, DAEMON scope: level %s, want WRITE (DAEMON brings WRITE, not ADMINISTRATOR)", got)
 	}
 }

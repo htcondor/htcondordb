@@ -200,7 +200,7 @@ htcondordb is built on:
 | Path | What |
 |------|------|
 | `command/` | The CEDAR command integers, from HTCondor's retired `TRANSFERD_BASE` (74000) block. |
-| `server/` | The DB service: wraps `db.DB` + `dbrpc.Server` behind one command, enforcing READ / WRITE / DAEMON authorization per connection. |
+| `server/` | The DB service: wraps `db.DB` + `dbrpc.Server` behind one command, enforcing READ / WRITE / ADMINISTRATOR / DAEMON authorization per connection. |
 | `ha/leaderfollower/` | Asynchronous commit-stream replication (the "leader-follower" mode). |
 | `ha/consistent/` | Quorum-replicated raft state machine, CEDAR raft transport, and leader-routing control protocol (the "consistent" mode). |
 | `repl/` | The SQL-like language (parser + executor + formatter). |

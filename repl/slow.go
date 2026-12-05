@@ -18,7 +18,7 @@ const slowDefaultTop = 10
 // most, and which actual queries to reproduce:
 //
 //	.slow [table] [n]     the n costliest shapes (default all tables, slowDefaultTop)
-//	.slow reset [table]   clear the window and print what it held (needs DAEMON)
+//	.slow reset [table]   clear the window and print what it held (needs ADMINISTRATOR or DAEMON)
 //
 // Unlike the other diagnostics this defaults to EVERY table rather than the current one:
 // "what are my slowest queries?" is a question about the daemon, and answering it for
