@@ -80,7 +80,8 @@ starts out runnable. A table dropped or a key changed later shows up as a
 failing run.
 
 To change a schedule, `DROP` it and `CREATE` it again. `DROP SCHEDULE` cancels a
-run in progress; the rows it already wrote stay.
+run in progress; the rows it already wrote stay. A `CREATE` on the same table
+waits until that cancelled run has returned (see below).
 
 ## When it runs
 
@@ -93,6 +94,19 @@ run in progress; the rows it already wrote stay.
 - **Runs of one schedule never overlap.** An interval that comes due while the
   previous run is still going is skipped and counted in `Skips`; the next
   attempt is one interval later.
+- **A failed run is retried sooner**: one minute after the failure, then after
+  a delay that doubles with each consecutive failure, never longer than the
+  interval. A success puts the schedule back on its interval.
+- **An interrupted run is retried at once.** A run cut short by shutdown, a
+  crash or a lost leadership leaves `LastStart` later than `LastFinish`; it is
+  not counted as a failure, and it runs again as soon as the daemon (or the new
+  leader) loads the schedules. A `LastStart` in the future, written by a clock
+  that was running fast, delays the next run by at most one interval.
+- **A cancelled run holds its target until it returns.** A server-side
+  `INSERT … SELECT` does not stop mid-way, so a run cancelled by `DROP
+  SCHEDULE`, or by the node stepping down, may still be writing. Until it
+  returns, no run starts on that table and `CREATE SCHEDULE` naming it is
+  refused.
 - **Only where writes are accepted:** always on a standalone daemon; on the
   leader in `leader-follower` mode; on the current raft leader in `consistent`
   mode. Elsewhere nothing runs and `CREATE`/`DROP` are refused. A node that

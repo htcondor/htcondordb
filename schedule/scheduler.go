@@ -52,13 +52,21 @@ type Config struct {
 //   - On a node that is not Active nothing runs and nothing is counted. A node that becomes
 //     Active reloads the definitions and status from the table, which is how a promoted
 //     follower picks up what the old leader was doing.
+//   - A run interrupted by shutdown or failover (stored LastStart after LastFinish) is due at
+//     once when the schedules are next loaded, and is not counted as a failure. A failed run is
+//     retried sooner than a full interval, after a backoff that doubles from retryBase up to
+//     the interval.
+//   - A cancelled run (DROP, or this node stepping down) may still be writing: the server-side
+//     INSERT ... SELECT does not stop mid-way. Until its goroutine returns, its target is busy:
+//     no run starts on it and CREATE SCHEDULE refuses it.
 type Scheduler struct {
 	cfg Config
 	log *slog.Logger
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup // runs
+	loopDone chan struct{}  // closed when the Start loop returns; nil if never started
 
 	mu      sync.Mutex
 	loaded  bool
@@ -66,7 +74,17 @@ type Scheduler struct {
 	// disabled, when set, is why this daemon runs no schedules at all: the table named
 	// schedules is not one this scheduler wrote, or another writer holds it.
 	disabled string
+	// closed is set by Close; after it nothing starts and nothing is written.
+	closed bool
+	// busy counts the runs executing per target (by Key), whatever entry started them.
+	busy map[string]int
 }
+
+// retryBase is the first retry delay after a failed run.
+const retryBase = time.Minute
+
+// ErrClosed is returned by Create and Drop after Close.
+var ErrClosed = fmt.Errorf("the scheduler is shutting down")
 
 // entry is one schedule's live state.
 type entry struct {
@@ -79,6 +97,8 @@ type entry struct {
 	nextDue time.Time // zero: due now
 	running bool
 	cancel  context.CancelFunc
+	// failStreak counts consecutive failed runs, for the retry backoff.
+	failStreak int
 }
 
 // New builds a scheduler. Close it to stop its runs.
@@ -88,7 +108,8 @@ func New(cfg Config) *Scheduler {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Scheduler{cfg: cfg, log: log, ctx: ctx, cancel: cancel, entries: map[string]*entry{}}
+	return &Scheduler{cfg: cfg, log: log, ctx: ctx, cancel: cancel, entries: map[string]*entry{},
+		busy: map[string]int{}}
 }
 
 func (s *Scheduler) now() time.Time {
@@ -176,6 +197,10 @@ func (s *Scheduler) Create(req Request, who string) (string, error) {
 				e.def.Name, e.def.Target)
 		}
 	}
+	if s.busy[Key(def.Target)] > 0 {
+		return "", fmt.Errorf("a cancelled run on %s is still finishing; it does not stop mid-write, so "+
+			"a new schedule on that table waits for it -- try again shortly", def.Target)
+	}
 	e := &entry{key: Key(def.Name), def: def}
 	if err := s.persistLocked(e); err != nil {
 		return "", fmt.Errorf("storing schedule %s: %w", def.Name, err)
@@ -226,6 +251,12 @@ func (s *Scheduler) Drop(name string) (string, error) {
 
 // Tick starts every schedule due at now.
 func (s *Scheduler) Tick(now time.Time) {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return
+	}
 	if !s.active() {
 		s.deactivate()
 		return
@@ -235,10 +266,17 @@ func (s *Scheduler) Tick(now time.Time) {
 	if s.usableLocked() != nil {
 		return
 	}
+	s.tickLocked(now)
+}
+
+func (s *Scheduler) tickLocked(now time.Time) {
 	for _, key := range s.sortedKeysLocked() {
 		e := s.entries[key]
 		if e.broken != "" || (!e.nextDue.IsZero() && now.Before(e.nextDue)) {
 			continue
+		}
+		if !e.running && s.busy[Key(e.def.Target)] > 0 {
+			continue // a cancelled run on this target is still finishing
 		}
 		if e.running {
 			e.status.Skips++
@@ -282,24 +320,31 @@ func (s *Scheduler) startLocked(e *entry, now time.Time) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	e.cancel = cancel
 	def := e.def
+	target := Key(def.Target)
+	s.busy[target]++
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer cancel()
 		rows, err := s.cfg.Run(ctx, def, st)
-		s.finish(e, now, rows, err)
+		s.finish(e, target, now, rows, err)
 	}()
 }
 
 // finish records a run's outcome. A run whose schedule was dropped, or reloaded from the table
-// after this node stopped and resumed running schedules, records nothing.
-func (s *Scheduler) finish(e *entry, start time.Time, rows int, err error) {
+// after this node stopped and resumed running schedules, records nothing; neither does one
+// cut short by Close, so its stored LastStart stays after LastFinish and the next load retries
+// it at once rather than counting a failure.
+func (s *Scheduler) finish(e *entry, target string, start time.Time, rows int, err error) {
 	end := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.busy[target]--; s.busy[target] <= 0 {
+		delete(s.busy, target)
+	}
 	e.running = false
 	e.cancel = nil
-	if s.entries[e.key] != e {
+	if s.closed || s.entries[e.key] != e {
 		return
 	}
 	e.status.LastFinish = end
@@ -307,9 +352,14 @@ func (s *Scheduler) finish(e *entry, start time.Time, rows int, err error) {
 	if err != nil {
 		e.status.Failures++
 		e.status.LastError = err.Error()
+		e.failStreak++
+		if retry := end.Add(retryDelay(e.failStreak, e.def.Every)); retry.Before(e.nextDue) {
+			e.nextDue = retry
+		}
 		s.log.Error("schedule run failed", "name", e.def.Name, "target", e.def.Target,
-			"duration", e.status.LastDuration, "err", err.Error())
+			"duration", e.status.LastDuration, "retry_at", e.nextDue, "err", err.Error())
 	} else {
+		e.failStreak = 0
 		e.status.LastSuccess = end
 		// Truncated to the second, the precision the row stores, so the value read back after
 		// a restart is the value reported now -- and rounding down keeps the guarantee.
@@ -320,6 +370,16 @@ func (s *Scheduler) finish(e *entry, start time.Time, rows int, err error) {
 			"rows", rows, "duration", e.status.LastDuration)
 	}
 	s.persistOrLogLocked(e)
+}
+
+// retryDelay is how long after the streak-th consecutive failure the next attempt comes:
+// retryBase doubling per failure, never more than the interval.
+func retryDelay(streak int, every time.Duration) time.Duration {
+	d := retryBase
+	for i := 1; i < streak && d < every; i++ {
+		d *= 2
+	}
+	return min(d, every)
 }
 
 // deactivate forgets the live state on a node that has stopped running schedules, cancelling
@@ -343,6 +403,9 @@ func (s *Scheduler) deactivate() {
 
 // usableLocked loads the table if needed and reports why schedules cannot be used here.
 func (s *Scheduler) usableLocked() error {
+	if s.closed {
+		return ErrClosed
+	}
 	s.loadLocked()
 	if s.disabled != "" {
 		return fmt.Errorf("schedules are disabled on this daemon: %s", s.disabled)
@@ -405,10 +468,35 @@ func (s *Scheduler) loadLocked() {
 		s.entries[key] = e
 		if _, _, err := checkStored(def); err != nil {
 			s.markBrokenLocked(e, err)
-		} else if !st.LastStart.IsZero() {
-			e.nextDue = st.LastStart.Add(def.Every)
+		} else {
+			e.nextDue = s.dueAfterLoad(e)
 		}
 	}
+}
+
+// dueAfterLoad is when a schedule read back from the table is next due.
+//
+//   - Never started, or interrupted (LastStart after LastFinish: the daemon stopped or lost
+//     leadership mid-run): now.
+//   - Last run failed: after the first retry delay, or at the interval if that is sooner.
+//   - Otherwise one interval after the last start -- but never more than one interval from
+//     now, so a LastStart stamped by a clock that was running fast does not stall it.
+func (s *Scheduler) dueAfterLoad(e *entry) time.Time {
+	st, now := e.status, s.now()
+	if st.LastStart.IsZero() || st.LastStart.After(st.LastFinish) {
+		return time.Time{}
+	}
+	due := st.LastStart.Add(e.def.Every)
+	if st.LastError != "" {
+		e.failStreak = 1
+		if retry := st.LastFinish.Add(retryDelay(1, e.def.Every)); retry.Before(due) {
+			due = retry
+		}
+	}
+	if limit := now.Add(e.def.Every); due.After(limit) {
+		due = limit
+	}
+	return due
 }
 
 // tableLocked opens the schedule table, creating it on first use.
@@ -450,27 +538,46 @@ func (s *Scheduler) sortedKeysLocked() []string {
 	return keys
 }
 
-// Run calls Tick every interval until ctx is cancelled.
-func (s *Scheduler) Run(ctx context.Context, interval time.Duration) {
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	s.Tick(time.Now())
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-t.C:
-			s.Tick(now)
-		}
+// Start runs Tick every interval, with the wall clock, until Close.
+func (s *Scheduler) Start(interval time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.loopDone != nil {
+		return
 	}
+	done := make(chan struct{})
+	s.loopDone = done
+	go func() {
+		defer close(done)
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		s.Tick(time.Now())
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case now := <-t.C:
+				s.Tick(now)
+			}
+		}
+	}()
 }
 
 // Wait blocks until every run started so far has finished and recorded its outcome.
 func (s *Scheduler) Wait() { s.wg.Wait() }
 
-// Close cancels the runs in progress and waits for them.
+// Close stops the scheduler: nothing starts or is written after it begins, the Start loop
+// and the runs in progress are cancelled, and Close returns once all of them have. A run cut
+// short here is retried at the next start, not counted as a failure.
 func (s *Scheduler) Close() {
+	s.mu.Lock()
+	s.closed = true
+	done := s.loopDone
+	s.mu.Unlock()
 	s.cancel()
+	if done != nil {
+		<-done
+	}
 	s.wg.Wait()
 }
 

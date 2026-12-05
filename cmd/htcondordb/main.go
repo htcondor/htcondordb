@@ -599,7 +599,7 @@ func run() error {
 	sched := newScheduler(svc, ha.acceptsWrites, d.Slog())
 	adoptSchedules(sched, svc.Owners())
 	defer sched.Close()
-	go sched.Run(ctx, scheduleTick)
+	sched.Start(scheduleTick)
 	registerScheduleControl(srv, &scheduleController{sched: sched})
 
 	// Last: the managers refused above because another one still held a table it has now let go.

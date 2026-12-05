@@ -694,3 +694,227 @@ func TestForeignSchedulesTableIsNotAdopted(t *testing.T) {
 		t.Fatalf("CREATE on a foreign table: %v", err)
 	}
 }
+
+// Close stops the scheduler: a Tick after it starts nothing and writes nothing.
+func TestTickAfterCloseDoesNothing(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("daily_rollup", "1h", rollup)
+	f.sched.Close()
+	f.sched.Tick(t0)
+	f.sched.Wait()
+	tbl, _ := f.cat.Table(repl.ScheduleTable)
+	row, _ := tbl.LookupClassAd(Key("daily_rollup"))
+	runs, _ := row.EvaluateAttrInt(AttrRuns)
+	if f.runs.Load() != 0 || runs != 0 {
+		t.Fatalf("a Tick after Close started a run (%d) and stored Runs=%d", f.runs.Load(), runs)
+	}
+	if _, err := f.create("other", "1h", rollup); err == nil {
+		t.Error("CREATE after Close succeeded")
+	}
+}
+
+// A run cut short by shutdown is not a failure, and is retried as soon as the schedules are
+// loaded again rather than an interval after it started.
+func TestInterruptedRunIsRetriedAtStart(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("daily_rollup", "1d", rollup)
+	started := make(chan struct{})
+	f.sched.cfg.Run = func(ctx context.Context, def Definition, st *repl.Statement) (int, error) {
+		f.runs.Add(1)
+		close(started)
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	f.sched.Tick(t0)
+	<-started
+	f.close() // shutdown mid-run
+
+	f.open()
+	if s := f.snap("daily_rollup"); s.Failures != 0 || s.LastError != "" {
+		t.Fatalf("the shutdown was recorded as a failure: %+v", s.Status)
+	}
+	before := f.runs.Load()
+	f.tick(time.Minute)
+	if f.runs.Load() != before+1 {
+		t.Fatal("the interrupted run was not retried at the first tick after restart")
+	}
+	if s := f.snap("daily_rollup"); s.Failures != 0 || !s.CoveredThrough.Equal(t0.Add(time.Minute)) {
+		t.Fatalf("after the retry: %+v", s.Status)
+	}
+}
+
+// A failed run is retried after a backoff, not a whole interval later; the backoff doubles and
+// never exceeds the interval.
+func TestFailedRunIsRetriedSooner(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("daily_rollup", "1d", rollup)
+	f.fail = errors.New("transient")
+	f.tick(0)
+	f.tick(30 * time.Second)
+	if f.runs.Load() != 1 {
+		t.Fatalf("retried before the backoff (%d runs)", f.runs.Load())
+	}
+	f.tick(time.Minute) // first retry: 1m after the failure
+	if f.runs.Load() != 2 {
+		t.Fatalf("not retried 1m after the failure (%d runs)", f.runs.Load())
+	}
+	f.tick(2 * time.Minute) // second retry waits 2m
+	if f.runs.Load() != 2 {
+		t.Fatalf("the backoff did not double (%d runs)", f.runs.Load())
+	}
+	f.fail = nil
+	f.tick(3 * time.Minute)
+	if f.runs.Load() != 3 || f.snap("daily_rollup").LastError != "" {
+		t.Fatalf("second retry: %d runs, %+v", f.runs.Load(), f.snap("daily_rollup").Status)
+	}
+	// Back on the interval after a success.
+	f.tick(time.Hour)
+	if f.runs.Load() != 3 {
+		t.Fatal("ran again before the interval after a successful retry")
+	}
+	if d := retryDelay(30, time.Hour); d != time.Hour {
+		t.Errorf("retryDelay(30, 1h) = %v, want the interval", d)
+	}
+}
+
+// A LastStart in the future (written by a clock that was fast) does not stall the schedule for
+// longer than one interval.
+func TestFutureLastStartDoesNotStall(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("daily_rollup", "1h", rollup)
+	f.tick(48 * time.Hour) // stamped by a clock two days fast
+	f.close()
+	f.open()
+	f.snap("daily_rollup") // loaded at t0, with the clock corrected
+	before := f.runs.Load()
+	f.tick(59 * time.Minute)
+	if f.runs.Load() != before {
+		t.Fatal("ran before an interval had passed since the restart")
+	}
+	f.tick(time.Hour)
+	if f.runs.Load() != before+1 {
+		t.Fatalf("an hourly schedule did not run an hour after the restart (LastStart in the future)")
+	}
+}
+
+// A cancelled run may still be writing. Until it returns, DROP + CREATE on its target is
+// refused, and a node that stepped down and back up does not start a second run beside it.
+func TestCancelledRunBlocksItsTarget(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("daily_rollup", "1h", rollup)
+	var inflight, maxInflight atomic.Int32
+	entered := make(chan struct{}, 4)
+	var release chan struct{}
+	var once *sync.Once
+	arm := func() { release, once = make(chan struct{}), &sync.Once{} }
+	let := func() { once.Do(func() { close(release) }) }
+	arm()
+	// A failure below must not leave a run blocked, or cleanup's Close waits forever.
+	t.Cleanup(func() { let() })
+	f.sched.cfg.Run = func(ctx context.Context, def Definition, st *repl.Statement) (int, error) {
+		n := inflight.Add(1)
+		defer inflight.Add(-1)
+		for m := maxInflight.Load(); n > m && !maxInflight.CompareAndSwap(m, n); m = maxInflight.Load() {
+		}
+		entered <- struct{}{}
+		f.sched.mu.Lock() // read the current gate under a lock the test's writes also take
+		r := release
+		f.sched.mu.Unlock()
+		<-r // work that does not observe ctx, as the server-side reduce does not
+		return 0, nil
+	}
+	f.sched.Tick(t0)
+	<-entered
+	if _, err := f.sched.Drop("daily_rollup"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.create("daily_rollup", "1h", rollup); err == nil || !strings.Contains(err.Error(), "still finishing") {
+		t.Fatalf("CREATE on a target whose cancelled run is still going: %v", err)
+	}
+	let()
+	f.sched.Wait()
+	f.mustCreate("daily_rollup", "1h", rollup)
+
+	// Step down and back up while a run is going.
+	f.sched.mu.Lock()
+	arm()
+	f.sched.mu.Unlock()
+	t.Cleanup(func() { let() })
+	f.sched.Tick(t0.Add(time.Hour))
+	<-entered
+	f.active.Store(false)
+	f.sched.Tick(t0.Add(time.Hour + time.Second))
+	f.active.Store(true)
+	f.sched.Tick(t0.Add(time.Hour + 2*time.Second)) // reloads; the old run still holds the target
+	if n := inflight.Load(); n != 1 {
+		t.Fatalf("%d runs on one target after stepping down and up", n)
+	}
+	let()
+	f.sched.Wait()
+	if m := maxInflight.Load(); m != 1 {
+		t.Fatalf("at most %d runs were writing one target at once, want 1", m)
+	}
+	f.tick(time.Hour + 3*time.Second) // the target is free: the reloaded schedule runs
+	if s := f.snap("daily_rollup"); s.LastError != "" || !s.CoveredThrough.Equal(t0.Add(time.Hour+3*time.Second)) {
+		t.Fatalf("after the old run returned: %+v", s.Status)
+	}
+}
+
+// CoveredThrough is the run's START, not its end: rows committed while the run was going may
+// not have been seen.
+func TestCoveredThroughIsTheRunStart(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.gate = make(chan struct{})
+	f.mustCreate("daily_rollup", "1h", rollup)
+	f.clock.Store(t0.Unix())
+	f.sched.Tick(t0)
+	f.clock.Store(t0.Add(10 * time.Minute).Unix()) // the run takes ten minutes
+	close(f.gate)
+	f.sched.Wait()
+	f.gate = nil
+	s := f.snap("daily_rollup")
+	if !s.CoveredThrough.Equal(t0) || !s.LastFinish.Equal(t0.Add(10*time.Minute)) ||
+		s.LastDuration != 10*time.Minute {
+		t.Fatalf("covered=%v finish=%v duration=%v; want covered at the start, t0", s.CoveredThrough,
+			s.LastFinish, s.LastDuration)
+	}
+}
+
+// DROP cancels a run in progress.
+func TestDropCancelsRunningRun(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("daily_rollup", "1h", rollup)
+	entered, cancelled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	f.sched.cfg.Run = func(ctx context.Context, def Definition, st *repl.Statement) (int, error) {
+		close(entered)
+		select {
+		case <-ctx.Done():
+			close(cancelled)
+		case <-release:
+		}
+		return 0, ctx.Err()
+	}
+	f.sched.Tick(t0)
+	<-entered
+	note, err := f.sched.Drop("daily_rollup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(10 * time.Second): // a guard against hanging, not timing logic
+		close(release)
+		t.Fatal("DROP did not cancel the run in progress")
+	}
+	f.sched.Wait()
+	if !strings.Contains(note, "cancelled") {
+		t.Errorf("DROP note does not say the run was cancelled: %s", note)
+	}
+}
