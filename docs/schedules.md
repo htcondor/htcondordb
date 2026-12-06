@@ -98,9 +98,10 @@ has finished (see below).
 - **A failed run is retried sooner**: one minute after the failure, then after
   a delay that doubles with each consecutive failure, never longer than the
   interval. A success puts the schedule back on its interval.
-- **A clean shutdown is not a failure.** A run the shutdown stopped before it
-  reached the server is retried as soon as the daemon starts again. A run that
-  had reached the server finishes first; the daemon waits for it.
+- **A clean shutdown is not a failure.** A run reading a mutable table or a
+  view is stopped and retried as soon as the daemon starts again. A run reading
+  an archive that has already reached the server finishes first, because the
+  server cannot stop it; the daemon waits for it.
 - **A run the daemon did not live through is a failure.** If the daemon dies
   (or leadership moves) during a run, the next load counts a failure, says so in
   `LastError`, and retries at once. If that retry dies too, retries back off
@@ -113,7 +114,7 @@ has finished (see below).
   the schedule. After `DROP SCHEDULE`, or the node stepping down, the run's
   outcome is not recorded, but its rows still land, and until the server has
   finished no run starts on that table and `CREATE SCHEDULE` naming it is
-  refused. A daemon shutting down waits for it.
+  refused.
 - **A run's write is not atomic for readers.** The rows of one run become
   visible as they are written, so a reader during a run can see some groups
   with this run's values and others with the last run's.

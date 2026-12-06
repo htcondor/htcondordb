@@ -121,3 +121,63 @@ func TestLoopbackRunnerRunsOnlyInsertSelect(t *testing.T) {
 		t.Error("the runner accepted a nil statement")
 	}
 }
+
+// runHeldOverJobs starts a run over the mutable jobs table through the real loopback runner, and
+// returns once its server side is held inside the reduce by scheduleTestHold.
+func runHeldOverJobs(t *testing.T) (f *fixture, open func()) {
+	t.Helper()
+	f = newFixture(t)
+	f.sched.cfg.Run = LoopbackRunner(dbrpc.NewServerCatalog(f.cat), dbrpc.ServeOptions{})
+	f.mustCreate("held", "1h", `INSERT INTO daily SELECT Day, Owner, COUNT(*) AS Jobs FROM jobs
+		WHERE scheduleTestHold(Owner) GROUP BY Day, Owner`)
+	entered, open := armServerGate(t)
+	f.sched.Tick(t0)
+	select {
+	case <-entered:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the run never reached the server-side reduce")
+	}
+	return f, open
+}
+
+// Close does not wait out a run whose server-side work stops when its connection does -- a
+// reduce over a mutable table or a view. The run is resumed at the next start, not counted as a
+// failure.
+func TestCloseDoesNotWaitOutAMutableReduce(t *testing.T) {
+	f, open := runHeldOverJobs(t)
+	closed := make(chan struct{})
+	go func() {
+		f.sched.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second): // a guard against hanging, not timing logic
+		open()
+		<-closed
+		t.Fatal("Close waited for a run over a mutable table, which the server's own shutdown would have stopped")
+	}
+	open()
+	tbl, _ := f.cat.Table(repl.ScheduleTable)
+	row, _ := tbl.LookupClassAd(Key("held"))
+	resume, _ := row.EvaluateAttrBool(AttrResume)
+	fails, _ := row.EvaluateAttrInt(AttrFailures)
+	if !resume || fails != 0 {
+		t.Fatalf("after Close: ResumeAtStart=%v Failures=%d; want a resume, no failure", resume, fails)
+	}
+}
+
+// DROP is not shutdown: a run over a mutable table still finishes on the server, so its target
+// stays held until it has.
+func TestDropHoldsMutableTargetUntilServerFinishes(t *testing.T) {
+	f, open := runHeldOverJobs(t)
+	if _, err := f.sched.Drop("held"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.create("again", "1h", rollup); err == nil || !strings.Contains(err.Error(), "still finishing") {
+		t.Fatalf("CREATE on the target while the server-side run is pending: %v", err)
+	}
+	open()
+	f.sched.Wait()
+	f.mustCreate("again", "1h", rollup)
+}

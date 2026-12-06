@@ -2,7 +2,6 @@ package schedule
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -86,6 +85,9 @@ type Scheduler struct {
 	closed bool
 	// busy counts the runs executing per target (by Key), whatever entry started them.
 	busy map[string]int
+	// settled holds the start of runs that finished after this node stopped running schedules,
+	// by row key, until the next load reads them.
+	settled map[string]time.Time
 }
 
 // retryBase is the first retry delay after a failed run.
@@ -117,7 +119,7 @@ func New(cfg Config) *Scheduler {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Scheduler{cfg: cfg, log: log, ctx: ctx, cancel: cancel, entries: map[string]*entry{},
-		busy: map[string]int{}}
+		busy: map[string]int{}, settled: map[string]time.Time{}}
 }
 
 func (s *Scheduler) now() time.Time {
@@ -335,7 +337,8 @@ func (s *Scheduler) startLocked(e *entry, now time.Time) {
 	e.status.InProgress = true
 	s.persistOrLogLocked(e)
 
-	ctx, cancel := context.WithCancel(s.ctx)
+	runCtx, cancel := context.WithCancel(s.ctx)
+	ctx := WithShutdown(runCtx, s.ctx)
 	e.cancel = cancel
 	def := e.def
 	target := Key(def.Target)
@@ -345,7 +348,7 @@ func (s *Scheduler) startLocked(e *entry, now time.Time) {
 		defer s.wg.Done()
 		defer cancel()
 		rows, err := s.cfg.Run(ctx, def, st)
-		s.finish(e, target, now, rows, err)
+		s.finish(e, target, now, rows, err, ctx.Err() != nil)
 	}()
 }
 
@@ -353,7 +356,7 @@ func (s *Scheduler) startLocked(e *entry, now time.Time) {
 // after this node stopped and resumed running schedules, records nothing. A run Close cut short
 // before it reached the server records only Resume, so the next load retries it at once and
 // counts no failure; one that reached the server ran to the end and is recorded as usual.
-func (s *Scheduler) finish(e *entry, target string, start time.Time, rows int, err error) {
+func (s *Scheduler) finish(e *entry, target string, start time.Time, rows int, err error, cancelled bool) {
 	end := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -363,10 +366,11 @@ func (s *Scheduler) finish(e *entry, target string, start time.Time, rows int, e
 	e.running = false
 	e.cancel = nil
 	if s.entries[e.key] != e {
+		s.settleOrphanLocked(e, start)
 		return
 	}
 	e.status.InProgress = false
-	if s.closed && errors.Is(err, context.Canceled) {
+	if s.closed && err != nil && cancelled {
 		e.status.Resume = true
 		s.persistOrLogLocked(e)
 		return
@@ -395,6 +399,17 @@ func (s *Scheduler) finish(e *entry, target string, start time.Time, rows int, e
 			"rows", rows, "duration", e.status.LastDuration)
 	}
 	s.persistOrLogLocked(e)
+}
+
+// settleOrphanLocked remembers that a run whose entry was discarded while it ran -- the node
+// stepped down -- did finish. A node that stepped down must not write, so its row still says
+// RunInProgress; when this node next loads the schedules, the remembered finish keeps that from
+// being read as a run the daemon died during (see dueAfterLoad). A dropped schedule has no row.
+func (s *Scheduler) settleOrphanLocked(e *entry, start time.Time) {
+	if cur, reloaded := s.entries[e.key]; reloaded && cur != e {
+		return // reloaded already; the load has judged the row
+	}
+	s.settled[e.key] = start
 }
 
 // retryDelay is how long after the streak-th consecutive failure the next attempt comes:
@@ -523,6 +538,7 @@ func (s *Scheduler) loadLocked() {
 			}
 		}
 	}
+	clear(s.settled)
 }
 
 // dueAfterLoad is when a schedule read back from the table is next due, and whether it changed
@@ -544,6 +560,10 @@ func (s *Scheduler) dueAfterLoad(e *entry) (time.Time, bool) {
 	case st.Resume:
 		e.status.Resume = false
 		return time.Time{}, true
+	case st.InProgress && s.settled[e.key].Equal(st.LastStart):
+		// It finished while this node was not running schedules (settleOrphanLocked).
+		e.status.InProgress = false
+		return st.LastStart.Add(e.def.Every), true
 	case st.InProgress:
 		e.status.InProgress = false
 		e.status.Crashes++
@@ -655,10 +675,11 @@ func (s *Scheduler) Wait() { s.wg.Wait() }
 
 // Close stops the scheduler: nothing starts after it begins, the Start loop and the runs in
 // progress are cancelled, and Close returns once all of them have -- including writing their
-// outcomes, so every write the scheduler makes precedes Close's return. A run whose
-// request already reached the server returns only when the server has finished it (see
-// LoopbackRunner), which the server's own shutdown would wait for anyway. A run cut short here
-// is retried at the next start, not counted as a failure.
+// outcomes, so every write the scheduler makes precedes Close's return. A run over a mutable
+// table or a view returns at once (its server-side work stops with its connection); one over an
+// archive that has reached the server is waited for (see LoopbackRunner), since that write
+// lands either way. A run cut short here is retried at the next start, not counted as a
+// failure.
 func (s *Scheduler) Close() {
 	s.mu.Lock()
 	s.closed = true

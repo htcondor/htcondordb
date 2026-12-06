@@ -1215,3 +1215,27 @@ func TestForeignTableIsRecheckedAtCreate(t *testing.T) {
 		t.Fatal("the schedule created after the foreign table went did not run")
 	}
 }
+
+// A run that finishes after this node stepped down is not read back, when the node runs
+// schedules again, as one the daemon died during.
+func TestRunFinishedWhileSteppedDownIsNotACrash(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.gate = make(chan struct{})
+	f.mustCreate("daily_rollup", "1h", rollup)
+	f.sched.Tick(t0)
+	f.active.Store(false)
+	f.sched.Tick(t0.Add(time.Second)) // steps down; the run goes on
+	close(f.gate)
+	f.sched.Wait()
+	f.gate = nil
+	f.active.Store(true)
+	s := f.snap("daily_rollup")
+	if s.Crashes != 0 || s.Failures != 0 || s.LastError != "" || s.InProgress {
+		t.Fatalf("a run that finished while stepped down was recorded as a crash: %+v", s.Status)
+	}
+	f.tick(30 * time.Minute)
+	if f.runs.Load() != 1 {
+		t.Fatal("it was rerun at once, as if it had not finished")
+	}
+}
