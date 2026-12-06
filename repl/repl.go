@@ -334,7 +334,9 @@ a row's primary key lives in the "Key" attribute.
 
   CREATE TABLE machines;   CREATE TABLE scratch MEMORY;   -- MEMORY = RAM-only, not persisted
   CREATE VALUE INDEX ON machines (Cpus);
+  CREATE TEXT INDEX ON history (HoldReason);   -- also (a, b) or (*) for every string attr
   SELECT * FROM machines WHERE Cpus >= 8 ORDER BY Cpus DESC LIMIT 10;
+  SELECT ClusterId FROM history WHERE MATCH(HoldReason) AGAINST ('memory -disk');
   SELECT DISTINCT Owner FROM jobs ORDER BY Owner;
   SELECT Owner, COUNT(*), AVG(Cpus) FROM jobs GROUP BY Owner ORDER BY COUNT(*) DESC;
   SELECT Owner, SUM(Cpus) AS c FROM jobs GROUP BY Owner HAVING SUM(Cpus) > 100;
@@ -404,7 +406,8 @@ Notes:
     one table (it binds to the first table written), and SELECT -- along with the
     row matching that UPDATE and DELETE do -- reads committed state, so it does not
     see the transaction's own uncommitted writes. DDL is not transactional.
-  - CREATE INDEX kind is VALUE (numeric+range) or CATEGORICAL (string eq).
+  - CREATE INDEX kind is VALUE (numeric+range), CATEGORICAL (string eq) or TEXT
+    (words; MATCH(cols) AGAINST ('q'), MATCH(*) for every string attribute).
   - MATCH <requests> TO <resources>: greedy assignment, one resource per request.
     Each request (in table order) takes its best-ranked bilaterally-matching
     resource not already claimed; the resource is then removed from the pool.
@@ -464,8 +467,8 @@ Diagnostics (current table, or an explicit one where noted):
 Management (needs ADMINISTRATOR or DAEMON). A leading [table] targets that table -- a mutable table
 or an append-only history archive (e.g. .retrain history, .addindex history value
 CompletionDate); with none, the current table:
-  .addindex [table] value|categorical <attr>[, ...]   create an index
-  .dropindex [table] <attr>[, ...]                     drop an index
+  .addindex [table] value|categorical|text <attr>[, ...]  create an index
+  .dropindex [table] [text] <attr>[, ...]                 drop an index
   .reindex [table|-all]                                rebuild indexes
   .addhot <attr>[, ...]                        pin hot attributes
   .refreshhot [-all] [<sampleMax> <topN>]      recompute the hot set
