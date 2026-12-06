@@ -12,10 +12,10 @@ require (
 	github.com/PelicanPlatform/classad v0.52.0
 	github.com/PelicanPlatform/classad/db v0.52.0
 	github.com/PelicanPlatform/classad/dbrpc v0.52.0
-	github.com/htcondor/cedar v0.7.17
-	github.com/htcondor/golang-htcondor v0.26.1
-	github.com/twmb/franz-go v1.22.3
-	github.com/twmb/franz-go/pkg/kadm v1.20.0
+	github.com/htcondor/cedar v0.7.19
+	github.com/htcondor/golang-htcondor v0.27.0
+	github.com/twmb/franz-go v1.22.4
+	github.com/twmb/franz-go/pkg/kadm v1.20.1
 )
 
 require (
@@ -36,10 +36,10 @@ require (
 	github.com/jcmturner/rpc/v2 v2.0.3 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/mschoch/smat v0.2.0 // indirect
-	github.com/pierrec/lz4/v4 v4.1.33 // indirect
+	github.com/pierrec/lz4/v4 v4.1.34 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/tidwall/btree v1.8.1 // indirect
-	github.com/twmb/franz-go/pkg/kmsg v1.15.1 // indirect
+	github.com/twmb/franz-go/pkg/kmsg v1.15.2 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
