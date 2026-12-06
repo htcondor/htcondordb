@@ -482,3 +482,41 @@ still, and sample volume will have climbed with it.
 
 See [the design sketch](design/job-metrics.md) for why each of these rules exists, with
 citations into the HTCondor source.
+
+#### Compactions and reconciles
+
+A reconcile rebuilds the mirror from the whole log and takes no samples. Any commit it applies
+that the tailer had not read yet is mirrored but never sampled; if it was a run's terminal
+commit, the run has no endpoint in `job_metrics`.
+
+- **A compaction.** Before it compacts, the schedd saves the old log as `job_queue.log.<seq>`
+  when `MAX_JOB_QUEUE_LOG_ROTATIONS` is above zero (the default is 1). The tailer reads the
+  commits it had not reached from that copy, sampling them, and then reconciles. This also
+  applies after a restart when the log was compacted while the daemon was down. When more than
+  one compaction happened, the generations in between are read from their saved copies too.
+  A copy that is not a hard link to the file the tailer read is used only if it has the same
+  sequence number and queue creation timestamp, and the same bytes where the tailer read.
+  The reconcile then applies the new log's compacted state (up to its first transaction), and
+  the transactions the schedd wrote after compacting are read and sampled as usual, after a
+  restart as well as live.
+- **An mtime change.** With sampling on, if the log's mtime changes but its size does not, the
+  tailer compares the bytes it has read with the file before deciding the log was compacted.
+  If they are unchanged, it carries on without a reconcile. With sampling off it reconciles,
+  as it always has.
+
+A reconcile that does not finish (an error, or the daemon shutting down) saves no position: the
+next poll, or the next start, runs it again -- at once the first time, then after a delay that
+doubles from one second to five minutes while it keeps failing. Each one is counted in
+`htcondordb_sync_reconcile_failures_total{kind,source}` (`JobQueueReconcileFailures` in the
+daemon ad).
+
+When commits cannot be sampled, two counters record it:
+
+- `htcondordb_job_metrics_unsampled_bytes_total` counts the bytes of log applied without
+  sampling: unread commits replayed by a reconcile of the same file (an operator resync, or
+  commit-conflict escalation), or replaced by a compaction with no saved copy to read.
+- `htcondordb_job_metrics_unsampled_unknown_total` counts compactions where the amount is
+  unknown: the daemon was down across the compaction, and the schedd kept no saved copy.
+
+Both also appear as `UnsampledBytes` and `UnsampledUnknown` in each source's `Metrics` status,
+and each event is logged at WARN.

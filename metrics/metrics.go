@@ -303,6 +303,8 @@ func (o sampleOutcomes) add(m scheddsync.MetricsStatus) sampleOutcomes {
 	o.ClockMix += m.ClockMix
 	o.Stalled += m.Stalled
 	o.Unchanged += m.Unchanged
+	o.UnsampledBytes += m.UnsampledBytes
+	o.UnsampledUnknown += m.UnsampledUnknown
 	return o
 }
 
@@ -343,10 +345,13 @@ type syncCollector struct {
 	syncTooDeep      *prometheus.Desc
 	deltaFallback    *prometheus.Desc
 	syncReconciles   *prometheus.Desc
+	syncReconcileErr *prometheus.Desc
 	syncCommitSecs   *prometheus.Desc
 	syncPollSecs     *prometheus.Desc
 	syncReconcileSec *prometheus.Desc
 	jobSamples       *prometheus.Desc
+	jobUnsampled     *prometheus.Desc
+	jobUnsampledUnk  *prometheus.Desc
 	expUp            *prometheus.Desc
 	expRestarts      *prometheus.Desc
 	expIndexed       *prometheus.Desc
@@ -393,8 +398,14 @@ func newSyncCollector(sources func() []dbad.StatusSource, exporters func() []dba
 		jobSamples: prometheus.NewDesc(namespace+"_job_metrics_samples_total",
 			"Job resource-usage observations by outcome. \"appended\": written to the job_metrics archive. \"throttled\": dropped by HTCONDORDB_JOB_METRICS_MIN_INTERVAL (never a state change or a run endpoint). \"baseline\": written with no derived rates because there was no usable predecessor -- a run's first sample or the first after a restart. \"reset\": a rate was suppressed because its counter went backwards, which means HTCondor reset a counter in a way the sampler does not model; a climbing value is a bug signal, not a workload signal. \"inherited\": a new run was still carrying the previous run's counters when first observed. \"deduped\": skipped as already present while replaying the log after a restart. \"append_failed\": the archive rejected the write.",
 			[]string{"outcome"}, nil),
+		jobUnsampled: prometheus.NewDesc(namespace+"_job_metrics_unsampled_bytes_total",
+			"Bytes of job_queue.log applied to the mirror without being sampled into job_metrics: commits past the tailer's position that a reconcile replayed, or that a compaction replaced before the tailer read them and that the schedd's saved copy could not supply. Non-zero means samples, possibly a run's terminal sample, are missing.", nil, nil),
+		jobUnsampledUnk: prometheus.NewDesc(namespace+"_job_metrics_unsampled_unknown_total",
+			"Compactions after which it is not known whether commits went unsampled: the replaced log could not be measured or read (the daemon was down across the compaction and the schedd kept no saved copy, MAX_JOB_QUEUE_LOG_ROTATIONS = 0).", nil, nil),
 		syncReconciles: prometheus.NewDesc(namespace+"_sync_reconciles_total",
 			"Full reconcile-reload runs the schedd-sync tailer has performed (replay + sweep), by kind and source. Expected to be rare (about one per source-file compaction).", sync, nil),
+		syncReconcileErr: prometheus.NewDesc(namespace+"_sync_reconcile_failures_total",
+			"Reconcile-reload runs that did not finish (an error, or shutdown), by kind and source. Each is run again, backing off from one second to five minutes while it keeps failing.", sync, nil),
 		syncCommitSecs: prometheus.NewDesc(namespace+"_sync_commit_seconds_total",
 			"Cumulative wall-clock seconds the schedd-sync tailer spent in incremental commits, by kind and source. rate() rising during a behind period (vs poll_seconds) means the tailer is commit-bound -- a DB-side stall (fsync spike, write-lock contention, a Truncate/Restore holding the DB lock); cross-check the op_seconds_total{op=\"commit_sync\"/\"snapshot_lock\"/...} series.", sync, nil),
 		syncPollSecs: prometheus.NewDesc(namespace+"_sync_poll_seconds_total",
@@ -463,6 +474,7 @@ func (c *syncCollector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(c.syncAbsentKey, prometheus.CounterValue, float64(s.SetAttrAbsentKey), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncTooDeep, prometheus.CounterValue, float64(s.TooDeep), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncReconciles, prometheus.CounterValue, float64(s.Reconciles), s.Kind, s.Source)
+			ch <- prometheus.MustNewConstMetric(c.syncReconcileErr, prometheus.CounterValue, float64(s.ReconcileFailures), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncCommitSecs, prometheus.CounterValue, s.CommitSeconds, s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncPollSecs, prometheus.CounterValue, s.PollSeconds, s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncReconcileSec, prometheus.CounterValue, s.ReconcileSeconds, s.Kind, s.Source)
@@ -475,6 +487,8 @@ func (c *syncCollector) Collect(ch chan<- prometheus.Metric) {
 		for outcome, v := range samples.byOutcome() {
 			ch <- prometheus.MustNewConstMetric(c.jobSamples, prometheus.CounterValue, float64(v), outcome)
 		}
+		ch <- prometheus.MustNewConstMetric(c.jobUnsampled, prometheus.CounterValue, float64(samples.UnsampledBytes))
+		ch <- prometheus.MustNewConstMetric(c.jobUnsampledUnk, prometheus.CounterValue, float64(samples.UnsampledUnknown))
 	}
 	if c.exporters != nil {
 		for _, e := range c.exporters() {

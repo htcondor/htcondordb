@@ -362,6 +362,7 @@ func AddAttrs(ad *classad.ClassAd, in Input) {
 		// Partial-ad ("orphan") diagnostics (observe-only counters).
 		ad.InsertAttr(p+"SetAttrAbsentKey", s.SetAttrAbsentKey)
 		ad.InsertAttr(p+"Reconciles", s.Reconciles)
+		ad.InsertAttr(p+"ReconcileFailures", s.ReconcileFailures)
 		ad.InsertAttr(p+"ReconcileLookupMiss", s.ReconcileLookupMiss)
 		ad.InsertAttr(p+"Unapplied", s.Unapplied)
 		ad.InsertAttr(p+"TooDeep", s.TooDeep)
