@@ -700,3 +700,82 @@ func TestJobSyncFailedReconcileIsRunAgain(t *testing.T) {
 		t.Fatal("job 4.0 is missing after the reconcile was retried")
 	}
 }
+
+// Down across a compaction, with commits in the new log after its compacted state: the restart
+// samples them, as a live tailer does.
+func TestJobSyncRestartAfterCompactionSamplesNewLog(t *testing.T) {
+	pinClock(t, base-1)
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "job_queue.log")
+	store := &FileStore{Path: filepath.Join(dir, "jobs.pos")}
+	writeFile(t, logPath, "107 1 CreationTimestamp 1700000000\n"+submitted+spawned(1))
+	ctx := context.Background()
+	arch, cleanup := newMetricsArchive(t)
+	t.Cleanup(cleanup)
+	d := persistentDB(t)
+	cfg := JobSyncConfig{Filename: logPath, Store: store, Metrics: JobMetricsConfig{Archive: arch}}
+	first := NewJobSync(d, cfg)
+	for _, extra := range []string{"", update(1)} {
+		appendFile(t, logPath, extra)
+		if err := first.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first.releaseGeneration()
+	before := len(samples(t, arch))
+	compactLog(t, logPath, 1, true, stateAt(1))
+	appendFile(t, logPath, update(2))
+	second := NewJobSync(d, cfg)
+	if err := second.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := samples(t, arch)
+	if len(got) != before+1 {
+		t.Fatalf("samples %d -> %d, want the new log's update sampled", before, len(got))
+	}
+	closeTo(t, num(t, got[len(got)-1], SampleTimeAttr), float64(base+600), "SampleTime")
+}
+
+// A reconcile that keeps failing is visible in the status at once, is retried at once the first
+// time and then after a growing delay, and completes when the fault clears.
+func TestJobSyncFailingReconcileBacksOff(t *testing.T) {
+	now := time.Unix(base, 0)
+	real := nowFn
+	t.Cleanup(func() { nowFn = real })
+	nowFn = func() time.Time { return now }
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "job_queue.log")
+	writeFile(t, logPath, "107 1 CreationTimestamp 1700000000\n"+submitted+spawned(1))
+	s, _ := newSampledSync(t, logPath, JobMetricsConfig{})
+	ctx := context.Background()
+	if err := s.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	compactLog(t, logPath, 1, true, stateAt(1))
+	appendFile(t, logPath, "105\n103 1.0 JobStatus 4\n106\n")
+	reconcileApplyHook = func(error) error { return errors.New("injected failure") }
+	t.Cleanup(func() { reconcileApplyHook = nil })
+
+	for i := 1; i <= 2; i++ { // the first failure is retried at once
+		if err := s.Poll(ctx); err == nil {
+			t.Fatalf("poll %d: the failing reconcile reported success", i)
+		}
+		if st := s.Status(); st.Reconciles != int64(i) || st.ReconcileFailures != int64(i) {
+			t.Fatalf("poll %d: reconciles=%d failures=%d", i, st.Reconciles, st.ReconcileFailures)
+		}
+	}
+	if err := s.Poll(ctx); err == nil || !strings.Contains(err.Error(), "next attempt") {
+		t.Fatalf("the third attempt did not wait: %v", err)
+	}
+	if n := s.Status().Reconciles; n != 2 {
+		t.Fatalf("a reconcile ran during the backoff (reconciles=%d)", n)
+	}
+	reconcileApplyHook = nil
+	now = now.Add(time.Second)
+	if err := s.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if v := jobStatusOf(t, s); v != 4 {
+		t.Fatalf("JobStatus = %d after the reconcile completed, want 4", v)
+	}
+}

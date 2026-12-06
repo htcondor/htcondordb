@@ -497,14 +497,18 @@ commit, the run has no endpoint in `job_metrics`.
   A copy that is not a hard link to the file the tailer read is used only if it has the same
   sequence number and queue creation timestamp, and the same bytes where the tailer read.
   The reconcile then applies the new log's compacted state (up to its first transaction), and
-  the transactions the schedd wrote after compacting are read and sampled as usual.
+  the transactions the schedd wrote after compacting are read and sampled as usual, after a
+  restart as well as live.
 - **An mtime change.** With sampling on, if the log's mtime changes but its size does not, the
   tailer compares the bytes it has read with the file before deciding the log was compacted.
   If they are unchanged, it carries on without a reconcile. With sampling off it reconciles,
   as it always has.
 
 A reconcile that does not finish (an error, or the daemon shutting down) saves no position: the
-next poll, or the next start, runs it again.
+next poll, or the next start, runs it again -- at once the first time, then after a delay that
+doubles from one second to five minutes while it keeps failing. Each one is counted in
+`htcondordb_sync_reconcile_failures_total{kind,source}` (`JobQueueReconcileFailures` in the
+daemon ad).
 
 When commits cannot be sampled, two counters record it:
 

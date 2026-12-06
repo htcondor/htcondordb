@@ -152,6 +152,11 @@ type JobSync struct {
 	// sampled path (see reconcileCompacted).
 	reconciling   bool
 	reconcileTail bool
+	// reconcileFails counts consecutive reconciles that did not finish, and reconcileRetryAt is
+	// when the next may start (see reconcileRetryDelay). mReconcileFailures is the running total.
+	reconcileFails     int
+	reconcileRetryAt   time.Time
+	mReconcileFailures atomic.Int64
 	// seqBuf is the scan buffer readLogSequence uses to read the 107 header. It is reused
 	// across polls: the header is re-read on EVERY poll (idle included), and allocating a
 	// fresh 64 KiB buffer each time was the single largest source of garbage in an
@@ -466,7 +471,12 @@ func (s *JobSync) poll(ctx context.Context) error {
 	}
 	if s.reconciling {
 		// The last reconcile stopped before its sweep (an error, or a cancelled context). Its
-		// position is not a resume point; run it again.
+		// position is not a resume point; run it again -- at once the first time, then backing
+		// off, so a reconcile that keeps failing does not replay a large log on every poll.
+		if now := nowFn(); now.Before(s.reconcileRetryAt) {
+			return errors.New("scheddsync: reconcile did not finish " + strconv.Itoa(s.reconcileFails) +
+				" times in a row; next attempt at " + s.reconcileRetryAt.Format(time.RFC3339))
+		}
 		if s.reconcileTail {
 			return s.reconcileCompacted(ctx, "the previous reconcile did not finish")
 		}
@@ -593,6 +603,19 @@ func (s *JobSync) applyAppended(ctx context.Context) error {
 	return nil
 }
 
+// reconcileRetryDelay is how long after the n-th consecutive unfinished reconcile the next one
+// starts: at once after the first, then from one second doubling to five minutes.
+func reconcileRetryDelay(n int) time.Duration {
+	if n <= 1 {
+		return 0
+	}
+	d := time.Second
+	for i := 2; i < n && d < 5*time.Minute; i++ {
+		d *= 2
+	}
+	return min(d, 5*time.Minute)
+}
+
 // reconcileApplyHook, when non-nil, replaces the error a reload's apply returned. Test-only, and
 // the only way to exercise the conflict path: a conflict needs a concurrent writer racing the
 // replay on the same key, which a test cannot arrange deterministically. See applyErrorHook.
@@ -680,6 +703,18 @@ func (s *JobSync) reconcileCompacted(ctx context.Context, reason string) error {
 // checkpointed only after the sweep commits, so a crash mid-reload re-runs the idempotent
 // reconcile rather than resuming past an unfinished table.
 func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error) {
+	defer func() {
+		if err == nil {
+			s.reconcileFails, s.reconcileRetryAt = 0, time.Time{}
+			return
+		}
+		s.reconcileFails++
+		s.mReconcileFailures.Add(1)
+		s.reconcileRetryAt = nowFn().Add(reconcileRetryDelay(s.reconcileFails))
+		s.log.Warn("scheddsync: reconcile did not finish; it will run again", "reason", reason,
+			"failures_in_a_row", s.reconcileFails, "err", err.Error())
+		s.publishStatus(false)
+	}()
 	// The log this mark was measured against is being replaced or re-read from the head, and an
 	// offset in the new file means nothing against one from the old. Comparing them would
 	// SUPPRESS real samples rather than duplicates, which is the failure that does not announce
@@ -1319,6 +1354,8 @@ func (s *JobSync) restore(ctx context.Context) error {
 				s.curID, s.haveID = pos.File, true
 				s.curSeq, s.curTS, s.haveSeq = pos.Seq, headTS, true
 				s.drainReplaced(ctx, logHead{seq: headSeq, ts: headTS, ok: true})
+				// The new log's own transactions are sampled too, as after a live compaction.
+				return s.reconcileCompacted(ctx, "log compacted while the daemon was down")
 			}
 		} else {
 			s.log.Warn("scheddsync: unreadable saved position; rebuilding", "err", derr.Error())

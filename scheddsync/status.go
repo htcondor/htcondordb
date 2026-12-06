@@ -34,7 +34,9 @@ type SyncStatus struct {
 	// identity-less orphan via db.Txn.SetAttribute's create-on-absent). Reconciles confirms how
 	// often the full-reload path actually fires (expected: ~once per compaction, i.e. rare).
 	SetAttrAbsentKey int64 // Set/DeleteAttribute ops whose target key was absent when applied
-	Reconciles       int64 // reconcileReload runs (full-replay-and-sweep)
+	Reconciles       int64 // reconcileReload runs (full-replay-and-sweep), started
+	// ReconcileFailures counts reconciles that did not finish (each is run again).
+	ReconcileFailures int64
 	// ReconcileLookupMiss counts rows a reconcile refused to rewrite because the table held the key
 	// but the lookup missed -- each one a full ad saved from being replaced by one log run's
 	// attributes. Nonzero is a storage-side key-resolution fault, not a sync one.
@@ -102,6 +104,7 @@ func (s *JobSync) publishStatus(progressed bool) {
 	st.Unapplied = s.mUnapplied.Load()
 	st.TooDeep = s.mTooDeep.Load()
 	st.Reconciles = s.mReconciles.Load()
+	st.ReconcileFailures = s.mReconcileFailures.Load()
 	st.CommitSeconds = float64(s.mCommitNanos.Load()) / 1e9
 	st.PollSeconds = float64(s.mPollNanos.Load()) / 1e9
 	st.ReconcileSeconds = float64(s.mReconcileNanos.Load()) / 1e9

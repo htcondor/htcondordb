@@ -345,6 +345,7 @@ type syncCollector struct {
 	syncTooDeep      *prometheus.Desc
 	deltaFallback    *prometheus.Desc
 	syncReconciles   *prometheus.Desc
+	syncReconcileErr *prometheus.Desc
 	syncCommitSecs   *prometheus.Desc
 	syncPollSecs     *prometheus.Desc
 	syncReconcileSec *prometheus.Desc
@@ -403,6 +404,8 @@ func newSyncCollector(sources func() []dbad.StatusSource, exporters func() []dba
 			"Compactions after which it is not known whether commits went unsampled: the replaced log could not be measured or read (the daemon was down across the compaction and the schedd kept no saved copy, MAX_JOB_QUEUE_LOG_ROTATIONS = 0).", nil, nil),
 		syncReconciles: prometheus.NewDesc(namespace+"_sync_reconciles_total",
 			"Full reconcile-reload runs the schedd-sync tailer has performed (replay + sweep), by kind and source. Expected to be rare (about one per source-file compaction).", sync, nil),
+		syncReconcileErr: prometheus.NewDesc(namespace+"_sync_reconcile_failures_total",
+			"Reconcile-reload runs that did not finish (an error, or shutdown), by kind and source. Each is run again, backing off from one second to five minutes while it keeps failing.", sync, nil),
 		syncCommitSecs: prometheus.NewDesc(namespace+"_sync_commit_seconds_total",
 			"Cumulative wall-clock seconds the schedd-sync tailer spent in incremental commits, by kind and source. rate() rising during a behind period (vs poll_seconds) means the tailer is commit-bound -- a DB-side stall (fsync spike, write-lock contention, a Truncate/Restore holding the DB lock); cross-check the op_seconds_total{op=\"commit_sync\"/\"snapshot_lock\"/...} series.", sync, nil),
 		syncPollSecs: prometheus.NewDesc(namespace+"_sync_poll_seconds_total",
@@ -471,6 +474,7 @@ func (c *syncCollector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(c.syncAbsentKey, prometheus.CounterValue, float64(s.SetAttrAbsentKey), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncTooDeep, prometheus.CounterValue, float64(s.TooDeep), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncReconciles, prometheus.CounterValue, float64(s.Reconciles), s.Kind, s.Source)
+			ch <- prometheus.MustNewConstMetric(c.syncReconcileErr, prometheus.CounterValue, float64(s.ReconcileFailures), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncCommitSecs, prometheus.CounterValue, s.CommitSeconds, s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncPollSecs, prometheus.CounterValue, s.PollSeconds, s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncReconcileSec, prometheus.CounterValue, s.ReconcileSeconds, s.Kind, s.Source)
