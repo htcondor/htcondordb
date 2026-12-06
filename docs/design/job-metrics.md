@@ -500,6 +500,12 @@ would otherwise produce a duplicate sample for every running job. That falls out
 rather than a guard: the reconciler writes through its own batched transactions and never calls
 `commitAll`, which is the only place samples are taken.
 
+The commits a reconcile applies that the tailer had not yet read are therefore never sampled.
+After a compaction, the tailer first reads them from the copy the schedd saves as
+`job_queue.log.<seq>`. When it cannot, it counts them in
+`htcondordb_job_metrics_unsampled_bytes_total` (or `_unsampled_unknown_total` when the amount
+cannot be measured). See [schedd-sync](../schedd-sync.md#compactions-and-reconciles).
+
 The sampler's steady-state memory is the previous observation per *running* job — bounded by
 concurrency, not queue size, dropped at a run's endpoint, when the job leaves the queue, and when a
 reconcile sweeps it away. It is a cache, not a record: after a restart the first sample per job is

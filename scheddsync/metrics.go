@@ -647,6 +647,10 @@ type jobMetrics struct {
 	mDeduped     atomic.Int64
 	mAppendFails atomic.Int64
 	mUnchanged   atomic.Int64
+	// mUnsampledBytes and mUnsampledUnknown count log commits applied without being sampled. See
+	// MetricsStatus.
+	mUnsampledBytes   atomic.Int64
+	mUnsampledUnknown atomic.Int64
 }
 
 // newJobMetrics builds a sampler. A nil cfg.Archive returns nil, and every call site tolerates a
@@ -1513,6 +1517,15 @@ type MetricsStatus struct {
 	// where it collapses is one where something upstream started moving values that used to sit
 	// still, and sample volume will have climbed with it.
 	Unchanged int64
+	// UnsampledBytes is how many bytes of job_queue.log were applied without being sampled: commits
+	// past the tailer's position that a reconcile replayed, or that a compaction replaced before
+	// the tailer read them and that could not be read from the schedd's saved copy. Each commit in
+	// them that moved a usage attribute is a sample job_metrics does not have.
+	UnsampledBytes int64
+	// UnsampledUnknown counts compactions after which how much of the replaced log went unread is
+	// not known: the daemon was down across the compaction, or the tailer did not have the old
+	// file open, and the schedd kept no saved copy (MAX_JOB_QUEUE_LOG_ROTATIONS = 0).
+	UnsampledUnknown int64
 }
 
 func (m *jobMetrics) status() MetricsStatus {
@@ -1531,6 +1544,8 @@ func (m *jobMetrics) status() MetricsStatus {
 		ClockMix:          m.mClockMix.Load(),
 		Stalled:           m.mStalled.Load(),
 		Unchanged:         m.mUnchanged.Load(),
+		UnsampledBytes:    m.mUnsampledBytes.Load(),
+		UnsampledUnknown:  m.mUnsampledUnknown.Load(),
 	}
 }
 

@@ -135,6 +135,8 @@ type JobSync struct {
 	// and falls back to the inode check.
 	curSeq  int64
 	haveSeq bool
+	// gen holds the file last read open, with a few of the bytes read from it. See heldGen.
+	gen heldGen
 	// seqBuf is the scan buffer readLogSequence uses to read the 107 header. It is reused
 	// across polls: the header is re-read on EVERY poll (idle included), and allocating a
 	// fresh 64 KiB buffer each time was the single largest source of garbage in an
@@ -379,6 +381,7 @@ func (s *JobSync) Run(ctx context.Context) error {
 			// still open (checkpoint refuses mid-transaction) -- abort then rolls it back.
 			s.checkpoint()
 			s.abort()
+			s.releaseGeneration()
 			return ctx.Err()
 		case <-watcher.Changed():
 			// Rate-limit the watch to the polling interval. A busy schedd writes its log
@@ -456,6 +459,7 @@ func (s *JobSync) poll(ctx context.Context) error {
 	headSeq, _, seqKnown := readLogSequence(s.parser.GetFilename(), s.seqBuf)
 	if s.haveSeq && seqKnown && headSeq != s.curSeq {
 		s.log.Info("scheddsync: log sequence changed; rebuilding", "was", s.curSeq, "now", headSeq)
+		s.drainReplaced(ctx)
 		return s.reconcileReload(ctx, "log sequence changed (compaction)")
 	}
 	// Secondary signal, for logs with no 107 header (older formats, tests): the path now names a
@@ -464,12 +468,28 @@ func (s *JobSync) poll(ctx context.Context) error {
 	if s.haveID {
 		if cur, serr := statIdentity(s.parser.GetFilename()); serr == nil && !sameFileIdentity(cur, s.curID) {
 			s.log.Info("scheddsync: log file identity changed; rebuilding")
+			s.drainReplaced(ctx)
 			return s.reconcileReload(ctx, "log file identity changed (rotation)")
 		}
 	}
 	result, err := s.prober.Probe(s.parser.GetFilename(), s.parser.GetNextOffset())
 	if err != nil {
 		return err
+	}
+	if result == classadlog.ProbeCompressed && s.readBytesIntact(s.parser.GetNextOffset()) {
+		// The prober reports a compaction when the mtime moved and the size did not (or the size
+		// fell back toward what was read). The path still names the same file and holds the same
+		// bytes up to the read position, so nothing was compacted: take the new size and mtime as
+		// the baseline and carry on. Reconciling here would replay the log without sampling it.
+		s.log.Debug("scheddsync: prober reported a compaction but the log is unchanged up to the read position",
+			"offset", s.parser.GetNextOffset())
+		if uerr := s.prober.Update(s.parser.GetFilename()); uerr != nil {
+			return uerr
+		}
+		result = classadlog.ProbeNoChange
+		if cur, serr := statIdentity(s.parser.GetFilename()); serr == nil && cur.Size > s.parser.GetNextOffset() {
+			result = classadlog.ProbeAddition
+		}
 	}
 	switch result {
 	case classadlog.ProbeNoChange:
@@ -482,6 +502,7 @@ func (s *JobSync) poll(ctx context.Context) error {
 		s.publishStatus(true)
 		return nil
 	case classadlog.ProbeCompressed:
+		s.drainReplaced(ctx)
 		return s.reconcileReload(ctx, "prober reported the log was compacted")
 	case classadlog.ProbeAddition:
 		// The first read of a log -- a JobSync with no saved position reads it straight away --
@@ -612,6 +633,10 @@ func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error
 	// SUPPRESS real samples rather than duplicates, which is the failure that does not announce
 	// itself. A reload emits no samples of its own, so there is nothing to lose by forgetting it.
 	s.metrics.resetMark()
+	// Where the tailer was, so the bytes this replay applies past that point in the same file --
+	// commits the tailer had not reached, which a reload does not sample -- can be counted.
+	preOffset, preID, preHaveID := s.parser.GetNextOffset(), s.curID, s.haveID
+	preSeq, preHaveSeq := s.curSeq, s.haveSeq
 	start := nowFn()
 	// Logged on the WAY IN as well as out. A reconcile of a large log takes minutes, during which
 	// the tailer falls behind and says nothing, and the end line used to assert
@@ -662,6 +687,7 @@ func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error
 		if reloadSeqOK {
 			s.curSeq, s.haveSeq = reloadSeq, true
 		}
+		s.holdGeneration()
 	}
 	defer closeParser()
 
@@ -742,6 +768,13 @@ func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error
 	closeParser() // finalize the offset before we checkpoint below
 	if err != nil {
 		return err // prober update failed
+	}
+	sameLog := preHaveID && s.haveID && sameFileIdentity(preID, s.curID) &&
+		(!preHaveSeq || !reloadSeqOK || preSeq == reloadSeq)
+	if n := s.parser.GetNextOffset() - preOffset; s.metrics != nil && sameLog && n > 0 {
+		s.metrics.mUnsampledBytes.Add(n)
+		s.log.Warn("scheddsync: reconcile applied commits the tailer had not read without job_metrics samples",
+			"reason", reason, "from", preOffset, "unsampled_bytes", n)
 	}
 	if err = rec.finish(); err != nil { // flush the last key and commit the final batch
 		return err
@@ -1204,6 +1237,14 @@ func (s *JobSync) restore(ctx context.Context) error {
 				return nil
 			}
 			s.log.Info("scheddsync: job_queue.log rotated/compacted while down; rebuilding")
+			if serr == nil && seqKnown && pos.Seq != 0 && pos.Seq != headSeq {
+				// Compacted while down. Read the rest of the log the saved position points into
+				// from the schedd's saved copy, so its commits are sampled before the rebuild.
+				s.parser.SetNextOffset(pos.Offset)
+				s.curID, s.haveID = pos.File, true
+				s.curSeq, s.haveSeq = pos.Seq, true
+				s.drainReplaced(ctx)
+			}
 		} else {
 			s.log.Warn("scheddsync: unreadable saved position; rebuilding", "err", derr.Error())
 		}
@@ -1337,6 +1378,7 @@ func (s *JobSync) readAndApply(ctx context.Context, reload bool) (err error) {
 		if uerr := s.prober.Update(s.parser.GetFilename()); uerr != nil && err == nil {
 			err = uerr
 		}
+		s.holdGeneration()
 		if err == nil {
 			s.maybeCheckpoint()
 		}

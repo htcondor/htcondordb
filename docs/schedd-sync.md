@@ -482,3 +482,28 @@ still, and sample volume will have climbed with it.
 
 See [the design sketch](design/job-metrics.md) for why each of these rules exists, with
 citations into the HTCondor source.
+
+#### Compactions and reconciles
+
+A reconcile rebuilds the mirror from the whole log and takes no samples. Any commit it applies
+that the tailer had not read yet is mirrored but never sampled; if it was a run's terminal
+commit, the run has no endpoint in `job_metrics`.
+
+- **A compaction.** Before it compacts, the schedd saves the old log as `job_queue.log.<seq>`
+  when `MAX_JOB_QUEUE_LOG_ROTATIONS` is above zero (the default is 1). The tailer reads the
+  commits it had not reached from that copy, sampling them, and then reconciles. This also
+  applies after a restart when the log was compacted while the daemon was down.
+- **An mtime change.** If the log's mtime changes but its size does not, the tailer compares
+  the bytes it has read with the file before deciding the log was compacted. If they are
+  unchanged, it carries on without a reconcile.
+
+When commits cannot be sampled, two counters record it:
+
+- `htcondordb_job_metrics_unsampled_bytes_total` counts the bytes of log applied without
+  sampling: unread commits replayed by a reconcile of the same file (an operator resync, or
+  commit-conflict escalation), or replaced by a compaction with no saved copy to read.
+- `htcondordb_job_metrics_unsampled_unknown_total` counts compactions where the amount is
+  unknown: the daemon was down across the compaction, and the schedd kept no saved copy.
+
+Both also appear as `UnsampledBytes` and `UnsampledUnknown` in each source's `Metrics` status,
+and each event is logged at WARN.
