@@ -20,6 +20,7 @@ const (
 	ownerReplication   = "replication"    // cedarSyncManager: every HTCONDORDB_REPLICATE_<NAME>_TARGET
 	ownerHistoryImport = "history-import" // importerManager: every managed HTCONDORDB_HISTORY_IMPORT job's TABLE
 	ownerFederation    = "federation"     // federationManager: the federated tables and federation_sources
+	ownerAudit         = "audit"          // auditManager: audit and audit_sources
 )
 
 // unionTables is a ∪ b, case-insensitively (the registry folds table names).

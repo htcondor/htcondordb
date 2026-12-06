@@ -538,6 +538,20 @@ func run() error {
 		}
 	})
 
+	// Audit collector (auditsync): follow daemons' audit journals over AUDIT_READ into the audit
+	// and audit_sources tables. Reapplied on reconfigure. Off unless HTCONDORDB_AUDIT_COLLECT.
+	auditMgr := newAuditManager(ctx, svc.Catalog(), svc.Owners(), d.Slog())
+	// An in-process writer like fedMgr: stop-and-wait before svc.Close munmaps.
+	defer auditMgr.Stop()
+	if aerr := auditMgr.apply(cfg); aerr != nil {
+		return aerr
+	}
+	d.OnReconfig(func(newCfg *config.Config) {
+		if aerr := ownerRetry.run("audit collector", newCfg, auditMgr.apply); aerr != nil {
+			log.Error(logging.DestinationGeneral, "reconfigure: audit collector not reapplied", "err", aerr.Error())
+		}
+	})
+
 	// History importers (historyimport): pull completed-job history from every schedd of a pool
 	// (remote condor_history) into an archive table, one supervised subprocess per configured job,
 	// running as a service account with pool credentials. Reapplied on reconfigure. Off unless
@@ -685,7 +699,7 @@ func run() error {
 			LastBytes: b.LastBytes, LastDuration: b.LastDuration,
 		}
 	})
-	obs.SetMetrics(metrics.Handler(ctx, svc.Catalog(), syncSources, expMgr.Statuses, impMgr.Statuses, fedMgr.Metrics(), backupMetrics,
+	obs.SetMetrics(metrics.Handler(ctx, svc.Catalog(), syncSources, expMgr.Statuses, impMgr.Statuses, fedMgr.Metrics(), auditMgr.Metrics(), backupMetrics,
 		metrics.NewScheduleCollector(scheduleMetrics(sched))))
 
 	// Everything a client finds this daemon through is published HERE, with every manager

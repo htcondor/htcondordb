@@ -365,3 +365,16 @@ func primaryHost(sinful string) string {
 	}
 	return strings.ToLower(strings.Trim(hostport, "[]"))
 }
+
+// ValidateHost applies the hub's host validation to any source: the host of address's primary
+// address must be host, by name, or an address resolve returns for host. A nil resolve means
+// net.DefaultResolver. It returns a description of the mismatch when the check fails.
+func ValidateHost(ctx context.Context, address, host string, resolve func(context.Context, string) ([]string, error)) (string, bool) {
+	if resolve == nil {
+		resolve = net.DefaultResolver.LookupHost
+	}
+	return hostValid(ctx, spokeInfo{address: address}, scheddInfo{name: host}, resolve)
+}
+
+// PrimaryHost returns the host of a sinful string's (or host:port's) primary address, lowercased.
+func PrimaryHost(sinful string) string { return primaryHost(sinful) }

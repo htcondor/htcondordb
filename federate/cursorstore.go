@@ -80,3 +80,7 @@ func clearCursor(store replicate.CursorStore, mu *sync.Mutex, cur *[]byte) error
 	mu.Unlock()
 	return nil
 }
+
+// NewFileCursorStore returns a cursor store at path that commits durably (see fileCursorStore).
+// Other source types that keep a resume cursor per source (the audit collector) use it too.
+func NewFileCursorStore(path string) replicate.CursorStore { return fileCursorStore{path: path} }

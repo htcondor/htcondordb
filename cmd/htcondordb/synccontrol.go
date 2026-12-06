@@ -267,6 +267,8 @@ func (sc *syncController) describe(table string, owners []string) string {
 			parts = append(parts, fmt.Sprintf("history import (HTCONDORDB_HISTORY_IMPORT jobs: %s)", orUnknown(sc.imp.JobsFor(table))))
 		case ownerFederation:
 			parts = append(parts, "the federation hub (replicated from its spokes; HTCONDORDB_FEDERATE_SCHEDD_CONSTRAINT / HTCONDORDB_FEDERATE_SPOKES)")
+		case ownerAudit:
+			parts = append(parts, "the audit collector (read from daemons' audit journals; HTCONDORDB_AUDIT_COLLECT)")
 		default:
 			parts = append(parts, o)
 		}
@@ -301,6 +303,12 @@ func (sc *syncController) releaseHint(owners []string) string {
 		// hub's cursor has passed. The per-AP removal is retirement.
 		hint = joinSentences(hint, "To remove one access point's rows, use `.retire <schedd>` (its archive rows age out with retention); "+
 			"to stop federating, remove HTCONDORDB_FEDERATE_SCHEDD_CONSTRAINT and HTCONDORDB_FEDERATE_SPOKES and condor_reconfig")
+	}
+	if slices.Contains(owners, ownerAudit) {
+		// A source never resends what the collector's cursor has passed, and an audit trail is not
+		// edited in place: it ages out through retention.
+		hint = joinSentences(hint, "Audit rows age out with retention (HTCONDORDB_AUDIT_MAX_BYTES / HTCONDORDB_AUDIT_MAX_AGE, or `.retention`); "+
+			"to stop collecting, set HTCONDORDB_AUDIT_COLLECT = false and condor_reconfig")
 	}
 	return hint
 }
