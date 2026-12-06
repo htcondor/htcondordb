@@ -797,7 +797,7 @@ daemon restart (and the indexes are rebuilt over the loaded ads on open).
 ### Tables owned by a writer in the daemon
 
 A table that schedd sync, replication or a managed history importer maintains is
-read-only to every session (see [Authorization](authorization.md#tables-owned-by-an-in-process-writer)).
+read-only to every session (see [Authorization](authorization.md#owned-tables)).
 A refused write prints the reason, and — on a DAEMON-authorized session — which
 writer owns the table. `.truncate`, `.rotate` and `.retention` on such a table are
 sent to the owner over `DBSyncControl` automatically: `.truncate history` wipes

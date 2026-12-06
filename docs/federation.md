@@ -21,7 +21,7 @@ A daemon is a hub *or* runs schedd sync, never both: both write `jobs`, `history
 into both is refused, leaving whichever was running alone). A reconfig from one to the other works.
 
 The hub's tables -- each federated table and `federation_sources` -- are
-[owned by the hub](authorization.md#tables-owned-by-an-in-process-writer): clients, DAEMON
+[owned by the hub](authorization.md#owned-tables): clients, DAEMON
 included, may query and watch them but not write, delete or drop them, so no client can plant a
 row under an AP's name or a spoke address for the hub to dial. `.rotate` and `.retention` on the
 hub's archives still work (routed through the daemon); `.truncate` is refused -- use
