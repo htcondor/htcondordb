@@ -403,7 +403,7 @@ func (it SelectItem) Header() string {
 	}
 	if it.Agg != "" {
 		h := it.Agg + "(" + it.Col + ")"
-		if aggTakesParam(it.Agg) {
+		if aggTakesParam(it.Agg) && !isUserAggName(it.Agg) {
 			h = it.Agg + "(" + it.Col + ", " + strconv.FormatFloat(it.AggParam, 'g', -1, 64) + ")"
 		}
 		if it.Agg == aggCountDistinct {
@@ -1435,7 +1435,8 @@ func (p *parser) parseAggCall() (AggCall, error) {
 	// per row: `SUM(RemoteWallClockTime * RequestCpus)`, `SUM(2 * Cpus)`, `SUM(-Cpus)`. It is
 	// captured with the same SQL-to-ClassAd translation as a WHERE clause.
 	argExpr := false
-	takesParam := aggTakesParam(name)
+	// A registered aggregate of the same name takes one argument, as every registered one does.
+	takesParam := aggTakesParam(name) && !isUserAggName(name)
 	if arg != "*" && (!name1 || !argEnd()) {
 		p.pos = argStart
 		lift := []AggCall{}

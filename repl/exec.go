@@ -2320,7 +2320,7 @@ func exprFeatures(st *Statement) []dbrpc.Feature {
 	argExpr, quantile := false, false
 	for _, a := range aggCallOrder(st) {
 		argExpr = argExpr || a.ArgExpr
-		quantile = quantile || isDistributionAgg(a.Func)
+		quantile = quantile || isDistributionAgg(a.Func) && aggFunc(strings.ToUpper(a.Func)) != db.AggUser
 	}
 	// A distribution aggregate rides the expression frames too, so it needs both.
 	if argExpr || quantile {
@@ -2355,15 +2355,15 @@ func (e *Executor) missingExprFeature(st *Statement) (dbrpc.Feature, bool) {
 }
 
 // archiveRefusesFallback reports whether a statement asks what no server before expression
-// aggregates answered over an archive -- an expression argument or a time_bucket over an
-// expression -- so a client-side answer would be a new full fetch of the history rather than the
+// aggregates answered over an archive -- an expression argument, a time_bucket over an expression,
+// or a built-in distribution aggregate -- so a client-side answer would be a new full fetch of the history rather than the
 // projected grouping a computed key and a DISTINCT over one have always had.
 func archiveRefusesFallback(st *Statement) bool {
 	if hasBucketExpr(st) {
 		return true
 	}
 	for _, a := range aggCallOrder(st) {
-		if a.ArgExpr {
+		if a.ArgExpr || aggFunc(strings.ToUpper(a.Func)) >= db.AggMedian && aggFunc(strings.ToUpper(a.Func)) <= db.AggStddev {
 			return true
 		}
 	}
@@ -2704,6 +2704,11 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 		ads = filterAds(it.Filter, ads)
 	}
 	argOf := aggArgEval(it.Arg)
+	// A registered aggregate is reduced by itself, as the server reduces it -- including one
+	// registered under a distribution aggregate's name, which takes precedence over the built-in.
+	if aggFunc(strings.ToUpper(it.Func)) == db.AggUser {
+		return userAggText(it.Func, argOf, ads)
+	}
 	switch strings.ToUpper(it.Func) {
 	case "COUNT":
 		if it.Arg == "*" || it.Arg == "" {
@@ -2767,6 +2772,24 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 		return distributionText(strings.ToUpper(it.Func), it.Param, xs)
 	}
 	return ""
+}
+
+// userAggText reduces the registered aggregate name over ads client-side with the server's own
+// engine, rendering as the server renders. "" when the reduction fails.
+func userAggText(name string, argOf func(*classad.ClassAd) classad.Value, ads []*classad.ClassAd) string {
+	spec := db.AggSpec{Func: db.AggUser, UserFunc: name, Arg: "x"}
+	rows := func(yield func([]classad.Value) bool) {
+		for _, ad := range ads {
+			if !yield([]classad.Value{argOf(ad)}) {
+				return
+			}
+		}
+	}
+	out, err := db.AggregateValues(rows, []string{"x"}, nil, []db.AggSpec{spec}, nil, []int{0}, nil)
+	if err != nil || len(out) != 1 {
+		return ""
+	}
+	return out[0].Values[0]
 }
 
 // isDistributionAgg reports whether fn is MEDIAN, PERCENTILE, their APPROX_ forms or STDDEV.
@@ -2847,6 +2870,11 @@ func parseAsOf(s string) (time.Time, error) {
 
 // aggFunc maps a SQL aggregate name to the dbrpc function code.
 func aggFunc(name string) dbrpc.AggFunc {
+	// A site aggregate registered under a distribution aggregate's name keeps that name: it was
+	// there before the built-in, and a query naming it means it (see db.RegisterAggregate).
+	if isDistributionAgg(name) && isUserAggName(name) {
+		return db.AggUser
+	}
 	switch name {
 	case "SUM":
 		return dbrpc.AggSum

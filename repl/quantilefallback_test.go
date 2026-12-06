@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	"github.com/htcondor/htcondordb/arrowtype"
 )
@@ -125,5 +127,50 @@ func TestQuantileFallbackApprox(t *testing.T) {
 		if b == 0 || a < b*0.99 || a > b*1.01 {
 			t.Errorf("%s: server %v, client %v", q, a, b)
 		}
+	}
+}
+
+// firstValueAgg is a site aggregate whose answer cannot be mistaken for a median: the count of the
+// numbers it saw, negated.
+type firstValueAgg struct{}
+
+func (firstValueAgg) NewAccumulator() db.Accumulator { return &firstValueAcc{} }
+
+type firstValueAcc struct{ n int64 }
+
+func (a *firstValueAcc) Add(v classad.Value) {
+	if v.IsInteger() || v.IsReal() {
+		a.n--
+	}
+}
+func (a *firstValueAcc) Result() classad.Value { return classad.NewIntValue(a.n) }
+func (a *firstValueAcc) Merge(o db.Accumulator) {
+	if b, ok := o.(*firstValueAcc); ok {
+		a.n += b.n
+	}
+}
+
+// TestRegisteredAggregateShadowsBuiltin: a site aggregate registered under a distribution
+// aggregate's name keeps it -- on the server path and on the client-side fallback.
+func TestRegisteredAggregateShadowsBuiltin(t *testing.T) {
+	if err := db.RegisterAggregate("Median", firstValueAgg{}); err != nil {
+		t.Fatal(err)
+	}
+	defer db.UnregisterAggregate("Median")
+	full, old := exprPairExec(t, dbrpc.FeatQuantiles)
+	for name, e := range map[string]*Executor{"server": full, "client fallback": old} {
+		if r := runRows(e, `SELECT median(Memory) AS m FROM jobs`); r != "m => -5" {
+			t.Errorf("%s: %s, want the registered aggregate's -5", name, r)
+		}
+	}
+	// Inside a transaction, too.
+	mustExec(t, full, "BEGIN")
+	if r := runRows(full, `SELECT MEDIAN(Memory) AS m FROM jobs`); r != "m => -5" {
+		t.Errorf("transaction: %s", r)
+	}
+	mustExec(t, full, "ROLLBACK")
+	// PERCENTILE, unregistered, is still the built-in.
+	if r := runRows(full, `SELECT PERCENTILE(Memory, 0) AS p FROM jobs`); r != "p => 512" {
+		t.Errorf("built-in PERCENTILE: %s", r)
 	}
 }

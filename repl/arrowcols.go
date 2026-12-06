@@ -131,8 +131,8 @@ func arrowColumn(it SelectItem, byName map[string]arrowtype.Decision) (arrowtype
 			}
 		}
 		return intColumn("aggregate-count", "a count of rows, which is an integer whatever it counted"), nil
-	case it.Agg == "MEDIAN" || it.Agg == "PERCENTILE" || it.Agg == "APPROX_MEDIAN" ||
-		it.Agg == "APPROX_PERCENTILE" || it.Agg == "STDDEV":
+	case (it.Agg == "MEDIAN" || it.Agg == "PERCENTILE" || it.Agg == "APPROX_MEDIAN" ||
+		it.Agg == "APPROX_PERCENTILE" || it.Agg == "STDDEV") && !isUserAggName(it.Agg):
 		// The attribute summarized is one the reader has to be entitled to, as for SUM.
 		if !it.AggArgExpr {
 			if _, err := sourceColumn(it.Col, byName, strings.ToLower(it.Agg)); err != nil {

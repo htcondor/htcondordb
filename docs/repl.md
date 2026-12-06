@@ -87,8 +87,10 @@ DELETE FROM jobs WHERE JobStatus == 4;
   `p` a number in [0, 1]), `STDDEV(x)` (sample standard deviation), and the bounded-memory
   `APPROX_MEDIAN(x)` / `APPROX_PERCENTILE(x, p)` (within 1% of the same rank, from a sketch).
   Values that are not numbers are skipped. The exact forms keep every number until the end
-  and refuse a query past the server's cap rather than answer from a sample. These names are
-  reserved: a site aggregate cannot be registered under one.
+  and refuse a query past the server's cap rather than answer from a sample. A site aggregate
+  registered under one of these names takes precedence over the built-in, so one installed
+  before these were built in keeps its meaning; the built-in applies where nothing is
+  registered under the name.
 
   An aggregate's argument may be an **expression**, evaluated by the server per row:
   `SUM(RemoteWallClockTime * RequestCpus)`, `COUNT(Memory > 4096 ? 1 : undefined)`. So may
