@@ -409,17 +409,19 @@ func TestDedupTwinAtTheProbePoint(t *testing.T) {
 	cat := openCatalog(t, t.TempDir())
 	t.Cleanup(func() { _ = cat.Close() })
 	hist := hubArchive(t, cat, TableHistory)
-	s := newHistSink(t, hist, "ap1", &replicate.MemCursorStore{}, NewMetrics())
+	store := &replicate.MemCursorStore{}
 	rec := func(n int) *classad.ClassAd { return histAt(t, "ap1", n, 1_700_000_000+int64(n)) }
 
-	apply(t, s, reset(), rec2(upsert("r", rec(1)), "c1"), rec2(upsert("r", rec(2)), "c2"), synced("c2"))
-	s.EndSession()
+	// A first process commits c0, appends 1 and 2, and crashes.
+	s := newHistSink(t, hist, "ap1", store, NewMetrics())
+	apply(t, s, reset(), synced("c0"), rec2(upsert("r", rec(1)), "c1"), rec2(upsert("r", rec(2)), "c2"))
 
-	// The stream is 1, 2, 2', 3; the hub holds 1 and 2. The batch tail is the twin 2'.
-	s.frontier = false // as after a restart: the resume has to probe
+	// The stream is 1, 2, 2', 3. The restarted hub resumes at c0; the batch tail is the twin 2'.
+	s = newHistSink(t, hist, "ap1", store, NewMetrics())
 	s.BeginSession()
 	batchOf(s, rec(1), 3)
-	apply(t, s, upsert("r", rec(1)), upsert("r", rec(2)), upsert("r", rec(2)), upsert("r", rec(3)), synced("c4"))
+	apply(t, s, rec2(upsert("r", rec(1)), "c1"), rec2(upsert("r", rec(2)), "c2"), rec2(upsert("r", rec(2)), "c3"),
+		rec2(upsert("r", rec(3)), "c4"), synced("c4"))
 	s.EndSession()
 
 	if n := countArchive(t, hist, `ClusterId == 2`); n != 2 {

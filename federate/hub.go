@@ -111,6 +111,8 @@ type Hub struct {
 	identities *identityBudget
 	// probes bounds how many archive dedup probes run at once, across every sink (see probeGate).
 	probes *probeGate
+	// loads bounds identity-set loads apart from probes, so no probe waits behind one.
+	loads *probeGate
 }
 
 // source is the hub's state for one schedd.
@@ -184,6 +186,7 @@ func New(cfg Config) (*Hub, error) {
 		resetTimes: map[string]time.Time{},
 		identities: newIdentityBudget(defaultIdentityBudget),
 		probes:     newProbeGate(defaultProbeConcurrency),
+		loads:      newProbeGate(defaultLoadConcurrency),
 	}
 	if h.log == nil {
 		h.log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -578,7 +581,7 @@ func (h *Hub) startRunner(s *source, table string) error {
 	if isArchiveTable(table) {
 		var as *archiveSink
 		if as, err = newArchiveSink(ctx, h.ht.archives[table], table, schedd, store, h.metrics, h.log, onReset, h.identities); err == nil {
-			as.gate = h.probes
+			as.gate, as.loadGate = h.probes, h.loads
 			sink = as
 		}
 	} else {

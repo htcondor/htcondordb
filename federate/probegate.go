@@ -12,8 +12,12 @@ import "context"
 // wait their turn; a user's query should not.
 type probeGate struct{ slots chan struct{} }
 
-// defaultProbeConcurrency is how many probes a hub runs at once.
-const defaultProbeConcurrency = 2
+// defaultProbeConcurrency is how many probes a hub runs at once, and defaultLoadConcurrency how
+// many identity-set loads -- each a scan of one AP's whole archive -- on a gate of their own.
+const (
+	defaultProbeConcurrency = 2
+	defaultLoadConcurrency  = 1
+)
 
 func newProbeGate(n int) *probeGate {
 	if n < 1 {

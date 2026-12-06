@@ -199,13 +199,23 @@ attribute is carried through unchanged and is unique only within its AP.
   resume checks a record by its identity and its timestamp (`EnteredHistoryTime`, `EpochWriteDate`,
   `SampleTime`), not by counting the identity: the copies of an identity before the cursor are not
   re-delivered, so a count would drop a new CHECKPOINT epoch record whose run instance has one
-  before it. Two records with the same identity and timestamp are counted within a batch; with the
-  committed cursor between them the hub cannot tell which one it holds. An AP whose cursor has not
+  before it. Two records with the same identity and the same timestamp ("twins": two COMMON or
+  transfer epoch records of one run instance written in the same second; two `job_metrics`
+  samples from a spoke too old to write `LogOffset` that share a `SampleTime`) are counted: the
+  hub holds the second only if it holds both. The count covers the batch being checked and the
+  last 4,096 records the stream handled in this hub process. It cannot cover a twin handled by an
+  earlier hub process: if the hub stops or crashes with the committed cursor between two twins,
+  the restarted hub finds the first in its archive and drops the second. A record with no
+  timestamp (an epoch record from a spoke too old to write `EpochWriteDate`) is checked by
+  counting its identity, so after a restart any earlier record of the same identity can make the
+  hub drop it. An AP whose cursor has not
   advanced in a day therefore costs the hub hundreds of queries on reconnect instead of hundreds of
   thousands. A stream that reconnects after a session that committed the cursor of everything it
   handled costs none: nothing past that cursor can be in the hub (the first session after a hub
-  restart still probes). Live records are appended without a check. The hub runs at most two
-  dedup probes at a time across all streams, so catch-up waits rather than crowding out queries. A record with no `GlobalJobId` (or, for epochs, no
+  restart still probes; so does every session after one that failed). Live records are appended
+  without a check. The hub runs at most two dedup probes at a time across all streams, and one
+  identity-set load on a separate limit, so catch-up waits rather than crowding out queries and a
+  probe never waits behind a load. A record with no `GlobalJobId` (or, for epochs, no
   `RunInstanceID`; for samples, no `Key`, `RunInstanceID` or `SampleTime`) is appended unchecked
   and counted in `missing_identity_total`.
 - **Bounded replay after a hub restart, no gap after a crash.** Writes are batched into one

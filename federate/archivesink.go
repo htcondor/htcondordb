@@ -129,8 +129,17 @@ type archiveSink struct {
 	committedRecv uint64
 	frontier      bool
 	cleanResumes  int // sessions that resumed with nothing to deduplicate (for tests)
-	// gate is the hub-wide bound on concurrent probes; nil admits every probe (tests).
-	gate *probeGate
+	// gate is the hub-wide bound on concurrent probes, and loadGate the separate one on identity-set
+	// loads, so a point probe never waits behind a scan of a whole AP; nil admits everything (tests).
+	gate     *probeGate
+	loadGate *probeGate
+	// window remembers the twin keys of recently handled records (see twinWindow); batchRecv holds
+	// the arrival number of each buffered record, for it.
+	window    twinWindow
+	batchRecv []uint64
+	buffered  bool // the upsert being applied went to the batch
+	// appendAd appends one record (the archive's AppendDeferred); a seam for failure tests.
+	appendAd func(*classad.ClassAd) error
 	// floor is the oldest floorAttr value the hub holds for this schedd, read when a Reset begins;
 	// floorOK only when the archive is capped and at its cap (see retentionDropped).
 	floor   float64
@@ -166,7 +175,7 @@ func newArchiveSink(ctx context.Context, arch *db.ArchiveTable, table, schedd st
 	s := &archiveSink{arch: arch, table: table, schedd: schedd, store: store, metrics: m, log: log, onReset: onReset,
 		syncData: archiveSync(arch), cur: cur, batchLimit: catchupBatchBytes, budget: budget,
 		identityChunk: identityReserveChunk, ctx: ctx, cancelEvery: dedupCancelEvery,
-		drainAge: catchupDrainAge, now: time.Now}
+		drainAge: catchupDrainAge, now: time.Now, appendAd: arch.AppendDeferred}
 	s.startCatchup() // a sink starts in catch-up, as after BeginSession
 	return s, nil
 }
@@ -221,18 +230,27 @@ const bytesPerIdentity = 80
 func (s *archiveSink) BeginSession() {
 	s.nextCur, s.nextCurRecv, s.failed = nil, s.committedRecv, nil
 	s.startCatchup()
+	// The records past the committed cursor are re-delivered; their twins are counted as they come.
+	s.window.forgetAfter(s.committedRecv)
 	if s.cleanResume() {
 		// Nothing past the committed cursor is in the hub: no record of the resume is held.
 		s.skipAhead, s.pastBoundary = false, true
 		s.cleanResumes++
+		return
 	}
+	// A session that probes has to find the frontier again. The one this process saw is stale:
+	// records handled since -- by a session that failed with appends its cursor does not cover --
+	// lie past the cursor, and a later session that ends short of them, committing a cursor that
+	// covers everything IT handled, must not leave the session after it judged clean.
+	s.frontier = false
 }
 
 // cleanResume reports whether a resume from the committed cursor can re-deliver nothing the hub
 // holds, so its catch-up needs no dedup at all.
 //
 // It can when this process has seen where the hub's copy of the stream ends (frontier) and the
-// committed cursor covers every record it has handled since. A resume delivers exactly the records
+// committed cursor covers every record it has handled since. The frontier must have been seen in
+// an unbroken run of clean sessions: a session that is not clean clears it (BeginSession). A resume delivers exactly the records
 // after the cursor (each catch-up record carries the cursor just past it); this sink is the only
 // writer of its AP's records into its archive; and every record it appended or found held lies at
 // or before the cursor. A record past it is therefore one nobody has appended -- unless an earlier
@@ -283,7 +301,7 @@ func (s *archiveSink) startCatchup() {
 	s.catchup, s.full, s.probes, s.remaining, s.setLoaded = true, false, 0, map[[16]byte]int{}, false
 	s.setGaveUp, s.floorOK = false, false
 	s.skipAhead, s.pastBoundary = true, false
-	s.batch, s.batchBytes, s.batchProbes, s.batchCur = nil, 0, 0, nil
+	s.batch, s.batchBytes, s.batchProbes, s.batchCur, s.batchRecv = nil, 0, 0, nil, nil
 }
 
 // endCatchup drops the catch-up state. Any records still buffered are dropped with it, so every
@@ -294,7 +312,7 @@ func (s *archiveSink) endCatchup() {
 	s.catchup, s.full, s.probes, s.remaining, s.setLoaded = false, false, 0, nil, false
 	s.setGaveUp, s.floorOK = false, false
 	s.skipAhead, s.pastBoundary = false, false
-	s.batch, s.batchBytes, s.batchCur = nil, 0, nil
+	s.batch, s.batchBytes, s.batchCur, s.batchRecv = nil, 0, nil, nil
 }
 
 func (s *archiveSink) Apply(c replicate.Change) error {
@@ -308,6 +326,21 @@ func (s *archiveSink) Apply(c replicate.Change) error {
 }
 
 func (s *archiveSink) apply(c replicate.Change) error {
+	if err := s.applyChange(c); err != nil {
+		return err
+	}
+	// A record handled now (not buffered) joins the twin window; a buffered one joins when its
+	// batch is drained.
+	if c.Kind == replicate.KindUpsert && !s.buffered {
+		if key, _, ok := twinKey(s.table, c.Ad); ok {
+			s.window.add(key, s.recv)
+		}
+	}
+	return nil
+}
+
+func (s *archiveSink) applyChange(c replicate.Change) error {
+	s.buffered = false
 	if c.Kind == replicate.KindUpsert {
 		// Numbered on arrival, and counted as handled at once: a record only buffered so far is
 		// one no committed cursor covers either, which is what cleanResume has to know.
@@ -363,6 +396,7 @@ func (s *archiveSink) apply(c replicate.Change) error {
 			return err
 		}
 		s.frontier = false // until the replay reaches Synced
+		s.window.reset()   // the replay starts the stream over
 		if err := clearCursor(s.store, &s.mu, &s.cur); err != nil {
 			return err
 		}
@@ -448,7 +482,7 @@ func (s *archiveSink) held(c replicate.Change) (held, decided bool, err error) {
 
 // appendRecord appends one record and counts it.
 func (s *archiveSink) appendRecord(ad *classad.ClassAd) error {
-	if err := s.arch.AppendDeferred(ad); err != nil {
+	if err := s.appendAd(ad); err != nil {
 		// A record nested deeper than the archive can hold is refused the same way on every
 		// replay, so failing the session on it would wedge this source at that record. A spoke
 		// on the same storage could not have stored it either; this guards a spoke that can.
@@ -469,6 +503,8 @@ func (s *archiveSink) buffer(c replicate.Change) {
 		s.batchSince = s.now()
 	}
 	s.batch = append(s.batch, c)
+	s.batchRecv = append(s.batchRecv, s.recv)
+	s.buffered = true
 	s.batchBytes += changeOverheadBytes + len(c.Key) + len(c.Cursor) + approxAdBytes(c.Ad)
 }
 
@@ -509,13 +545,19 @@ const changeOverheadBytes = 160
 // new record on them. They are checked for presence instead, by identity and timestamp (see
 // resumeHeld), and the first one the hub does not hold ends the probing for good.
 func (s *archiveSink) drainBatch() error {
-	buf, cur, curRecv := s.batch, s.batchCur, s.batchCurRecv
-	s.batch, s.batchBytes, s.batchCur = nil, 0, nil
+	buf, recvs, cur, curRecv := s.batch, s.batchRecv, s.batchCur, s.batchCurRecv
+	s.batch, s.batchBytes, s.batchCur, s.batchRecv = nil, 0, nil, nil
 	if len(buf) == 0 {
 		return nil
 	}
 	if err := s.drain(buf); err != nil {
 		return err
+	}
+	// Only now: while the batch is probed its own records are counted from the batch.
+	for i, c := range buf {
+		if key, _, ok := twinKey(s.table, c.Ad); ok {
+			s.window.add(key, recvs[i])
+		}
 	}
 	if len(cur) > 0 {
 		s.nextCur, s.nextCurRecv = cur, curRecv
@@ -682,7 +724,9 @@ func (s *archiveSink) holdsAt(kind string, upto []replicate.Change) (bool, error
 	if id.pins(floorAttr(s.table)) {
 		lead = "" // the identity already pins it (job_metrics' SampleTime)
 	}
-	want, d := 0, id.digest()
+	// The probe point's twins: those handled before this batch, and those in it up to the point.
+	key, _, _ := twinKey(s.table, c.Ad)
+	want, d := s.window.count(key), id.digest()
 	for _, o := range upto {
 		if o.Ad == nil {
 			continue
@@ -829,9 +873,10 @@ func (s *archiveSink) loadIdentities() error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-	// The load is the largest scan a sink makes: it takes a probe slot like any other probe.
+	// The load is the largest scan a sink makes, minutes on a big AP. It takes a slot of its own
+	// gate, not a probe slot: a probe -- an EndSession drain's among them -- never waits behind it.
 	asked := time.Now()
-	if err := s.gate.acquire(s.ctx); err != nil {
+	if err := s.loadGate.acquire(s.ctx); err != nil {
 		return err
 	}
 	start := time.Now()
@@ -852,7 +897,7 @@ func (s *archiveSink) loadIdentities() error {
 		}
 		return true
 	}, 0)
-	s.gate.release()
+	s.loadGate.release()
 	s.observeProbe(probeIdentitySet, start.Sub(asked), time.Since(start), &st)
 	if err != nil || gaveUp {
 		// Stopping, or over the budget: put back what the replay had.
