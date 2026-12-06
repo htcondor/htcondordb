@@ -43,7 +43,26 @@ func ArrowDecisions(st *Statement, table []arrowtype.Decision) ([]arrowtype.Deci
 	// distinct value of it -- so a column that is not in this reader's declarations has to
 	// be refused wherever it is named, not only where it would be printed.
 	for _, name := range st.GroupBy {
-		if _, err := sourceColumn(name, byName, "GROUP BY"); err != nil {
+		// A term standing for a time_bucket or a computed item names that item's attribute (a
+		// bucket over one) or nothing this can resolve (an expression, which the server
+		// evaluates under this reader's entitlement).
+		col, check := name, true
+		for _, it := range st.Items {
+			if it.GroupLevel() || !groupItemMatches(it, name) {
+				continue
+			}
+			switch {
+			case it.Bucket && !it.BucketExpr:
+				col = it.Col
+			case it.Bucket || it.Expr != "":
+				check = false
+			}
+			break
+		}
+		if !check {
+			continue
+		}
+		if _, err := sourceColumn(col, byName, "GROUP BY"); err != nil {
 			return nil, err
 		}
 	}
@@ -53,7 +72,9 @@ func ArrowDecisions(st *Statement, table []arrowtype.Decision) ([]arrowtype.Deci
 		}
 	}
 	for _, agg := range st.HavingAggs {
-		if agg.Arg != "" && agg.Arg != "*" {
+		// An argument expression is evaluated by the server, which refuses one reading an
+		// attribute this reader may not see.
+		if agg.Arg != "" && agg.Arg != "*" && !agg.ArgExpr {
 			if _, err := sourceColumn(agg.Arg, byName, "HAVING"); err != nil {
 				return nil, err
 			}
@@ -77,7 +98,7 @@ func ArrowDecisions(st *Statement, table []arrowtype.Decision) ([]arrowtype.Deci
 // ORDER BY key is not a result column, so its type does not matter -- but the attribute it
 // reaches is one the reader has to be entitled to.
 func checkReferenced(it SelectItem, byName map[string]arrowtype.Decision, within string) error {
-	if it.Col == "" || it.Col == "*" || it.Expr != "" || it.Window != "" {
+	if it.Col == "" || it.Col == "*" || it.Expr != "" || it.Window != "" || it.AggArgExpr || it.BucketExpr {
 		// An expression or a window term orders by something computed. Its own column
 		// references go through the executor, which resolves them against this same
 		// session, so there is nothing to check here that would not be checked there.
