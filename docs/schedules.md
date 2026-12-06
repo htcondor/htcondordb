@@ -7,6 +7,7 @@ or a client staying connected.
 ```sql
 CREATE SCHEDULE <name> EVERY '<interval>' AS INSERT INTO <table> SELECT …;
 DROP SCHEDULE <name>;
+ADOPT SCHEDULES;
 ```
 
 In the shell, `.schedules` lists every schedule and its status.
@@ -152,13 +153,32 @@ token, and the daemon also keeps that token outside the catalog, in
 the two match. A `schedule_meta` table a client created before the daemon owned
 the name is therefore not taken as the scheduler's, whatever it holds. The
 daemon writes its copy of the token when the scheduler writes the record, when a
-follower receives the record from its leader, and when
-`HTCONDORDB_RESTORE_FILE` restores a snapshot at start-up. If a table named
-`schedules` that the scheduler did not create already exists and holds rows, the daemon leaves
-it to its users and runs none of its rows; `CREATE` and `DROP SCHEDULE` say so.
-Once that table is dropped or emptied, the next `CREATE` takes the name and
-carries on, with no restart. If another writer in the daemon holds the name,
-schedules stay off until the daemon restarts. Neither stops the daemon.
+follower receives the record from its leader (a follower re-reads
+`schedule_meta` from the leader each time it connects), when
+`HTCONDORDB_RESTORE_FILE` restores a snapshot that holds `schedule_meta` at
+start-up, and on `ADOPT SCHEDULES`.
+
+When the existing `schedules` table holds rows and is not the scheduler's, none
+of its rows run, `CREATE` and `DROP SCHEDULE` say why, and
+`htcondordb_schedule_not_adopted{reason}` is 1 for the reason:
+
+- **`foreign`**: `schedule_meta` has no record of it. The daemon leaves the
+  table to its users. Once it is dropped or emptied, the next `CREATE` takes
+  the name and carries on, with no restart.
+- **`no_token`**: the record has no token (written by v0.33 or v0.34; see
+  [below](#upgrading-from-v033-or-v034)).
+- **`trust_file`**: `schedule_meta.trust` is missing, unreadable or does not hold
+  a token. The reason names the file.
+- **`mismatch`**: the record's token is not the one in `schedule_meta.trust`.
+
+In the last three cases the daemon keeps the table claimed, so no session can
+change its rows. Read them (`SELECT * FROM schedules`); if they are this
+daemon's schedules, `ADOPT SCHEDULES` takes the table as it stands, definitions
+and status, with no restart. It requires ADMINISTRATOR, like `CREATE SCHEDULE`,
+and each row is still checked before it runs.
+
+If another writer in the daemon holds the name, schedules stay off until the
+daemon restarts. None of these stops the daemon.
 
 | Attribute | Meaning |
 |-----------|---------|
@@ -257,6 +277,7 @@ On the daemon's `/metrics` endpoint, one series per schedule, labelled
 | `htcondordb_schedule_covered_through_timestamp_seconds` | `CoveredThrough`; 0 if no run has succeeded. |
 | `htcondordb_schedule_lag_seconds` | Now minus `CoveredThrough`, or minus the creation time if no run has succeeded. |
 | `htcondordb_schedule_retention_exceeded` | 1 if the latest run was refused because its window reaches past the source's retention. |
+| `htcondordb_schedule_not_adopted` | 1 for the reason the existing `schedules` table is not run at all (`foreign`, `no_token`, `trust_file`, `mismatch`; see [Status](#status-the-schedules-table)), 0 for the others. |
 | `htcondordb_schedule_unusable` | Stored schedules that will not run (`Unusable` set), labelled `reason`: `name`, `interval`, `dialect`, `statement` or `mismatch` (the statement's tables are not the ones the row names). Unlabelled by schedule; every reason is reported, 0 when none. |
 
 Alert on `htcondordb_schedule_lag_seconds` exceeding a few intervals. It
@@ -265,17 +286,24 @@ Only the node that runs schedules exports the per-schedule series.
 
 ## Authorization
 
-`CREATE SCHEDULE` and `DROP SCHEDULE` travel over the `DBScheduleControl`
+`CREATE SCHEDULE`, `DROP SCHEDULE` and `ADOPT SCHEDULES` travel over the `DBScheduleControl`
 command, which requires ADMINISTRATOR. DAEMON alone is not enough. Reading the
 `schedules` table follows the ordinary read policy.
 
 ### Upgrading from v0.33 or v0.34
 
-Those releases wrote `schedule_meta` without a token. After the upgrade, a
-`schedules` table that holds rows is no longer adopted: schedules are off,
-and `CREATE`/`DROP SCHEDULE` say the table is not the scheduler's. To bring them
-back, note the definitions (`SELECT Name, EveryText, Statement FROM schedules`),
-drop the `schedules` table, and create them again. Restoring a snapshot with
+Those releases wrote `schedule_meta` without a token, and a record a client
+wrote before the daemon owned the name looks the same. After the upgrade, a
+`schedules` table that holds rows does not run until an administrator adopts
+it: `not_adopted{reason="no_token"}` is 1, and the table stays claimed. Check
+the rows, then run `ADOPT SCHEDULES` once on the leader (or standalone daemon):
+
+```sql
+SELECT Name, EveryText, Target, Statement, CreatedBy FROM schedules;
+ADOPT SCHEDULES;
+```
+
+Followers receive the new record from the leader. Restoring a snapshot with
 `HTCONDORDB_RESTORE_FILE` adopts the snapshot's schedules without this step.
 
 ## HA notes

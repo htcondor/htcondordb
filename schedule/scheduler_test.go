@@ -636,7 +636,7 @@ func (f *fixture) putRow(key string, attrs map[string]any) {
 	}
 	tok := f.sched.cfg.Trust.Token()
 	if tok == "" {
-		tok = "fixture-token"
+		tok = "0123456789abcdef0123456789abcdef"
 		if err := f.sched.cfg.Trust.Set(tok); err != nil {
 			f.t.Fatal(err)
 		}
@@ -1360,6 +1360,7 @@ func TestOwnRecordIsTrustedAcrossRestart(t *testing.T) {
 func TestRestoredRecordIsVouchedFor(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
+	before := MetaRecordText(f.cat) // none: the record below stands for one the restore brought
 	meta, err := f.cat.CreateTable(MetaTable)
 	if err != nil {
 		t.Fatal(err)
@@ -1376,7 +1377,7 @@ func TestRestoredRecordIsVouchedFor(t *testing.T) {
 	if f.sched.Adoptable() == "" {
 		t.Fatal("a record with no token was trusted")
 	}
-	if err := VouchRestored(f.cat, f.sched.cfg.Trust); err != nil {
+	if err := VouchRestored(f.cat, f.sched.cfg.Trust, before); err != nil {
 		t.Fatal(err)
 	}
 	if reason := f.sched.Adoptable(); reason != "" {

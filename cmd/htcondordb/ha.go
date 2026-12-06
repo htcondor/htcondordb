@@ -142,8 +142,10 @@ func (h *haRuntime) startFollower(ctx context.Context, d *daemon.Daemon, cfg *co
 		// schedule_meta before schedules, so a promoted follower never holds schedule rows
 		// without the record that the scheduler created their table.
 		Order: schedule.ReplicationOrder(),
-		// Trust the schedule_meta record the leader sent: only its daemon writes it there.
+		// Trust the schedule_meta record the leader sent: only its daemon writes it there. It is
+		// re-read in every session, so a follower upgraded after the record arrived sees it too.
 		OnUpsert: h.observeReplicated,
+		Replay:   schedule.ReplicationReplay(),
 	})
 	if err != nil {
 		return err

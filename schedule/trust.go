@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db"
@@ -39,6 +40,9 @@ type TrustStore struct {
 	mu     sync.Mutex
 	loaded bool
 	token  string
+	// problem is why the file could not supply a token: missing, unreadable, or not a token.
+	// Empty when it did, or when there is no file.
+	problem string
 }
 
 // NewTrustStore returns a store keeping its token in dir, or in memory when dir is "".
@@ -67,15 +71,42 @@ func (t *TrustStore) loadLocked() {
 		return
 	}
 	b, err := os.ReadFile(t.path)
-	if err == nil {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		t.problem = fmt.Sprintf("%s does not exist", t.path)
+	case err != nil:
+		t.problem = fmt.Sprintf("%s cannot be read: %v", t.path, err)
+	case !validToken(strings.TrimSpace(string(b))):
+		t.problem = fmt.Sprintf("%s does not hold a token (32 hex digits)", t.path)
+	default:
 		t.token = strings.TrimSpace(string(b))
 	}
 }
 
+// Problem is why the store's file supplied no token, or "" when it did (or there is no file).
+func (t *TrustStore) Problem() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.loadLocked()
+	return t.problem
+}
+
+// Path is the store's file, or "" for a store kept in memory.
+func (t *TrustStore) Path() string { return t.path }
+
+// validToken reports whether tok is a token newToken could have made.
+func validToken(tok string) bool {
+	if len(tok) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(tok)
+	return err == nil
+}
+
 // Set makes tok the trusted token, writing it to the file first.
 func (t *TrustStore) Set(tok string) error {
-	if tok == "" {
-		return errors.New("schedule: an empty adoption token cannot be trusted")
+	if !validToken(tok) {
+		return fmt.Errorf("schedule: %q is not an adoption token (32 hex digits)", tok)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -84,15 +115,44 @@ func (t *TrustStore) Set(tok string) error {
 		return nil
 	}
 	if t.path != "" {
-		tmp := t.path + ".tmp"
-		if err := os.WriteFile(tmp, []byte(tok+"\n"), 0o600); err != nil {
-			return fmt.Errorf("writing %s: %w", tmp, err)
-		}
-		if err := os.Rename(tmp, t.path); err != nil {
-			return fmt.Errorf("writing %s: %w", t.path, err)
+		if err := writeDurably(t.path, []byte(tok+"\n")); err != nil {
+			return err
 		}
 	}
-	t.token = tok
+	t.token, t.problem = tok, ""
+	return nil
+}
+
+// writeDurably replaces path with b: written to a temporary file and synced, renamed over path,
+// and the directory synced, so a crash leaves either the old file or the new one.
+func writeDurably(path string, b []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // under the database directory
+	if err != nil {
+		return fmt.Errorf("writing %s: %w", tmp, err)
+	}
+	_, werr := f.Write(b)
+	if werr == nil {
+		werr = f.Sync()
+	}
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("writing %s: %w", tmp, werr)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("writing %s: %w", path, err)
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("syncing %s: %w", filepath.Dir(path), err)
+	}
+	defer func() { _ = d.Close() }()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("syncing %s: %w", filepath.Dir(path), err)
+	}
 	return nil
 }
 
@@ -119,32 +179,35 @@ func (t *TrustStore) ObserveReplicated(table, key string, a *classad.ClassAd) er
 	return t.Set(tok)
 }
 
-// VouchRestored trusts the MetaTable record a restore at start-up brought back: the
-// administrator chose that snapshot. A record from before tokens existed is given one. It does
-// nothing when there is no record.
-func VouchRestored(cat *db.Catalog, t *TrustStore) error {
+// MetaRecordText is the MetaTable record as text, or "" when there is none. Take it before a
+// restore and hand it to VouchRestored after.
+func MetaRecordText(cat *db.Catalog) string {
 	meta, ok := cat.Table(MetaTable)
 	if !ok {
-		return nil
+		return ""
 	}
 	a, ok := meta.LookupClassAd(metaKey)
 	if !ok {
+		return ""
+	}
+	return a.String()
+}
+
+// VouchRestored trusts the MetaTable record a restore at start-up brought back: the
+// administrator chose that snapshot. before is MetaRecordText from just before the restore; a
+// record the restore did not change was not in the snapshot (a restore leaves the tables it does
+// not hold as they were), and is not vouched for. A restored record with no token is given one.
+func VouchRestored(cat *db.Catalog, t *TrustStore, before string) error {
+	after := MetaRecordText(cat)
+	if after == "" || after == before {
 		return nil
 	}
-	tok, _ := a.EvaluateAttrString(AttrToken)
-	if tok == "" {
-		var err error
-		if tok, err = newToken(); err != nil {
-			return err
-		}
-		a.InsertAttrString(AttrToken, tok)
-		tx := meta.Begin()
-		tx.NewClassAd(metaKey, a)
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("recording the restored %s: %w", MetaTable, err)
-		}
+	meta, _ := cat.Table(MetaTable)
+	a, _ := meta.LookupClassAd(metaKey)
+	if tok, _ := a.EvaluateAttrString(AttrToken); validToken(tok) {
+		return t.Set(tok)
 	}
-	return t.Set(tok)
+	return stampMeta(meta, t, time.Now())
 }
 
 func newToken() (string, error) {

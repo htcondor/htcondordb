@@ -393,12 +393,13 @@ func run() error {
 	scheduleTrust := schedule.NewTrustStore(dbDir)
 	ha.scheduleTrust = scheduleTrust
 	if restoreFile := getStr(cfg, "HTCONDORDB_RESTORE_FILE"); restoreFile != "" {
+		metaBefore := schedule.MetaRecordText(svc.Catalog())
 		if restored, rerr := svc.RestoreOnStartup(restoreFile); rerr != nil {
 			return fmt.Errorf("restore-on-startup from %s: %w", restoreFile, rerr)
 		} else if restored {
 			log.Info(logging.DestinationGeneral, "restored database from snapshot", "file", restoreFile)
 			// The administrator chose this snapshot, so its schedules are this daemon's.
-			if verr := schedule.VouchRestored(svc.Catalog(), scheduleTrust); verr != nil {
+			if verr := schedule.VouchRestored(svc.Catalog(), scheduleTrust, metaBefore); verr != nil {
 				log.Warn(logging.DestinationGeneral, "restored schedules are not adopted", "err", verr.Error())
 			}
 		}

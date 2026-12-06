@@ -71,8 +71,15 @@ type ReplicatorConfig struct {
 
 	// OnUpsert, if set, is called after each replicated row is applied, with the row as the
 	// leader sent it. It is how a follower learns that a row came from the leader rather than
-	// from local state (see schedule.TrustStore). An error is logged; replication goes on.
+	// from local state (see schedule.TrustStore). An error is logged at ERROR and replication
+	// goes on; a table in Replay hands its rows over again in the next session.
 	OnUpsert func(table, key string, ad *classad.ClassAd) error
+
+	// Replay lists tables read from the leader from the start in every session, their persisted
+	// cursors ignored: the follower clears its copy and every row passes OnUpsert again. It is
+	// for small tables whose rows OnUpsert must have seen, even when they arrived before the
+	// hook existed (a follower upgraded after the leader).
+	Replay []string
 }
 
 // Replicator streams the leader's per-table commits into the local catalog.
@@ -350,7 +357,11 @@ func (r *Replicator) watchTable(ctx context.Context, client *dbrpc.Client, table
 	if err != nil {
 		return err
 	}
-	events, stop, wireForm, err := watchfeed.Watch(ctx, client, table, r.cursorFor(table))
+	cursor := r.cursorFor(table)
+	if slices.Contains(r.cfg.Replay, table) {
+		cursor = nil
+	}
+	events, stop, wireForm, err := watchfeed.Watch(ctx, client, table, cursor)
 	if err != nil {
 		return err
 	}
@@ -395,7 +406,7 @@ func (r *Replicator) applyEvent(local *db.DB, table string, ev watchfeed.Event) 
 		}
 		if r.cfg.OnUpsert != nil {
 			if err := r.cfg.OnUpsert(table, ev.Key, ev.Ad); err != nil {
-				r.log.Warn("replication: upsert hook failed", "table", table, "key", ev.Key, "err", err.Error())
+				r.log.Error("replication: upsert hook failed", "table", table, "key", ev.Key, "err", err.Error())
 			}
 		}
 	case wkDelete:

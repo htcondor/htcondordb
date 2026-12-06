@@ -1,0 +1,200 @@
+package schedule
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/db"
+
+	"github.com/htcondor/htcondordb/repl"
+)
+
+// putTokenlessMeta writes schedule_meta as v0.33 and v0.34 wrote it: no token.
+func (f *fixture) putTokenlessMeta() {
+	f.t.Helper()
+	meta, err := f.cat.CreateTable(MetaTable)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	m := classad.New()
+	m.InsertAttr(AttrFormat, rowFormat)
+	m.InsertAttrString("Table", repl.ScheduleTable)
+	putTime(m, AttrCreatedAt, time.Unix(1700000000, 0))
+	tx := meta.Begin()
+	tx.NewClassAd(metaKey, m)
+	if err := tx.Commit(); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fixture) putV034Schedule() {
+	f.t.Helper()
+	f.putForeignRow("daily_rollup", map[string]any{AttrFormat: 1, AttrName: "daily_rollup", AttrEvery: 3600,
+		AttrEveryText: "1h", AttrStatement: rollup, AttrTarget: "daily", AttrSource: "jobs", AttrDialect: "classad",
+		AttrCreatedBy: "admin@pool", AttrRuns: 7})
+}
+
+// After an upgrade from v0.33/v0.34 the table is not run, says why and what to do, and ADOPT
+// SCHEDULES takes it with its definitions and status, no restart; a restart keeps it.
+func TestAdoptSchedulesAfterUpgrade(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.putTokenlessMeta()
+	f.putV034Schedule()
+	f.close()
+	f.open()
+	class, reason := f.sched.AdoptionState()
+	if class != NotAdoptedNoToken || !strings.Contains(reason, "ADOPT SCHEDULES") {
+		t.Fatalf("after the upgrade: class %q, reason %q", class, reason)
+	}
+	f.tick(0)
+	if n := f.runs.Load(); n != 0 {
+		t.Fatalf("%d runs before adoption", n)
+	}
+	if _, err := f.create("other", "1h", rollup); err == nil || !strings.Contains(err.Error(), "ADOPT SCHEDULES") {
+		t.Fatalf("CREATE before adoption: %v", err)
+	}
+
+	note, err := f.sched.Adopt("admin@test")
+	if err != nil || !strings.Contains(note, "1 schedule") {
+		t.Fatalf("ADOPT SCHEDULES: %q, %v", note, err)
+	}
+	if s := f.snap("daily_rollup"); s.Runs != 7 || s.Unusable != "" {
+		t.Fatalf("adopted schedule lost its status or is unusable: %+v", s)
+	}
+	f.tick(time.Minute)
+	if n := f.runs.Load(); n != 1 {
+		t.Fatalf("%d runs after adoption, want 1", n)
+	}
+	f.close()
+	f.open()
+	if reason := f.sched.Adoptable(); reason != "" {
+		t.Fatalf("after a restart: %s", reason)
+	}
+}
+
+// ADOPT SCHEDULES is refused on a node that does not run schedules, and says when there is
+// nothing to adopt.
+func TestAdoptSchedulesRefusals(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	if _, err := f.sched.Adopt("a"); err == nil || !strings.Contains(err.Error(), "no schedules table") {
+		t.Fatalf("with no table: %v", err)
+	}
+	f.putTokenlessMeta()
+	f.putV034Schedule()
+	f.active.Store(false)
+	if _, err := f.sched.Adopt("a"); err == nil {
+		t.Fatal("a node that does not run schedules adopted the table")
+	}
+}
+
+// A lost, emptied, damaged or unreadable trust file stops the scheduler's own schedules; the
+// reason names the file and the remedy, and ADOPT SCHEDULES brings them back.
+func TestTrustFileProblems(t *testing.T) {
+	for _, mode := range []string{"empty", "damaged", "unreadable", "deleted"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "unreadable" && os.Geteuid() == 0 {
+				t.Skip("mode 000 does not stop root reading the file")
+			}
+			f := newFixture(t)
+			f.mustCreate("daily_rollup", "1h", rollup)
+			f.close()
+			p := filepath.Join(f.stateDir, trustFile)
+			var err error
+			switch mode {
+			case "empty":
+				err = os.WriteFile(p, nil, 0o600)
+			case "damaged":
+				var b []byte
+				if b, err = os.ReadFile(p); err == nil {
+					err = os.WriteFile(p, b[:10], 0o600)
+				}
+			case "unreadable":
+				err = os.Chmod(p, 0)
+			case "deleted":
+				err = os.Remove(p)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(p, 0o600) })
+			f.open()
+			class, reason := f.sched.AdoptionState()
+			if class != NotAdoptedTrustFile || !strings.Contains(reason, p) || !strings.Contains(reason, "ADOPT SCHEDULES") {
+				t.Fatalf("class %q, reason %q", class, reason)
+			}
+			_ = os.Chmod(p, 0o600)
+			if _, err := f.sched.Adopt("admin@test"); err != nil {
+				t.Fatal(err)
+			}
+			f.tick(0)
+			if n := f.runs.Load(); n != 1 {
+				t.Fatalf("%d runs after ADOPT SCHEDULES, want 1", n)
+			}
+		})
+	}
+}
+
+// The trust store writes only tokens, and a restart reads back what it wrote.
+func TestTrustStoreRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	ts := NewTrustStore(dir)
+	if err := ts.Set("not-a-token"); err == nil {
+		t.Fatal("a malformed token was accepted")
+	}
+	if p := ts.Problem(); !strings.Contains(p, "does not exist") {
+		t.Fatalf("Problem with no file = %q", p)
+	}
+	tok, err := newToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.Set(tok); err != nil {
+		t.Fatal(err)
+	}
+	again := NewTrustStore(dir)
+	if again.Token() != tok || again.Problem() != "" {
+		t.Fatalf("read back %q (problem %q), want %q", again.Token(), again.Problem(), tok)
+	}
+	if _, err := os.Stat(filepath.Join(dir, trustFile+".tmp")); !os.IsNotExist(err) {
+		t.Fatalf("the temporary file was left behind: %v", err)
+	}
+}
+
+// A restore vouches only for a schedule_meta record it brought back. A snapshot without that
+// table leaves the record that was there before (here, one no daemon wrote) untrusted.
+func TestVouchRestoredIgnoresRecordNotInSnapshot(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.putTokenlessMeta()
+	f.putForeignRow("forged", map[string]any{AttrFormat: 1, AttrName: "forged", AttrEvery: 3600,
+		AttrStatement: rollup, AttrTarget: "daily", AttrSource: "jobs", AttrDialect: "classad"})
+	other, err := db.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	if _, err := other.CreateTable("jobs"); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := other.Snapshot(&buf); err != nil {
+		t.Fatal(err)
+	}
+	before := MetaRecordText(f.cat)
+	if err := f.cat.Restore(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := VouchRestored(f.cat, f.sched.cfg.Trust, before); err != nil {
+		t.Fatal(err)
+	}
+	if reason := f.sched.Adoptable(); reason == "" {
+		t.Fatal("a schedule_meta record the snapshot did not hold was vouched for")
+	}
+}

@@ -627,7 +627,7 @@ func (e *Executor) Exec(st *Statement) (*Result, error) {
 		return e.execRollback()
 	case StmtExplain:
 		return e.execExplain(st)
-	case StmtCreateSchedule, StmtDropSchedule:
+	case StmtCreateSchedule, StmtDropSchedule, StmtAdoptSchedules:
 		return e.execSchedule(st)
 	default:
 		return nil, fmt.Errorf("unknown statement kind")

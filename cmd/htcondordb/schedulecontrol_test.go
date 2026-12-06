@@ -420,7 +420,7 @@ func TestScheduleMetricsCountUnusableRows(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cat.Close() })
 	trust := schedule.NewTrustStore(t.TempDir())
-	if err := trust.Set("test-token"); err != nil {
+	if err := trust.Set("fedcba9876543210fedcba9876543210"); err != nil {
 		t.Fatal(err)
 	}
 	sched := schedule.New(schedule.Config{Catalog: cat, Trust: trust,
@@ -448,7 +448,7 @@ func TestScheduleMetricsCountUnusableRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := classad.New()
-	rec.InsertAttrString(schedule.AttrToken, "test-token")
+	rec.InsertAttrString(schedule.AttrToken, "fedcba9876543210fedcba9876543210")
 	tx := meta.Begin()
 	tx.NewClassAd("schedules", rec)
 	if err := tx.Commit(); err != nil {
@@ -462,5 +462,66 @@ func TestScheduleMetricsCountUnusableRows(t *testing.T) {
 		if _, ok := got[class]; !ok {
 			t.Errorf("class %s is not reported", class)
 		}
+	}
+}
+
+// After an upgrade from v0.33/v0.34 the schedules table is held, not run: claimed so no session
+// can change it, and reported on /metrics. ADOPT SCHEDULES over the control command takes it.
+func TestUpgradedSchedulesAreHeldAndAdoptable(t *testing.T) {
+	cat, err := db.OpenCatalog("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	tbl, err := cat.CreateTable(repl.ScheduleTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := classad.New()
+	a.InsertAttr(schedule.AttrFormat, 1)
+	a.InsertAttrString(schedule.AttrName, "daily")
+	a.InsertAttr(schedule.AttrEvery, 3600)
+	a.InsertAttrString(schedule.AttrStatement, "INSERT INTO d SELECT Owner, COUNT(*) AS n FROM jobs GROUP BY Owner")
+	tx := tbl.Begin()
+	tx.NewClassAd("daily", a)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := cat.CreateTable(schedule.MetaTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := classad.New()
+	m.InsertAttr(schedule.AttrFormat, 1)
+	m.InsertAttrString("Table", repl.ScheduleTable)
+	tx = meta.Begin()
+	tx.NewClassAd("schedules", m)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	owners := server.NewTableOwners()
+	sched := schedule.New(schedule.Config{Catalog: cat, Trust: schedule.NewTrustStore(t.TempDir()),
+		Claim: func() error { return claimScheduleTable(owners) },
+		Run:   func(context.Context, schedule.Definition, *repl.Statement) (int, error) { return 0, nil }})
+	t.Cleanup(sched.Close)
+	adoptSchedules(sched, owners)
+	if owners.Writable(repl.ScheduleTable, "") {
+		t.Error("the held schedules table is writable by sessions")
+	}
+	st := scheduleMetrics(sched)()
+	if st.NotAdopted[schedule.NotAdoptedNoToken] != 1 {
+		t.Errorf("not_adopted = %v, want no_token=1", st.NotAdopted)
+	}
+
+	sc := &scheduleController{sched: sched}
+	req := classad.New()
+	req.InsertAttrString("Action", "adopt")
+	resp := sc.handle(req, scIdentity)
+	if ok, _ := resp.EvaluateAttrBool("Ok"); !ok {
+		msg, _ := resp.EvaluateAttrString("Error")
+		t.Fatalf("adopt: %s", msg)
+	}
+	if got := scheduleMetrics(sched)(); got.NotAdopted[schedule.NotAdoptedNoToken] != 0 || len(got.Schedules) != 1 {
+		t.Fatalf("after adopt: not_adopted=%v schedules=%d", got.NotAdopted, len(got.Schedules))
 	}
 }

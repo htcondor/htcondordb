@@ -42,13 +42,16 @@ func claimScheduleMeta(owners *server.TableOwners) error {
 
 // adoptSchedules takes the schedules table for sched. Neither way it can fail stops the daemon:
 //
-//   - A pre-existing table of that name that the scheduler did not create and that holds rows
-//     is left to its users, unclaimed; CREATE/DROP SCHEDULE say so, and claim it once it has
-//     been dropped or emptied (see Scheduler.Adoptable).
+//   - A pre-existing table of that name that the scheduler did not create and that holds rows,
+//     with no schedule_meta record of it, is left to its users, unclaimed; CREATE/DROP SCHEDULE
+//     say so, and claim it once it has been dropped or emptied (see Scheduler.Adoptable).
+//   - A table schedule_meta records but the daemon does not trust (written by v0.33/v0.34, or a
+//     trust file lost) is claimed and not run: no session can change its rows while an
+//     administrator decides whether to ADOPT SCHEDULES.
 //   - Another writer in this daemon holding the name disables schedules until a restart.
 func adoptSchedules(sched *schedule.Scheduler, owners *server.TableOwners) {
 	claim := claimScheduleTable
-	if sched.Adoptable() != "" {
+	if sched.Adoptable() != "" && !sched.HasMetaRecord() {
 		claim = claimScheduleMeta
 	}
 	if err := claim(owners); err != nil {
@@ -115,6 +118,7 @@ func (h *haRuntime) restrictSchedules(sched *schedule.Scheduler) {
 //
 //	Action = "create"   Name, Every (the interval as written, e.g. "1d"), Statement, Dialect
 //	Action = "drop"     Name
+//	Action = "adopt"    (take an existing schedules table as the scheduler's; see Scheduler.Adopt)
 //
 // Response: Ok (bool); on failure Error (string); on success Note (string).
 //
@@ -138,8 +142,10 @@ func (sc *scheduleController) handle(reqAd *classad.ClassAd, who string) *classa
 		note, err = sc.sched.Create(req, who)
 	case "drop":
 		note, err = sc.sched.Drop(name)
+	case "adopt":
+		note, err = sc.sched.Adopt(who)
 	default:
-		err = fmt.Errorf("unknown schedule action %q (want create or drop)", action)
+		err = fmt.Errorf("unknown schedule action %q (want create, drop or adopt)", action)
 	}
 	if err != nil {
 		return fail(resp, err.Error())
@@ -174,6 +180,13 @@ func scheduleMetrics(sched *schedule.Scheduler) func() metrics.ScheduleStats {
 			out.Unusable = map[string]int{}
 			for _, class := range schedule.UnusableClasses() {
 				out.Unusable[class] = 0
+			}
+			out.NotAdopted = map[string]int{}
+			for _, class := range schedule.NotAdoptedClasses() {
+				out.NotAdopted[class] = 0
+			}
+			if class, _ := sched.AdoptionState(); class != "" {
+				out.NotAdopted[class] = 1
 			}
 		}
 		for _, s := range snaps {
