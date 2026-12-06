@@ -1,6 +1,7 @@
 package schedule
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"testing"
@@ -8,6 +9,9 @@ import (
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db"
+	"github.com/PelicanPlatform/classad/dbrpc"
+
+	"github.com/htcondor/htcondordb/repl"
 )
 
 // serverGate holds the server-side reduce of a real run: scheduleTestHold(x) blocks its first
@@ -89,4 +93,31 @@ func TestCancelledRunHoldsTargetUntilServerFinishes(t *testing.T) {
 		t.Fatalf("the cancelled run's server-side write: %d rows, want 2 (it is not stoppable)", n)
 	}
 	f.mustCreate("again", "1h", stmt)
+}
+
+// The runner refuses anything but INSERT ... SELECT on its own, whatever it is handed.
+func TestLoopbackRunnerRunsOnlyInsertSelect(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	run := LoopbackRunner(dbrpc.NewServerCatalog(f.cat), dbrpc.ServeOptions{})
+	before := f.rowCount("jobs")
+	for _, text := range []string{`DELETE FROM jobs`, `UPDATE jobs SET Owner = "x"`,
+		`INSERT INTO daily (Day, Owner) VALUES (9, 'z')`} {
+		st, err := repl.Parse(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := run(context.Background(), Definition{Name: "x", Dialect: "classad"}, st); err == nil {
+			t.Errorf("the runner executed %q", text)
+		}
+	}
+	if got := f.rowCount("jobs"); got != before {
+		t.Fatalf("jobs went from %d to %d rows", before, got)
+	}
+	if got := f.rowCount("daily"); got != 0 {
+		t.Fatalf("daily has %d rows", got)
+	}
+	if _, err := run(context.Background(), Definition{Name: "x"}, nil); err == nil {
+		t.Error("the runner accepted a nil statement")
+	}
 }

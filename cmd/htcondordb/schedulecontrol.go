@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/dbrpc"
 	"github.com/htcondor/cedar/message"
 	cedarserver "github.com/htcondor/cedar/server"
 
@@ -51,8 +52,7 @@ func adoptSchedules(sched *schedule.Scheduler, owners *server.TableOwners) {
 // requests. The owner gate applies, so a schedule cannot write a table an in-process writer
 // maintains.
 func newScheduler(svc *server.Service, active func() bool, log *slog.Logger) *schedule.Scheduler {
-	opts := svc.ServeOptions(server.LevelWrite, "")
-	opts.IncludePrivate = false
+	opts := scheduleServeOptions(svc)
 	return schedule.New(schedule.Config{
 		Catalog: svc.Catalog(),
 		Owned:   svc.Owners().Owned,
@@ -61,6 +61,14 @@ func newScheduler(svc *server.Service, active func() bool, log *slog.Logger) *sc
 		Active:  active,
 		Logger:  log,
 	})
+}
+
+// scheduleServeOptions is the authority every run is served with: WRITE, with no private
+// attributes and none of the ADMINISTRATOR or DAEMON surface, and the owner gate.
+func scheduleServeOptions(svc *server.Service) dbrpc.ServeOptions {
+	opts := svc.ServeOptions(server.LevelWrite, "")
+	opts.IncludePrivate = false
+	return opts
 }
 
 // runsSchedules reports whether this node runs schedules: always in standalone, on the leader in

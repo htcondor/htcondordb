@@ -380,3 +380,28 @@ func TestScheduleTableConflictDisablesSchedules(t *testing.T) {
 		}
 	})
 }
+
+// Runs are served at WRITE: an INSERT ... SELECT needs no more, and a schedule must not carry
+// the ADMINISTRATOR or DAEMON surface or see private attributes.
+func TestSchedulesRunAtWriteLevel(t *testing.T) {
+	svc, err := server.New(server.Config{Dir: t.TempDir(), Authorize: func(string, string, string) bool { return true }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	opts := scheduleServeOptions(svc)
+	if opts.Privileged || opts.Administrator || opts.IncludePrivate || opts.ReadOnly {
+		t.Fatalf("runs are served with %+v; want WRITE: not privileged, not administrator, no private "+
+			"attributes, writable", opts)
+	}
+	if opts.TableWritable == nil || !opts.TableWritable("daily") {
+		t.Fatal("runs are not served with the owner gate")
+	}
+	owners := svc.Owners()
+	if err := owners.Claim("test", []string{"mirror"}); err != nil {
+		t.Fatal(err)
+	}
+	if opts.TableWritable("mirror") {
+		t.Fatal("a run could write a table an in-process writer owns")
+	}
+}
