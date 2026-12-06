@@ -8,7 +8,7 @@ require (
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/grafana/grafana-plugin-sdk-go v0.303.0
 	github.com/htcondor/cedar v0.7.20
-	github.com/htcondor/golang-htcondor v0.29.2-0.20261206011846-11621bfc81f6
+	github.com/htcondor/golang-htcondor v0.29.2-0.20261206013224-a1ed8cc7d3c3
 	github.com/htcondor/htcondordb v0.0.0
 )
 

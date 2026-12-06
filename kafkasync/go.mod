@@ -13,7 +13,7 @@ require (
 	github.com/PelicanPlatform/classad/db v0.49.0
 	github.com/PelicanPlatform/classad/dbrpc v0.49.0
 	github.com/htcondor/cedar v0.7.20
-	github.com/htcondor/golang-htcondor v0.29.2-0.20261206011846-11621bfc81f6
+	github.com/htcondor/golang-htcondor v0.29.2-0.20261206013224-a1ed8cc7d3c3
 	github.com/twmb/franz-go v1.22.3
 	github.com/twmb/franz-go/pkg/kadm v1.20.0
 )
