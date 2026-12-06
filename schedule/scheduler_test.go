@@ -607,8 +607,17 @@ func TestSkipDefersOneIntervalFromNow(t *testing.T) {
 	}
 }
 
-// putRow writes a schedules row directly, as replication, a restore or another build could.
+// putRow writes a row into the scheduler's own schedules table (marker included), as
+// replication, a restore or another build could.
 func (f *fixture) putRow(key string, attrs map[string]any) {
+	f.t.Helper()
+	f.putForeignRow(markerKey, map[string]any{AttrFormat: 1})
+	f.putForeignRow(key, attrs)
+}
+
+// putForeignRow writes a row into a table named schedules without the scheduler's marker, as a
+// client that created that table for itself would.
+func (f *fixture) putForeignRow(key string, attrs map[string]any) {
 	f.t.Helper()
 	tbl, err := f.cat.CreateTable(repl.ScheduleTable)
 	if err != nil {
@@ -684,7 +693,7 @@ func TestStoredRowIsRecheckedBeforeRunning(t *testing.T) {
 func TestForeignSchedulesTableIsNotAdopted(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	f.putRow("mine", map[string]any{AttrName: "mine", AttrEvery: 3600, AttrStatement: rollup,
+	f.putForeignRow("mine", map[string]any{AttrName: "mine", AttrEvery: 3600, AttrStatement: rollup,
 		AttrTarget: "daily", AttrSource: "jobs"})
 	f.tick(0)
 	if n := f.runs.Load(); n != 0 {
@@ -1104,5 +1113,46 @@ func TestCrashDuringRunBacksOff(t *testing.T) {
 	// A finished run ends the streak.
 	if s := f.snap("poison"); s.Crashes != 0 || s.LastError != "" {
 		t.Fatalf("after a finished run: %+v", s.Status)
+	}
+}
+
+// Only a table the scheduler created is adopted. Rows that carry every attribute the scheduler
+// writes, ScheduleFormat and a CreatedBy included, are not run from a table it did not create.
+func TestForgedRowsAreNotAdopted(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.putForeignRow("forged", map[string]any{AttrFormat: 1, AttrName: "forged", AttrEvery: 3600,
+		AttrStatement: rollup, AttrTarget: "daily", AttrSource: "jobs", AttrCreatedBy: "admin@pool"})
+	if f.sched.Adoptable() == "" {
+		t.Fatal("a table the scheduler did not create was adoptable")
+	}
+	f.tick(0)
+	if n := f.runs.Load(); n != 0 {
+		t.Fatalf("a forged row ran (%d runs)", n)
+	}
+}
+
+// A foreign schedules table blocks schedules only while it is there: once it is dropped, CREATE
+// claims the name and goes ahead, with no restart.
+func TestForeignTableIsRecheckedAtCreate(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	var claims atomic.Int32
+	f.sched.cfg.Claim = func() error { claims.Add(1); return nil }
+	f.putForeignRow("theirs", map[string]any{"Meeting": "standup"})
+	_, err := f.create("daily_rollup", "1h", rollup)
+	if err == nil || !strings.Contains(err.Error(), "drop or rename") {
+		t.Fatalf("CREATE with a foreign table: %v", err)
+	}
+	if err := f.cat.DropTable(repl.ScheduleTable); err != nil {
+		t.Fatal(err)
+	}
+	f.mustCreate("daily_rollup", "1h", rollup)
+	if claims.Load() != 1 {
+		t.Fatalf("the freed table was claimed %d times, want 1", claims.Load())
+	}
+	f.tick(0)
+	if f.runs.Load() != 1 {
+		t.Fatal("the schedule created after the foreign table went did not run")
 	}
 }

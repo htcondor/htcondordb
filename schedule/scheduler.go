@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db"
 
 	"github.com/htcondor/htcondordb/repl"
@@ -37,6 +38,9 @@ type Config struct {
 	Now func() time.Time
 	// Logger receives one line per run. Nil discards.
 	Logger *slog.Logger
+	// Claim takes ownership of the schedules table, when a table that was not adoptable at
+	// start-up has since been dropped or emptied. Nil: nothing to claim.
+	Claim func() error
 }
 
 // Scheduler keeps the schedules and starts their runs.
@@ -75,6 +79,9 @@ type Scheduler struct {
 	// disabled, when set, is why this daemon runs no schedules at all: the table named
 	// schedules is not one this scheduler wrote, or another writer holds it.
 	disabled string
+	// foreign, when set, is why the existing schedules table is not the scheduler's (see
+	// Adoptable). Unlike disabled it is looked at again by CREATE and DROP.
+	foreign string
 	// closed is set by Close; after it nothing starts and nothing is written.
 	closed bool
 	// busy counts the runs executing per target (by Key), whatever entry started them.
@@ -136,25 +143,27 @@ func (s *Scheduler) Disable(reason string) {
 	s.log.Warn("schedules are disabled", "reason", reason)
 }
 
+// markerKey is the system-keyed row the scheduler writes into the schedules table when it creates
+// (or adopts an empty) one. System keys are hidden from every client read, so the marker is not
+// something a reader sees in SELECT * FROM schedules; Watch carries it, so a follower has it.
+var markerKey = db.SystemKey("htcondordb-schedules")
+
 // Adoptable reports why the existing table named schedules is not one this scheduler may take
-// over, or "" when it may: the table does not exist, or every row in it carries AttrFormat.
-// A table someone created for their own rows is left to them.
+// over, or "" when it may: the table does not exist, carries the scheduler's marker, or holds no
+// rows. A table someone else created and filled is left to them -- its rows are not run, whatever
+// attributes they carry.
 func (s *Scheduler) Adoptable() string {
 	tbl, ok := s.cfg.Catalog.Table(repl.ScheduleTable)
 	if !ok {
 		return ""
 	}
+	if _, ok := tbl.LookupClassAd(markerKey); ok {
+		return ""
+	}
 	for _, key := range tbl.Keys() {
-		if db.IsSystemKey(key) {
-			continue
-		}
-		a, ok := tbl.LookupClassAd(key)
-		if !ok {
-			continue
-		}
-		if _, ok := a.EvaluateAttrInt(AttrFormat); !ok {
-			return fmt.Sprintf("a table named %s already exists and holds rows this scheduler did not write "+
-				"(row %q has no %s); rename or drop that table to use schedules", repl.ScheduleTable, key, AttrFormat)
+		if !db.IsSystemKey(key) {
+			return fmt.Sprintf("a table named %s already exists and holds rows this scheduler did not "+
+				"write; drop or rename that table, then retry", repl.ScheduleTable)
 		}
 	}
 	return ""
@@ -171,6 +180,9 @@ func (s *Scheduler) Create(req Request, who string) (string, error) {
 	}
 	s.mu.Lock()
 	err := s.usableLocked()
+	if err == nil {
+		err = s.recheckForeignLocked()
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return "", err
@@ -225,6 +237,9 @@ func (s *Scheduler) Drop(name string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.usableLocked(); err != nil {
+		return "", err
+	}
+	if err := s.recheckForeignLocked(); err != nil {
 		return "", err
 	}
 	e := s.findLocked(name)
@@ -423,6 +438,29 @@ func (s *Scheduler) usableLocked() error {
 	return nil
 }
 
+// recheckForeignLocked looks again at a schedules table that was not adoptable, from CREATE and
+// DROP: once its owner has dropped or emptied it, the scheduler claims it (Config.Claim) and
+// carries on, with no restart. It returns why schedules still cannot be used.
+func (s *Scheduler) recheckForeignLocked() error {
+	if s.foreign == "" {
+		return nil
+	}
+	if reason := s.Adoptable(); reason != "" {
+		s.foreign = reason
+		return fmt.Errorf("schedules are unavailable: %s", reason)
+	}
+	if s.cfg.Claim != nil {
+		if err := s.cfg.Claim(); err != nil {
+			return fmt.Errorf("schedules are unavailable: claiming the %s table: %w", repl.ScheduleTable, err)
+		}
+	}
+	s.log.Info("the schedules table is free; schedules are enabled")
+	s.foreign = ""
+	s.loaded = false
+	s.loadLocked()
+	return nil
+}
+
 // findLocked returns the entry named name, whatever key its row has.
 func (s *Scheduler) findLocked(name string) *entry {
 	if e, ok := s.entries[Key(name)]; ok {
@@ -454,8 +492,8 @@ func (s *Scheduler) loadLocked() {
 	s.entries = map[string]*entry{}
 	s.loaded = true
 	if reason := s.Adoptable(); reason != "" {
-		s.disabled = reason
-		s.log.Error("schedules are disabled", "reason", reason)
+		s.foreign = reason
+		s.log.Warn("schedules are unavailable until the table is dropped or renamed", "reason", reason)
 		return
 	}
 	tbl, ok := s.cfg.Catalog.Table(repl.ScheduleTable)
@@ -534,12 +572,26 @@ func (s *Scheduler) dueAfterLoad(e *entry) (time.Time, bool) {
 	return due, false
 }
 
-// tableLocked opens the schedule table, creating it on first use.
+// tableLocked opens the schedule table, creating it on first use, and makes sure it carries the
+// marker that says the scheduler owns it. It is only reached once the table was adoptable.
 func (s *Scheduler) tableLocked() (*db.DB, error) {
-	if tbl, ok := s.cfg.Catalog.Table(repl.ScheduleTable); ok {
-		return tbl, nil
+	tbl, ok := s.cfg.Catalog.Table(repl.ScheduleTable)
+	if !ok {
+		var err error
+		if tbl, err = s.cfg.Catalog.CreateTable(repl.ScheduleTable); err != nil {
+			return nil, err
+		}
 	}
-	return s.cfg.Catalog.CreateTable(repl.ScheduleTable)
+	if _, ok := tbl.LookupClassAd(markerKey); !ok {
+		m := classad.New()
+		m.InsertAttr(AttrFormat, rowFormat)
+		tx := tbl.Begin()
+		tx.NewClassAd(markerKey, m)
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("marking the %s table: %w", repl.ScheduleTable, err)
+		}
+	}
+	return tbl, nil
 }
 
 func (s *Scheduler) persistLocked(e *entry) error {

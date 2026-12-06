@@ -30,17 +30,18 @@ func claimScheduleTable(owners *server.TableOwners) error {
 	return owners.Claim(ownerSchedules, []string{repl.ScheduleTable})
 }
 
-// adoptSchedules takes the schedules table for sched, or disables sched -- logged, and reported
-// by CREATE/DROP SCHEDULE -- when it cannot: a pre-existing table of that name holds rows the
-// scheduler did not write (left to its users, unclaimed), or another writer in this daemon holds
-// it. Neither stops the daemon starting.
+// adoptSchedules takes the schedules table for sched. Neither way it can fail stops the daemon:
+//
+//   - A pre-existing table of that name that the scheduler did not create and that holds rows
+//     is left to its users, unclaimed; CREATE/DROP SCHEDULE say so, and claim it once it has
+//     been dropped or emptied (see Scheduler.Adoptable).
+//   - Another writer in this daemon holding the name disables schedules until a restart.
 func adoptSchedules(sched *schedule.Scheduler, owners *server.TableOwners) {
-	if reason := sched.Adoptable(); reason != "" {
-		sched.Disable(reason)
+	if sched.Adoptable() != "" {
 		return
 	}
 	if err := claimScheduleTable(owners); err != nil {
-		sched.Disable(err.Error())
+		sched.Disable(err.Error() + "; schedules stay off until the daemon restarts")
 	}
 }
 
@@ -55,6 +56,7 @@ func newScheduler(svc *server.Service, active func() bool, log *slog.Logger) *sc
 	return schedule.New(schedule.Config{
 		Catalog: svc.Catalog(),
 		Owned:   svc.Owners().Owned,
+		Claim:   func() error { return claimScheduleTable(svc.Owners()) },
 		Run:     schedule.LoopbackRunner(svc.RPC(), opts),
 		Active:  active,
 		Logger:  log,

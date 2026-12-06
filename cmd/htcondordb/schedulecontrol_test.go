@@ -375,7 +375,7 @@ func TestScheduleTableConflictDisablesSchedules(t *testing.T) {
 		if owners.Owned(repl.ScheduleTable) {
 			t.Error("the daemon claimed a table of someone else's rows")
 		}
-		if _, err := sched.Drop("x"); err == nil || !strings.Contains(err.Error(), "disabled") {
+		if _, err := sched.Drop("x"); err == nil || !strings.Contains(err.Error(), "drop or rename") {
 			t.Fatalf("DROP on a foreign table: %v", err)
 		}
 	})

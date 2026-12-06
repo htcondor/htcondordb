@@ -143,10 +143,12 @@ It is readable like any other table, so `.schedules` and `SELECT … FROM
 schedules` need only READ. No session can write it, at any level: it changes
 only through `CREATE`/`DROP SCHEDULE` and the scheduler.
 
-If a table named `schedules` already exists with rows the scheduler did not
-write, the daemon leaves it to its users and disables schedules, logging why;
-`CREATE` and `DROP SCHEDULE` report the same reason. The same happens if
-another writer in the daemon holds the name. Neither stops the daemon.
+The scheduler marks the table it creates. If a table named `schedules` that
+the scheduler did not create already exists and holds rows, the daemon leaves
+it to its users and runs none of its rows; `CREATE` and `DROP SCHEDULE` say so.
+Once that table is dropped or emptied, the next `CREATE` takes the name and
+carries on, with no restart. If another writer in the daemon holds the name,
+schedules stay off until the daemon restarts. Neither stops the daemon.
 
 | Attribute | Meaning |
 |-----------|---------|
@@ -165,7 +167,7 @@ another writer in the daemon holds the name. Neither stops the daemon.
 | `Runs`, `Failures`, `Skips` | Runs started, runs that failed or did not finish, and intervals skipped because a run was still going. Totals since the schedule was created. |
 | `CoveredThrough` | The start of the latest successful run (see below). |
 | `Unusable` | Why the stored row will not be run. Absent on a usable schedule. |
-| `ScheduleFormat` | Marks the row as written by the scheduler. |
+| `ScheduleFormat` | The row format version. |
 
 Times are Unix seconds and are absent until the event first happens.
 
