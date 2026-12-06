@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -184,6 +185,7 @@ func (r *Replicator) session(parent context.Context) error {
 	for _, t := range tables {
 		spawn(t)
 	}
+	r.syncPrimaryKeys(ctx, client, tables)
 
 	ticker := time.NewTicker(r.discoverN)
 	defer ticker.Stop()
@@ -202,7 +204,41 @@ func (r *Replicator) session(parent context.Context) error {
 			for _, t := range more {
 				spawn(t)
 			}
+			r.syncPrimaryKeys(ctx, client, more)
 		}
+	}
+}
+
+// syncPrimaryKeys copies each table's PRIMARY KEY declaration from the leader.
+//
+// The declaration is table metadata, not a row, so the commit stream does not carry it; without
+// this a follower's tables have none, and a promoted follower refuses every INSERT ... SELECT
+// (and every schedule run) with "declares no primary key". It is re-read on every discovery
+// pass, so an ALTER TABLE on the leader reaches the follower within DiscoverInterval.
+//
+// Like the leader's own ALTER, setting it rekeys nothing already stored. A leader too old to
+// answer is logged and skipped: a missing declaration must not stop the rows replicating.
+func (r *Replicator) syncPrimaryKeys(ctx context.Context, client *dbrpc.Client, tables []string) {
+	for _, t := range tables {
+		want, err := client.PrimaryKey(ctx, t)
+		if err != nil {
+			if ctx.Err() == nil {
+				r.log.Debug("replication: leader did not report a primary key", "table", t, "err", err.Error())
+			}
+			continue
+		}
+		local, err := r.cfg.Catalog.CreateTable(t)
+		if err != nil {
+			continue // watchTable reports it
+		}
+		if slices.Equal(local.PrimaryKey(), want) {
+			continue
+		}
+		if err := local.SetPrimaryKey(want); err != nil {
+			r.log.Warn("replication: could not set the primary key", "table", t, "key", want, "err", err.Error())
+			continue
+		}
+		r.log.Info("replication: primary key updated", "table", t, "key", want)
 	}
 }
 

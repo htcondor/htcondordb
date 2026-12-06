@@ -421,6 +421,9 @@ Notes:
     a Prometheus label <x>; metric_<y> becomes a sample of the metric <name>_<y>; a
     column with neither prefix is not exported. Exceeding MAXSERIES is a hard error.
     Query it like a table (SELECT ... FROM <name>); it is read-only.
+  - CREATE SCHEDULE <name> EVERY '<interval>' AS INSERT INTO <t> SELECT ...: the daemon
+    reruns the roll-up every interval (needs ADMINISTRATOR); DROP SCHEDULE <name> stops it.
+    Only INSERT ... SELECT may be scheduled, and one schedule owns its target table.
 
 Meta-commands:
   .help                 show this help
@@ -433,6 +436,7 @@ Meta-commands:
                         SENSITIVE, and anything it cannot lower faithfully is refused
   .output <file>        send query output to a file; .output stdout to restore
   .views                list materialized views
+  .schedules            list scheduled roll-ups and their status (CREATE SCHEDULE)
   .export [view]        Prometheus text exposition for a view (all views if omitted)
   .version              this build: release, revision, and component versions
   .quit                 exit

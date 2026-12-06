@@ -29,6 +29,7 @@ import (
 	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
+	"github.com/dustin/go-humanize"
 	"github.com/htcondor/cedar/addresses"
 	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
@@ -37,7 +38,6 @@ import (
 	"github.com/htcondor/golang-htcondor/config"
 	"github.com/htcondor/golang-htcondor/daemon"
 	"github.com/htcondor/golang-htcondor/logging"
-	"github.com/dustin/go-humanize"
 
 	"github.com/htcondor/htcondordb/command"
 	"github.com/htcondor/htcondordb/dbad"
@@ -321,9 +321,9 @@ func run() error {
 	defer stopTracing()
 
 	svc, err := server.New(server.Config{
-		OnPhase:         boot.record,
-		OnTableOpen:     boot.recordTableOpen,
-		OnSealMigration: boot.recordSealMigration,
+		OnPhase:               boot.record,
+		OnTableOpen:           boot.recordTableOpen,
+		OnSealMigrationResult: boot.recordSealMigration,
 		// The close timer does not exist yet -- it starts when the close does, which is after
 		// Serve returns. The hooks read it through the pointer so Close can report into a timer
 		// created long after the service was built.
@@ -592,6 +592,16 @@ func run() error {
 	// or ADMINISTRATOR.
 	registerUserFuncControl(srv, &userFuncController{mgr: udfMgr})
 
+	// Scheduled roll-ups (CREATE SCHEDULE): the definitions and their status are rows of the
+	// schedules table, which this daemon owns so that the only way to add one is the
+	// ADMINISTRATOR command below. Runs happen only where writes are accepted under the HA mode,
+	// and stop (cancelled, then joined) before svc.Close.
+	sched := newScheduler(svc, ha.runsSchedules, d.Slog())
+	adoptSchedules(sched, svc.Owners())
+	ha.restrictSchedules(sched)
+	defer sched.Close()
+	registerScheduleControl(srv, &scheduleController{sched: sched})
+
 	// Last: the managers refused above because another one still held a table it has now let go.
 	d.OnReconfig(func(newCfg *config.Config) {
 		for name, err := range ownerRetry.flush(newCfg) {
@@ -646,6 +656,8 @@ func run() error {
 	if err := ha.start(ctx, d, cfg, svc, srv, advertisedAddr(d, ln), nodeIdentity(d, ln)); err != nil {
 		return err
 	}
+	// Ticking starts once the HA role is settled.
+	sched.Start(scheduleTick)
 
 	// Prometheus /metrics endpoint (opt-in via HTCONDORDB_METRICS_ADDRESS, e.g.
 	// ":9095"): a plain HTTP listener exposing per-table storage and operational
@@ -673,7 +685,8 @@ func run() error {
 			LastBytes: b.LastBytes, LastDuration: b.LastDuration,
 		}
 	})
-	obs.SetMetrics(metrics.Handler(ctx, svc.Catalog(), syncSources, expMgr.Statuses, impMgr.Statuses, fedMgr.Metrics(), backupMetrics))
+	obs.SetMetrics(metrics.Handler(ctx, svc.Catalog(), syncSources, expMgr.Statuses, impMgr.Statuses, fedMgr.Metrics(), backupMetrics,
+		metrics.NewScheduleCollector(scheduleMetrics(sched))))
 
 	// Everything a client finds this daemon through is published HERE, with every manager
 	// started and the accept loop next: the address file, and the ClassAd the collector hands

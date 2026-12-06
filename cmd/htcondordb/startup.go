@@ -73,9 +73,11 @@ type startupTimer struct {
 	tblSum   time.Duration
 	tblSlow  []phaseTime // the slowestKept slowest, descending
 
-	// One-time seal migrations reported during those same opens; guarded by tblMu for the same reason.
-	migTables   int
-	migSegments int
+	// Seal migrations reported during those same opens; guarded by tblMu for the same reason.
+	// migIncomplete counts the tables whose pass did not finish, which the next start resumes.
+	migTables     int
+	migSegments   int
+	migIncomplete int
 
 	// Progress heartbeat state, guarded by tblMu because it is written from the same concurrent
 	// open callbacks and read by the ticker goroutine.
@@ -823,27 +825,40 @@ func (t *startupTimer) recordTableOpen(kind, name string, d time.Duration) {
 	}
 }
 
-// recordSealMigration notes that one table's open rewrote segments to encrypt private attributes that
-// predate always-on encryption. Safe for concurrent use and on a nil timer, like recordTableOpen.
+// recordSealMigration notes one table's seal migration: the rewrite, on open, of segments holding
+// private attributes in the clear that predate always-on encryption. Safe for concurrent use and on a nil
+// timer, like recordTableOpen.
 //
-// Every migration is logged as it happens, with no threshold: unlike a slow open, this is a one-time
-// event on the first start after the upgrade, and the number of segments is the explanation for a start
-// that will not repeat. A threshold would hide the small cases and leave only the alarming ones, which is
-// backwards -- the point is that the cost is expected.
-func (t *startupTimer) recordSealMigration(table string, segments int) {
-	if t == nil || segments <= 0 {
+// Every migration is logged as it happens, with no threshold: the number of segments is the explanation
+// for a slow start, and the small cases matter as much as the large ones. A pass that did not finish is
+// logged as such, because the next start resumes it and so will be slow too.
+func (t *startupTimer) recordSealMigration(table string, r collections.MigrateSealedResult) {
+	if t == nil || (r.Rewritten <= 0 && r.Complete) {
 		return
 	}
 	t.tblMu.Lock()
-	t.migTables++
-	t.migSegments += segments
+	if r.Rewritten > 0 {
+		t.migTables++
+		t.migSegments += r.Rewritten
+	}
+	if !r.Complete {
+		t.migIncomplete++
+	}
 	log := t.log
 	t.tblMu.Unlock()
 
-	if log != nil {
-		log.Info(logging.DestinationGeneral, "encrypting private attributes written before encryption "+
-			"was always on (one-time, this start only)", "table", table, "segments", segments)
+	if log == nil {
+		return
 	}
+	if r.Complete {
+		log.Info(logging.DestinationGeneral, "encrypted private attributes written before encryption "+
+			"was always on; later starts skip this", "table", table, "segments", r.Rewritten,
+			"examined", r.Examined, "resumed", r.Resumed)
+		return
+	}
+	log.Warn(logging.DestinationGeneral, "encryption of private attributes written before encryption "+
+		"was always on is incomplete; the next start resumes it", "table", table, "segments", r.Rewritten,
+		"examined", r.Examined, "resumed", r.Resumed)
 }
 
 // done logs the whole breakdown, slowest first, with the total. Called once the command socket is
@@ -888,14 +903,19 @@ func (t *startupTimer) done() {
 func (t *startupTimer) logTableOpens() {
 	t.tblMu.Lock()
 	count, sum := t.tblCount, t.tblSum
-	migTables, migSegments := t.migTables, t.migSegments
+	migTables, migSegments, migIncomplete := t.migTables, t.migSegments, t.migIncomplete
 	slow := make([]phaseTime, len(t.tblSlow))
 	copy(slow, t.tblSlow)
 	t.tblMu.Unlock()
-	if migTables > 0 {
-		// Repeated in the summary as well as per table: this is the line that explains the whole start,
-		// and it must be findable next to the timing it accounts for rather than scrolled back to.
-		t.log.Info(logging.DestinationGeneral, "one-time encryption of pre-existing private attributes "+
+	// Repeated in the summary as well as per table: this is the line that explains the whole start,
+	// and it must be findable next to the timing it accounts for rather than scrolled back to.
+	switch {
+	case migIncomplete > 0:
+		t.log.Warn(logging.DestinationGeneral, "encryption of pre-existing private attributes is "+
+			"incomplete; the next start resumes it", "tables", migTables, "segments", migSegments,
+			"incomplete_tables", migIncomplete)
+	case migTables > 0:
+		t.log.Info(logging.DestinationGeneral, "encryption of pre-existing private attributes "+
 			"completed; later starts skip it", "tables", migTables, "segments", migSegments)
 	}
 	if count == 0 {

@@ -81,4 +81,13 @@ const (
 	// DAEMON-level: taking a backup reads every mutable table including private attributes, and
 	// writes a file owned by the daemon's identity.
 	DBBackupControl = Base + 7 // 74007
+
+	// DBScheduleControl creates and drops scheduled roll-ups (CREATE SCHEDULE / DROP SCHEDULE),
+	// via a ClassAd request/response protocol like DBSyncControl.
+	//
+	// ADMINISTRATOR, and not WRITE: a schedule is a standing job the daemon runs with its own
+	// authority on every interval, for as long as it exists. Reading a schedule's definition and
+	// status needs only READ, through the ordinary session, because both are rows of the
+	// daemon-owned schedules table.
+	DBScheduleControl = Base + 8 // 74008
 )
