@@ -129,7 +129,9 @@ func (sc *syncController) resync(target string) error {
 }
 
 // ownedBy returns table's owners, or an error saying the table is not owned (in which case the
-// ordinary admin action applies and this path has nothing to do).
+// ordinary admin action applies and this path has nothing to do). A table owned by identities is
+// refused too: only those identities may remove its data, by running the admin action
+// themselves, and this command acts as the daemon, not as them.
 func (sc *syncController) ownedBy(table, action string) ([]string, error) {
 	if table == "" {
 		return nil, fmt.Errorf("%s requires a table", action)
@@ -137,6 +139,10 @@ func (sc *syncController) ownedBy(table, action string) ([]string, error) {
 	owners := sc.owners.Owners(table)
 	if len(owners) == 0 {
 		return nil, fmt.Errorf("table %q is not owned by a writer in this daemon; %s it directly", table, action)
+	}
+	if slices.Contains(owners, ownerIdentity) {
+		return nil, fmt.Errorf("%s", joinSentences(sc.describe(table, owners)+
+			"; only a client authenticated as one of them may "+action+" it, with the admin action", sc.releaseHint(table, owners)))
 	}
 	return owners, nil
 }
@@ -156,7 +162,7 @@ func (sc *syncController) truncate(ctx context.Context, table string) (string, e
 		return sc.sched.Truncate(tctx, table)
 	}
 	return "", fmt.Errorf("%s", joinSentences(sc.describe(table, owners)+
-		"; truncating it here would leave it permanently missing those records", sc.releaseHint(owners)))
+		"; truncating it here would leave it permanently missing those records", sc.releaseHint(table, owners)))
 }
 
 // joinSentences joins the non-empty sentences, each ending in one period.
@@ -251,7 +257,7 @@ func (sc *syncController) ownerNote(table string) string {
 	if len(owners) == 0 {
 		return fmt.Sprintf("table %q is not owned by a writer in this daemon", table)
 	}
-	return joinSentences(sc.describe(table, owners)+"; clients may read and watch it but not modify it", sc.insteadHint(owners))
+	return joinSentences(sc.describe(table, owners)+"; clients may read and watch it but not modify it", sc.insteadHint(table, owners))
 }
 
 // describe says which writer(s) maintain table.
@@ -267,6 +273,8 @@ func (sc *syncController) describe(table string, owners []string) string {
 			parts = append(parts, fmt.Sprintf("history import (HTCONDORDB_HISTORY_IMPORT jobs: %s)", orUnknown(sc.imp.JobsFor(table))))
 		case ownerFederation:
 			parts = append(parts, "the federation hub (replicated from its spokes; HTCONDORDB_FEDERATE_SCHEDD_CONSTRAINT / HTCONDORDB_FEDERATE_SPOKES)")
+		case ownerIdentity:
+			parts = append(parts, fmt.Sprintf("the identities %s names (%s)", tableOwnerKnob(table), orUnknown(sc.owners.Identities(table))))
 		default:
 			parts = append(parts, o)
 		}
@@ -275,17 +283,23 @@ func (sc *syncController) describe(table string, owners []string) string {
 }
 
 // insteadHint names the operator actions that do work on an owned table.
-func (sc *syncController) insteadHint(owners []string) string {
+func (sc *syncController) insteadHint(table string, owners []string) string {
 	if slices.Contains(owners, ownerScheddSync) {
 		return "Use `.resync <jobs|history|epoch>` to rebuild it from the schedd's files, or `.truncate`/`.rotate`/`.retention` " +
 			"(routed through schedd sync); to write it yourself, use another table."
 	}
-	return joinSentences("`.rotate` and `.retention` still work (routed through the daemon)", sc.releaseHint(owners))
+	if slices.Contains(owners, ownerIdentity) {
+		return joinSentences("Only a client authenticated as one of those identities may modify it", sc.releaseHint(table, owners))
+	}
+	return joinSentences("`.rotate` and `.retention` still work (routed through the daemon)", sc.releaseHint(table, owners))
 }
 
-// releaseHint says how to take a table back from a replication/import owner.
-func (sc *syncController) releaseHint(owners []string) string {
+// releaseHint says how to take a table back from a replication/import/identity owner.
+func (sc *syncController) releaseHint(table string, owners []string) string {
 	var steps []string
+	if slices.Contains(owners, ownerIdentity) {
+		steps = append(steps, "unset "+tableOwnerKnob(table))
+	}
 	if slices.Contains(owners, ownerReplication) {
 		steps = append(steps, "remove its source from HTCONDORDB_REPLICATE_SOURCES (and delete <db dir>/cedarsync/<source>.cursor to replicate it again from the start)")
 	}

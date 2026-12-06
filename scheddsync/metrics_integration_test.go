@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,13 +114,19 @@ func TestJobMetricsIntegration(t *testing.T) {
 	}
 	t.Logf("submitted cluster %s", clusterID)
 
-	// Drive both tailers until the job has left the queue AND a terminal sample has landed.
-	// Polled with a deadline rather than slept-then-asserted, so a slow runner is slow rather
-	// than flaky, and a fast one does not wait.
+	// Drive both tailers until the MIRROR shows the run over: the job's row gone from the queue,
+	// or still there but no longer executing after it has run. That is the event the endpoint is
+	// owed on, and the sampler takes the terminal sample inside the same Poll that applies it --
+	// so once the mirror shows it, the sample is already in the archive or was never taken.
+	//
+	// Ending the wait on that event rather than on the sample keeps two failures apart: HTCondor
+	// not finishing the job within the deadline, and the sampler missing an endpoint it was owed.
+	// Waiting for the sample alone reported both as a missing sample.
+	jobKey := clusterID + ".0"
 	var samples []*classad.ClassAd
+	rowSeen, runEnded := false, false
 	deadline := time.Now().Add(180 * time.Second)
-	sawTerminal := false
-	for time.Now().Before(deadline) && !sawTerminal {
+	for time.Now().Before(deadline) && !runEnded {
 		if perr := js.Poll(ctx); perr != nil {
 			t.Fatalf("job poll: %v", perr)
 		}
@@ -127,31 +134,45 @@ func TestJobMetricsIntegration(t *testing.T) {
 			t.Fatalf("epoch poll: %v", perr)
 		}
 		samples = queryAds(t, metricsArch, "ClusterId == "+clusterID)
-		for _, s := range samples {
-			if v, _ := s.EvaluateAttrString(SampleTriggerAttr); v == "terminal" {
-				sawTerminal = true
-			}
+		if row, ok := jobs.LookupClassAd(jobKey); ok && row != nil {
+			rowSeen = true
+			status, _ := row.EvaluateAttrInt("JobStatus")
+			starts, _ := row.EvaluateAttrInt(numShadowStartsAttr)
+			runEnded = starts > 0 && !isExecuting(status)
+		} else if rowSeen || len(samples) > 0 {
+			runEnded = true // the job ran and has left the queue
 		}
-		if !sawTerminal {
+		if !runEnded {
 			_ = schedd.Reschedule(ctx)
 			time.Sleep(time.Second)
 		}
 	}
-	if len(samples) == 0 {
-		t.Fatal("a real job ran and produced NO resource samples: the usage attributes are not " +
-			"reaching job_queue.log, or the sampler is not seeing them")
-	}
 	var triggers []string
+	sawTerminal := false
 	for _, s := range samples {
 		v, _ := s.EvaluateAttrString(SampleTriggerAttr)
 		triggers = append(triggers, v)
+		sawTerminal = sawTerminal || v == "terminal"
 	}
 	t.Logf("cluster %s produced %d samples: %v", clusterID, len(samples), triggers)
+	if !runEnded {
+		logRunDiagnostics(t, js, jobs, jobKey, len(samples), h.GetLogDir())
+		t.Fatalf("HTCondor did not end job %s's run within the deadline: the mirror never saw it "+
+			"leave the executing states, so the endpoint claim was not tested (triggers so far: %v)",
+			jobKey, triggers)
+	}
+	if len(samples) == 0 {
+		logRunDiagnostics(t, js, jobs, jobKey, len(samples), h.GetLogDir())
+		t.Fatal("a real job ran and produced NO resource samples: the usage attributes are not " +
+			"reaching job_queue.log, or the sampler is not seeing them")
+	}
 
 	// Claim 2. The endpoint, and the numbers on it.
 	if !sawTerminal {
-		t.Fatalf("no terminal sample after the job finished (triggers seen: %v) -- a resource "+
-			"plot would have no run endpoint without reading epoch_history", triggers)
+		logRunDiagnostics(t, js, jobs, jobKey, len(samples), h.GetLogDir())
+		t.Fatalf("the mirror saw job %s's run end but there is no terminal sample (triggers seen: "+
+			"%v) -- a resource plot would have no run endpoint without reading epoch_history",
+			jobKey, triggers)
 	}
 	last := samples[len(samples)-1]
 	if v, _ := last.EvaluateAttrString(SampleTriggerAttr); v != "terminal" {
@@ -231,6 +252,44 @@ func TestJobMetricsIntegration(t *testing.T) {
 	if owner, _ := last.EvaluateAttrString("Owner"); owner == "" {
 		t.Error("terminal sample has no Owner: the row read-back is not picking up context")
 	}
+}
+
+// logRunDiagnostics records what is needed to tell this test's failures apart after the fact:
+// where the mirror thinks the job is, whether the sampler appended samples the query did not
+// return, and what the shadow and schedd were doing at the end.
+func logRunDiagnostics(t *testing.T, js *JobSync, jobs rowReader, jobKey string, queried int, logDir string) {
+	t.Helper()
+	if row, ok := jobs.LookupClassAd(jobKey); ok && row != nil {
+		attr := func(name string) string {
+			if e, has := row.Lookup(name); has && e != nil {
+				return e.String()
+			}
+			return "<unset>"
+		}
+		t.Logf("mirror row %s: JobStatus=%s TerminationPending=%s %s=%s", jobKey,
+			attr("JobStatus"), attr("TerminationPending"), numShadowStartsAttr, attr(numShadowStartsAttr))
+	} else {
+		t.Logf("mirror row %s: absent (the job has left the queue)", jobKey)
+	}
+	st := js.Status()
+	t.Logf("sampler appended %d samples in total; the archive query returned %d (reconciles: %d)",
+		st.Metrics.Appended, queried, st.Reconciles)
+	for _, name := range []string{"ShadowLog", "ScheddLog"} {
+		t.Logf("last lines of %s:\n%s", name, tailLines(filepath.Join(logDir, name), 40))
+	}
+}
+
+// tailLines returns the last n lines of a file, or a note saying why it could not be read.
+func tailLines(path string, n int) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Sprintf("(unreadable: %v)", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
 }
 
 // queryAds runs a constraint against an archive and returns the matches OLDEST-first (archives

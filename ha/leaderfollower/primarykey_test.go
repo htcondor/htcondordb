@@ -23,7 +23,6 @@ func pkIs(cat *db.Catalog, table string, want []string) bool {
 // (or a schedule) into any table, since the server derives each row's key from the declaration.
 func TestReplicatorReplicatesPrimaryKeys(t *testing.T) {
 	lcat := newCat(t)
-	defer func() { _ = lcat.Close() }()
 	daily, _ := lcat.CreateTable("daily")
 	if err := daily.SetPrimaryKey([]string{"Day", "Owner"}); err != nil {
 		t.Fatal(err)
@@ -32,18 +31,7 @@ func TestReplicatorReplicatesPrimaryKeys(t *testing.T) {
 	plain, _ := lcat.CreateTable("plain")
 	commit(t, plain, "p1", "X = 1")
 
-	ls := dbrpc.NewServerCatalog(lcat)
-	defer ls.Close()
-	fcat := newCat(t)
-	defer func() { _ = fcat.Close() }()
-	r, err := NewReplicator(ReplicatorConfig{Catalog: fcat, Dial: pipeDialer(ls),
-		ReconnectMin: 20 * time.Millisecond, DiscoverInterval: 50 * time.Millisecond})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = r.Run(ctx) }()
+	fcat := follow(t, lcat, ReplicatorConfig{}).cat
 
 	waitFor(t, 3*time.Second, func() bool { return has(fcat, "daily", "k1") && has(fcat, "plain", "p1") }, "rows to replicate")
 	waitFor(t, 3*time.Second, func() bool { return pkIs(fcat, "daily", []string{"Day", "Owner"}) },
@@ -65,9 +53,13 @@ func TestReplicatorReplicatesPrimaryKeys(t *testing.T) {
 // Failover for schedules, through the real replicator: a follower that replicated a leader's
 // schedule, once promoted, adopts the schedules table and its run writes the target -- which
 // needs the target's PRIMARY KEY to have replicated.
+//
+// The promotion happens the moment the schedule's row is on the follower, which is the window
+// the replication order closes: schedule_meta, the record that the scheduler created the table,
+// is caught up before the schedules table starts replicating, so a schedules row never reaches
+// the follower without it.
 func TestPromotedFollowerRunsReplicatedSchedule(t *testing.T) {
 	lcat := newCat(t)
-	defer func() { _ = lcat.Close() }()
 	jobs, _ := lcat.CreateTable("jobs")
 	commit(t, jobs, "1.0", "Owner = \"alice\"")
 	commit(t, jobs, "2.0", "Owner = \"bob\"")
@@ -83,24 +75,14 @@ func TestPromotedFollowerRunsReplicatedSchedule(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ls := dbrpc.NewServerCatalog(lcat)
-	defer ls.Close()
-	fcat := newCat(t)
-	defer func() { _ = fcat.Close() }()
-	r, err := NewReplicator(ReplicatorConfig{Catalog: fcat, Dial: pipeDialer(ls),
-		ReconnectMin: 20 * time.Millisecond, DiscoverInterval: 50 * time.Millisecond})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { _ = r.Run(ctx) }()
-	waitFor(t, 3*time.Second, func() bool {
-		return has(fcat, repl.ScheduleTable, "rollup") && has(fcat, "jobs", "2.0") && pkIs(fcat, "daily", []string{"Owner"})
+	f := follow(t, lcat, ReplicatorConfig{Order: schedule.ReplicationOrder()})
+	waitFor(t, 5*time.Second, func() bool {
+		return has(f.cat, repl.ScheduleTable, "rollup") && has(f.cat, "jobs", "2.0") && pkIs(f.cat, "daily", []string{"Owner"})
 	}, "the schedule, its source and its target's key on the follower")
-	cancel() // the leader is gone; this node is promoted
+	f.stop() // the leader is gone; this node is promoted
 
-	promoted := schedule.New(schedule.Config{Catalog: fcat,
-		Run: schedule.LoopbackRunner(dbrpc.NewServerCatalog(fcat), dbrpc.ServeOptions{})})
+	promoted := schedule.New(schedule.Config{Catalog: f.cat,
+		Run: schedule.LoopbackRunner(f.server(), dbrpc.ServeOptions{})})
 	defer promoted.Close()
 	if reason := promoted.Adoptable(); reason != "" {
 		t.Fatalf("the promoted follower does not adopt the replicated table: %s", reason)

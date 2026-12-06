@@ -23,6 +23,7 @@ import (
 	"github.com/htcondor/htcondordb/dbpeer"
 	"github.com/htcondor/htcondordb/ha/consistent"
 	"github.com/htcondor/htcondordb/ha/leaderfollower"
+	"github.com/htcondor/htcondordb/schedule"
 	"github.com/htcondor/htcondordb/server"
 )
 
@@ -134,6 +135,9 @@ func (h *haRuntime) startFollower(ctx context.Context, d *daemon.Daemon, cfg *co
 		Dial:      dial,
 		CursorDir: followerCursorFile(cfg),
 		Logger:    d.Slog(),
+		// schedule_meta before schedules, so a promoted follower never holds schedule rows
+		// without the record that the scheduler created their table.
+		Order: schedule.ReplicationOrder(),
 	})
 	if err != nil {
 		return err
@@ -261,7 +265,9 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 		if err != nil {
 			return err
 		}
-		respAd := coord.HandleControl(reqAd)
+		// A write batch is gated as this client's dbrpc writes are (server.Service.ServeOptionsFor):
+		// an identity-owned table admits it only when the client authenticated as an owner.
+		respAd := coord.HandleControlAs(reqAd, svc.Owners().WriteGate(server.PeerOf(c)))
 		resp := message.NewMessageForStream(c.Stream)
 		if err := resp.PutClassAd(hctx, respAd); err != nil {
 			return err
