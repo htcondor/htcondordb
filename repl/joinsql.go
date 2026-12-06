@@ -17,6 +17,9 @@ package repl
 import (
 	"fmt"
 	"strings"
+
+	"github.com/PelicanPlatform/classad/ast"
+	"github.com/PelicanPlatform/classad/collections/vm"
 )
 
 // JoinKind is the kind of a single JOIN clause.
@@ -464,7 +467,14 @@ func validateAggArgs(st *Statement) error {
 	}
 	for _, a := range aggCallOrder(st) {
 		if a.ArgExpr {
-			continue // an expression; the server evaluates it over the one table
+			// An expression is evaluated over the one table, where `alias.Attr` names no
+			// table: the same mistake as a dotted argument, refused the same way.
+			if ref := qualifiedSelectIn(a.Arg); ref != "" {
+				return fmt.Errorf("%s(%s) is only meaningful in a join, where an attribute has "+
+					"to say which table it comes from; over one table an aggregate takes a bare "+
+					"attribute name (%s; for a nested ad's attribute use Ad[\"Attr\"])", a.Func, a.Arg, ref)
+			}
+			continue
 		}
 		if strings.Contains(a.Arg, ".") {
 			return fmt.Errorf("%s(%s) is only meaningful in a join, where an attribute has "+
@@ -472,5 +482,36 @@ func validateAggArgs(st *Statement) error {
 				"attribute name", a.Func, a.Arg)
 		}
 	}
+	for _, it := range st.Items {
+		if it.Bucket && it.BucketExpr {
+			if ref := qualifiedSelectIn(it.Col); ref != "" {
+				return fmt.Errorf("time_bucket(%s) is only meaningful in a join, where an attribute "+
+					"has to say which table it comes from (%s; for a nested ad's attribute use Ad[\"Attr\"])", it.Col, ref)
+			}
+		}
+	}
 	return nil
+}
+
+// qualifiedSelectIn returns the first `name.Attr` select over a bare attribute reference in src --
+// a table-qualified name, outside a join -- or "".
+func qualifiedSelectIn(src string) string {
+	q, err := vm.Parse(src)
+	if err != nil {
+		return ""
+	}
+	found := ""
+	walkAST(q.Expr(), func(n ast.Expr) bool {
+		if found != "" {
+			return false
+		}
+		if se, ok := n.(*ast.SelectExpr); ok {
+			if ar, isRef := unwrapParens(se.Record).(*ast.AttributeReference); isRef && ar.Scope == ast.NoScope {
+				found = ar.Name + "." + se.Attr
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }

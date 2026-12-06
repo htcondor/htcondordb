@@ -76,7 +76,8 @@ func TestExplainComputedGroupKey(t *testing.T) {
 		plan := explainText(t, e, "EXPLAIN "+sql)
 		mustContain(t, plan, "path: server-side grouping on a computed key")
 		out := explainText(t, e, "EXPLAIN ANALYZE "+sql)
-		if strings.Contains(out, "rows: fetched=") {
+		mustContain(t, out, "(server-side aggregate: only the result crosses the wire")
+		if strings.Contains(out, "rows: fetched=") || strings.Contains(out, "ran: client-side") {
 			t.Errorf("%s: ANALYZE reports fetched rows for a server-side grouping:\n%s", sql, out)
 		}
 	}
@@ -92,6 +93,7 @@ func TestExplainComputedGroupKeyArchive(t *testing.T) {
 	plan := explainText(t, e, "EXPLAIN SELECT DISTINCT JobStatus + 1 FROM history")
 	mustContain(t, plan, "path: server-side grouping on a computed key")
 	out := explainText(t, e, "EXPLAIN ANALYZE SELECT DISTINCT JobStatus + 1 FROM history")
+	mustContain(t, out, "(server-side aggregate: only the result crosses the wire)")
 	mustContain(t, out, "answered by:")
 	if strings.Contains(out, "rows: fetched=") {
 		t.Errorf("ANALYZE reports fetched rows for a server-side grouping:\n%s", out)

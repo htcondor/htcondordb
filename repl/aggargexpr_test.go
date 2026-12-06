@@ -58,9 +58,12 @@ func TestTimeBucketExpression(t *testing.T) {
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
-	plan := explainText(t, e, `EXPLAIN SELECT time_bucket(CompletionDate + 0, '1d') AS day, COUNT(*) FROM history GROUP BY day`)
-	if strings.Contains(plan, "client-side") {
-		t.Errorf("a time_bucket over an expression is grouped client-side:\n%s", plan)
+	// The server answered: ANALYZE reports its tier and no rows crossed the wire.
+	out := explainText(t, e, `EXPLAIN ANALYZE SELECT time_bucket(CompletionDate + 0, '1d') AS day, COUNT(*) FROM history GROUP BY day`)
+	mustContain(t, out, "path: columnar aggregate on the archive")
+	mustContain(t, out, "answered by:")
+	if strings.Contains(out, "rows: fetched=") || strings.Contains(out, "ran: client-side") {
+		t.Errorf("a time_bucket over an expression was reduced client-side:\n%s", out)
 	}
 }
 

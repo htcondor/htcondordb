@@ -1406,35 +1406,36 @@ func (p *parser) parseAggCall() (AggCall, error) {
 	}
 	var arg string
 	argStart := p.pos
+	// The argument ends at the call's closing parenthesis or at a top-level comma: a second
+	// argument is either a percentile's fraction or a mistake, and either way is not part of
+	// the first.
+	argEnd := func() bool { return p.atPunct(")") || p.atPunct(",") }
+	name1 := false // the argument began as a bare (possibly dotted) name
 	if pk := p.peek(); pk.kind == tOp && pk.text == "*" {
 		arg = "*"
 		p.pos++
-	} else {
-		col, err := p.parseIdent()
-		if err != nil {
-			return AggCall{}, fmt.Errorf("%s(...): %w", name, err)
-		}
-		arg = col
+	} else if col, err := p.parseIdent(); err == nil {
+		arg, name1 = col, true
 		// A qualified name -- SUM(h.Cpus) -- is one argument, not an expression: in a join
 		// an attribute has to say which table it comes from, so the dotted form is the only
 		// way to name one. It stays a single dotted string, and validateAggArgs refuses it
 		// outside a join, where the store aggregates over a bare attribute name.
-		for p.peek().kind == tOp && p.peek().text == "." {
+		for name1 && p.peek().kind == tOp && p.peek().text == "." {
 			p.pos++
 			part, perr := p.parseIdent()
 			if perr != nil {
-				return AggCall{}, fmt.Errorf("%s(%s....): %w", name, arg, perr)
+				name1 = false // not a dotted name after all; re-read it as an expression
+				break
 			}
 			arg += "." + part
 		}
 	}
 	// Anything but a bare name (or *) is an argument EXPRESSION, which the server evaluates
-	// per row: `SUM(RemoteWallClockTime * RequestCpus)`. It is captured with the same
-	// SQL-to-ClassAd translation as a WHERE clause.
+	// per row: `SUM(RemoteWallClockTime * RequestCpus)`, `SUM(2 * Cpus)`, `SUM(-Cpus)`. It is
+	// captured with the same SQL-to-ClassAd translation as a WHERE clause.
 	argExpr := false
 	takesParam := aggTakesParam(name)
-	argEnd := func() bool { return p.atPunct(")") || takesParam && p.atPunct(",") }
-	if !argEnd() {
+	if arg != "*" && (!name1 || !argEnd()) {
 		p.pos = argStart
 		lift := []AggCall{}
 		expr, _, err := p.captureExpr(argEnd, &lift)
@@ -1461,6 +1462,19 @@ func (p *parser) parseAggCall() (AggCall, error) {
 		}
 		p.pos++
 		param = f
+	} else if p.atPunct(",") {
+		hint := ""
+		switch name {
+		case "MEDIAN":
+			hint = "; for a percentile use PERCENTILE(x, p)"
+		case "APPROX_MEDIAN":
+			hint = "; for a percentile use APPROX_PERCENTILE(x, p)"
+		}
+		fn := name
+		if distinct {
+			fn = "COUNT(DISTINCT ...)"
+		}
+		return AggCall{}, fmt.Errorf("%s takes one argument%s", fn, hint)
 	}
 	if err := p.expectPunct(")"); err != nil {
 		return AggCall{}, err
