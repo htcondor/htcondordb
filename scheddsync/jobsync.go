@@ -137,6 +137,11 @@ type JobSync struct {
 	haveSeq bool
 	// gen holds the file last read open, with a few of the bytes read from it. See heldGen.
 	gen heldGen
+	// accounted is the replaced log generation whose unread commits drainReplaced has already
+	// sampled or counted. quiet holds sampling off until the next BeginTransaction, while a
+	// saved copy's compacted state is applied.
+	accounted accountedGen
+	quiet     bool
 	// seqBuf is the scan buffer readLogSequence uses to read the 107 header. It is reused
 	// across polls: the header is re-read on EVERY poll (idle included), and allocating a
 	// fresh 64 KiB buffer each time was the single largest source of garbage in an
@@ -456,10 +461,11 @@ func (s *JobSync) poll(ctx context.Context) error {
 	// HTCondor's own C++ tailer keys off, and it closes the read->stat inode TOCTOU below (the inode
 	// there is re-stat'd from the PATH after the read, so a compaction in that window binds the old
 	// offset to the new inode; the seq, captured pre-read, does not move with it).
-	headSeq, _, seqKnown := readLogSequence(s.parser.GetFilename(), s.seqBuf)
+	headSeq, headTS, seqKnown := readLogSequence(s.parser.GetFilename(), s.seqBuf)
+	head := logHead{seq: headSeq, ts: headTS, ok: seqKnown}
 	if s.haveSeq && seqKnown && headSeq != s.curSeq {
 		s.log.Info("scheddsync: log sequence changed; rebuilding", "was", s.curSeq, "now", headSeq)
-		s.drainReplaced(ctx)
+		s.drainReplaced(ctx, head)
 		return s.reconcileReload(ctx, "log sequence changed (compaction)")
 	}
 	// Secondary signal, for logs with no 107 header (older formats, tests): the path now names a
@@ -468,7 +474,7 @@ func (s *JobSync) poll(ctx context.Context) error {
 	if s.haveID {
 		if cur, serr := statIdentity(s.parser.GetFilename()); serr == nil && !sameFileIdentity(cur, s.curID) {
 			s.log.Info("scheddsync: log file identity changed; rebuilding")
-			s.drainReplaced(ctx)
+			s.drainReplaced(ctx, head)
 			return s.reconcileReload(ctx, "log file identity changed (rotation)")
 		}
 	}
@@ -476,7 +482,9 @@ func (s *JobSync) poll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if result == classadlog.ProbeCompressed && s.readBytesIntact(s.parser.GetNextOffset()) {
+	// Only with sampling on: what a spurious reconcile costs is samples, and with sampling off
+	// the tailer keeps the prober's verdict as it always has.
+	if result == classadlog.ProbeCompressed && s.metrics != nil && s.readBytesIntact(s.parser.GetNextOffset()) {
 		// The prober reports a compaction when the mtime moved and the size did not (or the size
 		// fell back toward what was read). The path still names the same file and holds the same
 		// bytes up to the read position, so nothing was compacted: take the new size and mtime as
@@ -502,7 +510,7 @@ func (s *JobSync) poll(ctx context.Context) error {
 		s.publishStatus(true)
 		return nil
 	case classadlog.ProbeCompressed:
-		s.drainReplaced(ctx)
+		s.drainReplaced(ctx, head)
 		return s.reconcileReload(ctx, "prober reported the log was compacted")
 	case classadlog.ProbeAddition:
 		// The first read of a log -- a JobSync with no saved position reads it straight away --
@@ -664,6 +672,9 @@ func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error
 	seen := map[*db.DB]map[string]struct{}{}
 
 	if oerr := s.parser.Open(); oerr != nil {
+		// Nothing was replayed: keep the position the tailer had, so the retry starts from the
+		// same place (and does not read the replaced log again from its start).
+		s.parser.SetNextOffset(preOffset)
 		return oerr
 	}
 	// closeParser finalizes the parser's next offset (Close) so a subsequent checkpoint is
@@ -1197,7 +1208,7 @@ func (s *JobSync) restore(ctx context.Context) error {
 	if ok {
 		if pos, derr := decodeJobPosition(blob); derr == nil {
 			cur, serr := statIdentity(s.parser.GetFilename())
-			headSeq, _, seqKnown := readLogSequence(s.parser.GetFilename(), s.seqBuf)
+			headSeq, headTS, seqKnown := readLogSequence(s.parser.GetFilename(), s.seqBuf)
 			// When the current log carries an op-107 sequence number, require it to match the one
 			// saved with the offset before resuming in place. A mismatch -- or a saved position with
 			// no recorded seq (0) against a seq'd log -- means the offset may point into a different,
@@ -1243,7 +1254,7 @@ func (s *JobSync) restore(ctx context.Context) error {
 				s.parser.SetNextOffset(pos.Offset)
 				s.curID, s.haveID = pos.File, true
 				s.curSeq, s.haveSeq = pos.Seq, true
-				s.drainReplaced(ctx)
+				s.drainReplaced(ctx, logHead{seq: headSeq, ts: headTS, ok: true})
 			}
 		} else {
 			s.log.Warn("scheddsync: unreadable saved position; rebuilding", "err", derr.Error())
@@ -1418,6 +1429,7 @@ func (s *JobSync) readAndApply(ctx context.Context, reload bool) (err error) {
 func (s *JobSync) applyEntry(e *classadlog.LogEntry) error {
 	switch e.OpType {
 	case classadlog.OpBeginTransaction:
+		s.quiet = false // a saved copy's compacted state ends at its first transaction
 		// A commit of any implicit batch precedes an explicit transaction.
 		if !s.explicit {
 			if err := s.commitAll(); err != nil {
@@ -1502,7 +1514,7 @@ func (s *JobSync) applyEntry(e *classadlog.LogEntry) error {
 		if !tx.Has(e.Key) {
 			s.mAbsentKey.Add(1)
 		}
-		if table == s.target {
+		if table == s.target && !s.quiet {
 			// Resource sampling rides along with the writes we are already doing: note that this
 			// job moved, and commitAll turns the noted set into one sample each.
 			//
@@ -1539,7 +1551,7 @@ func (s *JobSync) applyEntry(e *classadlog.LogEntry) error {
 		if !tx.Has(e.Key) {
 			s.mAbsentKey.Add(1) // observe-only (DeleteAttribute on an absent key is a no-op, but same signal)
 		}
-		if table == s.target {
+		if table == s.target && !s.quiet {
 			// A starter-sourced counter that an update omitted is DELETED from the job ad by
 			// HTCondor (CopyAttribute), so a delete is a real observation, not an absence of one
 			// -- but only when the attribute was there to delete. Before the write, for the same

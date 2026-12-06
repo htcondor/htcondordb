@@ -492,10 +492,14 @@ commit, the run has no endpoint in `job_metrics`.
 - **A compaction.** Before it compacts, the schedd saves the old log as `job_queue.log.<seq>`
   when `MAX_JOB_QUEUE_LOG_ROTATIONS` is above zero (the default is 1). The tailer reads the
   commits it had not reached from that copy, sampling them, and then reconciles. This also
-  applies after a restart when the log was compacted while the daemon was down.
-- **An mtime change.** If the log's mtime changes but its size does not, the tailer compares
-  the bytes it has read with the file before deciding the log was compacted. If they are
-  unchanged, it carries on without a reconcile.
+  applies after a restart when the log was compacted while the daemon was down. When more than
+  one compaction happened, the generations in between are read from their saved copies too.
+  A copy that is not a hard link to the file the tailer read is used only if it has the same
+  sequence number and queue creation timestamp, and the same bytes where the tailer read.
+- **An mtime change.** With sampling on, if the log's mtime changes but its size does not, the
+  tailer compares the bytes it has read with the file before deciding the log was compacted.
+  If they are unchanged, it carries on without a reconcile. With sampling off it reconciles,
+  as it always has.
 
 When commits cannot be sampled, two counters record it:
 
