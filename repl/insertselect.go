@@ -116,9 +116,6 @@ func insertSelectColumns(st, sel *Statement) ([]dbrpc.GroupCol, []dbrpc.AggSpec,
 			return nil, nil, nil, fmt.Errorf(
 				"INSERT ... SELECT does not support an expression over aggregates (%s); "+
 					"store the aggregates and compute it when reading", it.Header())
-		case it.Expr != "":
-			return nil, nil, nil, fmt.Errorf(
-				"INSERT ... SELECT does not support computed columns (%s)", it.Header())
 		}
 		if err := checkInsertColumnName(name, it); err != nil {
 			return nil, nil, nil, err
@@ -127,7 +124,16 @@ func insertSelectColumns(st, sel *Statement) ([]dbrpc.GroupCol, []dbrpc.AggSpec,
 			aggNames = append(aggNames, name)
 			continue
 		}
-		groups = append(groups, dbrpc.GroupCol{Attr: it.Col, BucketWidth: it.BucketWidth})
+		// A computed group key -- an expression, or a time_bucket over one -- is evaluated by
+		// the server, primary-key column or not.
+		g := dbrpc.GroupCol{Attr: it.Col, BucketWidth: it.BucketWidth}
+		switch {
+		case it.Expr != "":
+			g.Expr = it.Expr
+		case it.Bucket && it.BucketExpr:
+			g.Expr = it.Col
+		}
+		groups = append(groups, g)
 		groupNames = append(groupNames, name)
 	}
 

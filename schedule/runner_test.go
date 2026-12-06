@@ -101,7 +101,7 @@ func TestCancelledRunHoldsTargetUntilServerFinishes(t *testing.T) {
 func TestLoopbackRunnerRunsOnlyInsertSelect(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	run := LoopbackRunner(dbrpc.NewServerCatalog(f.cat), dbrpc.ServeOptions{})
+	run := LoopbackRunner(f.server(), dbrpc.ServeOptions{})
 	before := f.rowCount("jobs")
 	for _, text := range []string{`DELETE FROM jobs`, `UPDATE jobs SET Owner = "x"`,
 		`INSERT INTO daily (Day, Owner) VALUES (9, 'z')`} {
@@ -129,7 +129,7 @@ func TestLoopbackRunnerRunsOnlyInsertSelect(t *testing.T) {
 func runHeldOverJobs(t *testing.T) (f *fixture, open func()) {
 	t.Helper()
 	f = newFixture(t)
-	f.sched.cfg.Run = LoopbackRunner(dbrpc.NewServerCatalog(f.cat), dbrpc.ServeOptions{})
+	f.sched.cfg.Run = LoopbackRunner(f.server(), dbrpc.ServeOptions{})
 	f.mustCreate("held", "1h", `INSERT INTO daily SELECT Day, Owner, COUNT(*) AS Jobs FROM jobs
 		WHERE scheduleTestHold(Owner) GROUP BY Day, Owner`)
 	entered, open := armServerGate(t)

@@ -103,6 +103,11 @@ func aggSpecsFor(st *Statement) []dbrpc.AggSpec {
 	out := make([]dbrpc.AggSpec, len(calls))
 	for i, a := range calls {
 		spec := dbrpc.AggSpec{Func: aggFunc(a.Func), Arg: a.Arg, Filter: a.Filter}
+		if a.ArgExpr {
+			// Arg stays the expression's text, the column's label; Expr is what the server
+			// evaluates.
+			spec.Expr = a.Arg
+		}
 		if spec.Func == db.AggUser {
 			// The selector says "user-defined"; the NAME is what says which one, and it is
 			// the only part of the request that identifies it. The server resolves it

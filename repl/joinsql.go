@@ -17,6 +17,9 @@ package repl
 import (
 	"fmt"
 	"strings"
+
+	"github.com/PelicanPlatform/classad/ast"
+	"github.com/PelicanPlatform/classad/collections/vm"
 )
 
 // JoinKind is the kind of a single JOIN clause.
@@ -454,14 +457,79 @@ func (p *parser) peekAheadOp(n int, op string) bool {
 // takes an attribute name, not an expression -- is still the right one there.
 func validateAggArgs(st *Statement) error {
 	if st.IsJoin() {
+		for _, a := range aggCallOrder(st) {
+			if a.ArgExpr {
+				return fmt.Errorf("%s(%s): an expression argument is not supported in a join; "+
+					"aggregate a qualified attribute", a.Func, a.Arg)
+			}
+		}
 		return nil
 	}
 	for _, a := range aggCallOrder(st) {
+		if a.ArgExpr {
+			// An expression is evaluated over the one table, where `table.Attr` -- the FROM
+			// table's name or alias -- names no table: the same mistake as a dotted argument,
+			// refused the same way. Any other `Ad.Attr` is a nested ad's attribute.
+			if ref := qualifiedSelectIn(a.Arg, tableNames(st)); ref != "" {
+				return fmt.Errorf("%s(%s) is only meaningful in a join, where an attribute has "+
+					"to say which table it comes from; over one table an aggregate takes a bare "+
+					"attribute name (%s; the table is not a nested ad)", a.Func, a.Arg, ref)
+			}
+			continue
+		}
 		if strings.Contains(a.Arg, ".") {
 			return fmt.Errorf("%s(%s) is only meaningful in a join, where an attribute has "+
 				"to say which table it comes from; over one table an aggregate takes a bare "+
 				"attribute name", a.Func, a.Arg)
 		}
 	}
+	for _, it := range st.Items {
+		if it.Bucket && it.BucketExpr {
+			if ref := qualifiedSelectIn(it.Col, tableNames(st)); ref != "" {
+				return fmt.Errorf("time_bucket(%s) is only meaningful in a join, where an attribute "+
+					"has to say which table it comes from (%s; the table is not a nested ad)", it.Col, ref)
+			}
+		}
+	}
 	return nil
+}
+
+// tableNames is the FROM table's name and aliases, folded.
+func tableNames(st *Statement) map[string]bool {
+	names := map[string]bool{}
+	if st.Table != "" {
+		names[strings.ToLower(st.Table)] = true
+	}
+	for _, r := range st.From {
+		for _, n := range []string{r.Table, r.Alias} {
+			if n != "" {
+				names[strings.ToLower(n)] = true
+			}
+		}
+	}
+	return names
+}
+
+// qualifiedSelectIn returns the first `name.Attr` select in src whose record is a bare reference to
+// one of names (the FROM table's name or alias) -- a table-qualified name, outside a join -- or "".
+func qualifiedSelectIn(src string, names map[string]bool) string {
+	q, err := vm.Parse(src)
+	if err != nil {
+		return ""
+	}
+	found := ""
+	walkAST(q.Expr(), func(n ast.Expr) bool {
+		if found != "" {
+			return false
+		}
+		if se, ok := n.(*ast.SelectExpr); ok {
+			if ar, isRef := unwrapParens(se.Record).(*ast.AttributeReference); isRef && ar.Scope == ast.NoScope &&
+				names[strings.ToLower(ar.Name)] {
+				found = ar.Name + "." + se.Attr
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
