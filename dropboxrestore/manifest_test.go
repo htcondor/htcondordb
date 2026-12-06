@@ -198,7 +198,7 @@ func TestManifestRoundTripsEveryField(t *testing.T) {
 		Seq: 5, PrevSeq: 4, Records: 1234,
 		FirstTime: 1700000000, LastTime: 1700003600,
 		Bytes: 7, SHA256: strings.Repeat("ab", 32), Container: "frames",
-		Exporter: "histbackup", Table: "history",
+		Exporter: "histbackup", Table: "history", RecordFormat: "wire",
 	}
 	if err := dropboxmanifest.Write(path, want, nil); err != nil {
 		t.Fatal(err)

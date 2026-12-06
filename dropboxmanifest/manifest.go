@@ -43,6 +43,10 @@ type Manifest struct {
 	Container string // "targz" or "frames"
 	Exporter  string // the exporter that wrote it
 	Table     string // the archive it came from
+	// RecordFormat is how each record is serialized: "classad" (old-ClassAd text), "json" or
+	// "wire" (the store's self-contained wire record). Empty in a manifest written before the
+	// field existed, which is always "classad" or "json".
+	RecordFormat string
 }
 
 // Path returns the manifest path for a batch.
@@ -64,6 +68,9 @@ func (m *Manifest) Encode(w io.Writer) error {
 	fmt.Fprintf(&b, "Container = %s\n", strconv.Quote(m.Container))
 	fmt.Fprintf(&b, "Exporter = %s\n", strconv.Quote(m.Exporter))
 	fmt.Fprintf(&b, "Table = %s\n", strconv.Quote(m.Table))
+	if m.RecordFormat != "" {
+		fmt.Fprintf(&b, "RecordFormat = %s\n", strconv.Quote(m.RecordFormat))
+	}
 	_, err := io.WriteString(w, b.String())
 	return err
 }
@@ -115,6 +122,8 @@ func Read(batch string) (*Manifest, error) {
 			m.Exporter = unq(val)
 		case "Table":
 			m.Table = unq(val)
+		case "RecordFormat":
+			m.RecordFormat = unq(val)
 		}
 	}
 	if err := sc.Err(); err != nil {

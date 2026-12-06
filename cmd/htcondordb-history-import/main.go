@@ -93,6 +93,7 @@ func cmdRun(args []string) error {
 	addr := fs.String("addr", "", "htcondordb address (host:port)")
 	name := fs.String("name", "", "import job name (required)")
 	cursorFile := fs.String("cursor-file", "", "path to the durable cursor file")
+	skippedDir := fs.String("skipped-dir", "", "directory keeping records skipped because the database's archive append cannot carry them exactly, as an archive dropbox (default: history-import-<name>.skipped beside the cursor file)")
 	statusFile := fs.String("status-file", "", "path to the status/liveness file (the manager sets this)")
 	debug := fs.Bool("debug", false, "verbose logging")
 	if err := fs.Parse(args); err != nil {
@@ -138,6 +139,10 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
+	skipped := *skippedDir
+	if skipped == "" {
+		skipped = filepath.Join(filepath.Dir(cursorPath), "history-import-"+job.Name+".skipped")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -155,7 +160,7 @@ func cmdRun(args []string) error {
 	// outage backs off and reconnects rather than killing the importer.
 	backoff := time.Second
 	for ctx.Err() == nil {
-		err := runJob(ctx, cfg, *addr, job, cursors, beater, log)
+		err := runJob(ctx, cfg, *addr, job, cursors, &historyimport.SkippedDropbox{Dir: skipped}, beater, log)
 		if err == nil || ctx.Err() != nil {
 			break // clean shutdown
 		}
@@ -178,7 +183,7 @@ func cmdRun(args []string) error {
 
 // runJob dials the DB, builds the importer, and runs the job's loop until the DB
 // connection drops (returns the error to reconnect) or ctx is cancelled (nil).
-func runJob(ctx context.Context, cfg *config.Config, addrFlag string, job historyimport.Job, cursors historyimport.Cursors, beater *historyimport.StatusBeater, log *slog.Logger) error {
+func runJob(ctx context.Context, cfg *config.Config, addrFlag string, job historyimport.Job, cursors historyimport.Cursors, skipped historyimport.SkipStore, beater *historyimport.StatusBeater, log *slog.Logger) error {
 	client, cleanup, err := dial(ctx, cfg, addrFlag)
 	if err != nil {
 		return err
@@ -190,11 +195,12 @@ func runJob(ctx context.Context, cfg *config.Config, addrFlag string, job histor
 		src.HistorySource = htcondor.HistorySourceJobEpoch
 	}
 	im := &historyimport.Importer{
-		Disc: historyimport.CollectorDiscovery{},
-		Src:  src,
-		W:    &historyimport.DBWriter{Client: client},
-		Cur:  cursors,
-		Log:  log,
+		Disc:    historyimport.CollectorDiscovery{},
+		Src:     src,
+		W:       &historyimport.DBWriter{Client: client},
+		Cur:     cursors,
+		Skipped: skipped,
+		Log:     log,
 	}
 	if beater != nil {
 		im.OnCycle = beater.RecordCycle

@@ -6,7 +6,7 @@
 //
 // Usage:
 //
-//	archivedropbox create -name N -table T -dir /path/to/dropbox [-format classad|json] [options]
+//	archivedropbox create -name N -table T -dir /path/to/dropbox [-format wire|classad|json] [options]
 //	archivedropbox list
 //	archivedropbox drop -name N
 //	archivedropbox run  -name N
@@ -70,7 +70,7 @@ func run() error {
 func usage() error {
 	fmt.Fprint(os.Stderr, `archivedropbox -- manage and run htcondordb archive-dropbox exporters
 
-  archivedropbox create -name N -table T -dir /path/to/dropbox [-format classad|json] [options]
+  archivedropbox create -name N -table T -dir /path/to/dropbox [-format wire|classad|json] [options]
   archivedropbox list
   archivedropbox drop -name N
   archivedropbox run  -name N
@@ -168,7 +168,7 @@ func cmdCreate(args []string) error {
 	rollInterval := fs.Duration("roll-interval", 0, "roll a partial tarball at least this often (0=default 10m)")
 	maxBytes := fs.String("max-bytes", "", "backpressure ceiling, e.g. 2GiB (0=default 2GiB)")
 	level := fs.Int("compression-level", 0, "gzip level -1..9 (0=default 6)")
-	format := fs.String("format", "", "record format inside the batch: classad (default) or json")
+	format := fs.String("format", "", "record format inside the batch: wire (exact; the default with -container frames), classad (old-ClassAd text, which cannot carry a newline in a string; the default with targz) or json")
 	container := fs.String("container", "", "batch container: targz (default, one gzip tar per batch) or frames (framed zstd; damage costs one frame, not the batch)")
 	minFrame := fs.Int("min-frame-bytes", 0, "with -container frames, bytes of records per frame (0=default 256KiB); must be well under a batch to bound damage")
 	if err := fs.Parse(args); err != nil {

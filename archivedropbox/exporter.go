@@ -8,9 +8,10 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
+
+	"github.com/htcondor/htcondordb/watchfeed"
 )
 
 // errResync signals the watch stream must be reconnected from the last checkpoint (an explicit
@@ -125,7 +126,10 @@ func (r *Runner) loadState(ctx context.Context) (*State, error) {
 // the cursor was pruned (data loss): it drops a loss report describing the gap, then exports from
 // the oldest retained record.
 func (r *Runner) session(ctx context.Context, st *State) error {
-	events, stop, err := r.c.WatchTable(ctx, r.cfg.Table, st.WireCursor)
+	// The wire feed hands over each ad as stored. The text feed, the fallback for a server
+	// without it, renders a NUL in a string as an escape the parser refuses, so such a record
+	// is skipped (and counted) there.
+	events, stop, _, err := watchfeed.Watch(ctx, r.c, r.cfg.Table, st.WireCursor)
 	if err != nil {
 		return err
 	}
@@ -214,10 +218,10 @@ func (r *Runner) session(ctx context.Context, st *State) error {
 			}
 			switch db.WatchKind(ev.Kind) {
 			case db.WatchUpsert:
-				ad, err := classad.Parse(ev.AdText)
-				if err != nil {
+				ad := ev.Ad
+				if ev.Err != nil || ad == nil {
 					skipped++
-					r.log.Warn("archivedropbox: skipping undecodable ad", "exporter", r.name, "key", ev.Key, "err", err)
+					r.log.Warn("archivedropbox: skipping undecodable ad", "exporter", r.name, "key", ev.Key, "err", ev.Err)
 					continue
 				}
 				rt := recordTime(ad)

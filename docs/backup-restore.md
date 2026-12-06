@@ -213,6 +213,23 @@ nothing but `htcondordb-restore-dropbox` reads these directories, and a framed b
 one frame to a bad byte where a tarball loses the rest of the batch. Leave it off
 only if something else of yours consumes the dropbox and expects `.tar.gz`.
 
+A framed batch also holds each record in the store's own wire record format, which
+keeps every value exactly. A tarball holds old-ClassAd text by default, the form
+external consumers read; that text cannot hold a string containing a newline or a
+carriage return, or one ending in a backslash inside a list, a nested ad or an
+expression. `-format wire` puts wire records in a tarball, and `-format classad`
+puts text in a framed batch. Each batch's manifest names its record format.
+
+Wire records are stored losslessly, but not every one can be restored yet: see
+`NOT RESTORED` under step 6. A `htcondordb-restore-dropbox` older than wire records
+cannot read them; it reports each wire batch as a `SHORT READ` that recovered none
+of its records. Restore a wire dropbox with a tool from the same release or later.
+
+An exporter created before wire records existed keeps the format it was created
+with, which is old-ClassAd text. To switch it, drop it and create it again with
+`-format wire`, into a new, empty directory: the new exporter starts again from the
+oldest record the archive retains and numbers its batches from 1.
+
 `-max-bytes` is the backpressure ceiling — see step 4, which is the step people
 skip.
 
@@ -278,9 +295,26 @@ htcondordb-restore-dropbox -dir /backups/htcondordb/history -table history
 Re-runnable: records dedup on `GlobalJobId`, so the exporter's at-least-once
 duplicates and a re-run of a restore that died halfway are both harmless.
 `-dry-run` reports what would be written without needing the database reachable
-at all. Read the top of its report — `DATA LOSS`, `INCOMPLETE`, `DAMAGED BATCH`
-and `SHORT READ` each mean records you do not have, and the totals below them
-will not tell you.
+at all. Read the top of its report — `DATA LOSS`, `INCOMPLETE`, `DAMAGED BATCH`,
+`SHORT READ` and `NOT RESTORED` each mean records you do not have, and the totals
+below them will not tell you.
+
+`NOT RESTORED` counts records the restore read but did not write. The dropbox holds
+them losslessly; restoring them needs a server with a wire-form archive append,
+which no released server has yet. Until then the restore writes through the text
+archive append, which carries old-ClassAd text, so a record holding a string with a
+newline, a carriage return or `/*`, or a string ending in a backslash, cannot be
+written exactly. The restore skips each one, names the first few, goes on, and
+exits non-zero. They remain in the dropbox unchanged; run the restore again against
+a server that has the wire append.
+
+A record of old-ClassAd text — every record of a dropbox written before wire records,
+and of a tarball written with the default format — is read exactly or reported with
+its batch as `DAMAGED BATCH: ... record(s) could not be read`. The reader recovers
+strings holding a newline where the text can be read only one way. It refuses a
+string holding a double quote followed by a newline, and a string ending in a
+backslash anywhere but as an attribute's whole value: the text an older exporter
+wrote for those can be read more than one way.
 
 **What this gives you, and what it does not.** No downtime, every record, and an
 artifact that survives damage to the store. What it is not is an image of the
@@ -540,7 +574,7 @@ as it was rather than as the current config file describes.
 An archive restored onto a host whose pool keys differ from the ones it was
 sealed under will not open. This is the failure that `SEC_PASSWORD_DIRECTORY`
 backups exist to prevent. A dropbox has no such dependency: its records are
-plain ClassAd text, so a replay works anywhere.
+self-contained and unencrypted, so a replay works anywhere.
 
 **Rebuilding from source.** For the `history` archive specifically, the records
 originate in a schedd's own history file. If that file is intact, a lost archive
@@ -689,6 +723,18 @@ who assumes the snapshot mechanism is a database backup:
 - **A dropbox restore rebuilds records, not an archive.** It replays ads into a
   table; it does not restore that archive's indexes or configuration, which come
   from a directory copy. Expect an ingest, not a file move.
+- **Old-ClassAd text cannot hold every value.** A tarball dropbox written with the
+  default format, and every dropbox written before wire records existed, holds
+  records as old-ClassAd text. A record holding a string the text cannot delimit
+  is reported when read, not restored. Use `-container frames` or `-format wire`.
+- **A dropbox restore cannot write every record it reads yet.** The dropbox stores
+  them losslessly, but restoring records holding a newline (and the other strings
+  listed under `NOT RESTORED`) needs a server with a wire-form archive append. Until
+  then they are skipped, counted and reported. They stay in the dropbox, exact.
+- **An older restore tool cannot read wire records.** It reports a wire batch as a
+  `SHORT READ` of none of its records rather than naming the format.
+- **A JSON dropbox cannot be restored.** `htcondordb-restore-dropbox` reports its
+  records as unreadable.
 - **The dropbox bounds damage at a whole batch unless you opt into frames.** A
   `.tar.gz` is one gzip stream, so a bad byte costs up to `roll-jobs` records.
   `-container frames` reduces that to one frame, but it is not the default

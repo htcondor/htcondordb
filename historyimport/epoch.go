@@ -68,7 +68,7 @@ func epochKey(ad *classad.ClassAd, scheddName string) string {
 // cursor T), skipping the record keys already imported there, and appends
 // everything newer; the new cursor is the newest EpochWriteDate seen plus its
 // boundary key set.
-func (im *Importer) importEpochSchedd(ctx context.Context, j Job, sd ScheddRef) (imported, skipped int, err error) {
+func (im *Importer) importEpochSchedd(ctx context.Context, j Job, sd ScheddRef) (imported int, skipped skips, err error) {
 	prev := decodeEpochCursor(func() string { v, _ := im.Cur.Get(j.Name, sd.Name); return v }())
 	prevKeys := make(map[string]bool, len(prev.Keys))
 	for _, k := range prev.Keys {
@@ -109,8 +109,7 @@ func (im *Importer) importEpochSchedd(ctx context.Context, j Job, sd ScheddRef) 
 		}
 		stamp(ad, sd.Name, epochEventTime, im.now())
 		if aerr := im.W.Append(ctx, j.Table, ad); aerr != nil {
-			if im.skipTooDeep(j, sd, key, aerr) {
-				skipped++
+			if im.skipRefused(j, sd, key, ad, aerr, &skipped) {
 				return nil
 			}
 			return fmt.Errorf("append: %w", aerr)
@@ -119,6 +118,9 @@ func (im *Importer) importEpochSchedd(ctx context.Context, j Job, sd ScheddRef) 
 		return nil
 	})
 	if err != nil {
+		return imported, skipped, err
+	}
+	if err := im.saveSkipped(j, sd, skipped); err != nil {
 		return imported, skipped, err
 	}
 

@@ -362,6 +362,7 @@ type syncCollector struct {
 	impRestarts      *prometheus.Desc
 	impImported      *prometheus.Desc
 	impTooDeep       *prometheus.Desc
+	impNotExact      *prometheus.Desc
 	impSchedds       *prometheus.Desc
 	impFailures      *prometheus.Desc
 	impLastBeat      *prometheus.Desc
@@ -432,6 +433,8 @@ func newSyncCollector(sources func() []dbad.StatusSource, exporters func() []dba
 			"Cumulative history records this runner has imported since it started, by import_job.", imp, nil),
 		impTooDeep: prometheus.NewDesc(namespace+"_import_job_skipped_too_deep_total",
 			"Cumulative history records this runner passed over because a value in them nests deeper than the archive can hold, by import_job. The refusal is permanent, so the runner advances past the record rather than stopping on it; a non-zero value names records the archive does not have.", imp, nil),
+		impNotExact: prometheus.NewDesc(namespace+"_import_job_skipped_not_exact_total",
+			"Cumulative history records this runner passed over because a value in them -- a string holding a newline, for one -- cannot be carried exactly by the archive append it writes through, by import_job. The refusal is permanent, so the runner advances past the record rather than storing a changed value; a non-zero value names records the archive does not have.", imp, nil),
 		impSchedds: prometheus.NewDesc(namespace+"_import_job_last_cycle_schedds",
 			"Schedds imported in the runner's last cycle, by import_job.", imp, nil),
 		impFailures: prometheus.NewDesc(namespace+"_import_job_last_cycle_failures",
@@ -514,6 +517,7 @@ func (c *syncCollector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(c.impRestarts, prometheus.CounterValue, float64(im.Restarts), im.Name)
 			ch <- prometheus.MustNewConstMetric(c.impImported, prometheus.CounterValue, float64(im.ImportedTotal), im.Name)
 			ch <- prometheus.MustNewConstMetric(c.impTooDeep, prometheus.CounterValue, float64(im.SkippedTooDeepTotal), im.Name)
+			ch <- prometheus.MustNewConstMetric(c.impNotExact, prometheus.CounterValue, float64(im.SkippedNotExactTotal), im.Name)
 			g(c.impSchedds, float64(im.Schedds))
 			g(c.impFailures, float64(im.Failures))
 			if !im.LastBeat.IsZero() {

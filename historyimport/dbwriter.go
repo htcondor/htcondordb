@@ -7,6 +7,8 @@ import (
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/dbrpc"
+
+	"github.com/htcondor/htcondordb/oldad"
 )
 
 // DBWriter implements Writer over a dbrpc client: the out-of-process importer
@@ -65,9 +67,25 @@ func (d *DBWriter) ensure(ctx context.Context, table string) error {
 	return nil
 }
 
-// Append adds a record to the table (old-ClassAd wire form over dbrpc).
+// Append adds a record to the table.
+//
+// It goes through appendText, the only archive append dbrpc offers. A wire-form append, which
+// carries every record exactly, belongs here once a server advertises it: chosen when
+// d.Client.Supports reports its Feature, with appendText kept for a server that does not.
 func (d *DBWriter) Append(ctx context.Context, table string, ad *classad.ClassAd) error {
 	if err := d.ensure(ctx, table); err != nil {
+		return err
+	}
+	return d.appendText(ctx, table, ad)
+}
+
+// appendText appends through the text archive append, which carries the ad as old-ClassAd text.
+// That text has no way to write a string holding a newline (among others; see oldad.Check): the
+// server would store it with a ';' spliced in, or refuse the whole record. Such a record is refused
+// here instead, with an error wrapping oldad.ErrNotExact, before anything is sent. MarshalOld drops
+// private attributes, so only the attributes it writes are checked.
+func (d *DBWriter) appendText(ctx context.Context, table string, ad *classad.ClassAd) error {
+	if err := oldad.Check(ad, false); err != nil {
 		return err
 	}
 	return d.Client.ArchiveAppend(ctx, table, ad.MarshalOld())

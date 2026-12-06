@@ -1,8 +1,8 @@
 // Command restore-dropbox reads an archive dropbox back into an htcondordb archive table.
 //
-// The dropbox exporter writes an archive's records out as self-contained ClassAd text, one record
-// per file, so that no record depends on a shared compression dictionary or on anything else
-// outside itself. That makes a dropbox the archive copy that survives damage to the store's
+// The dropbox exporter writes an archive's records out as self-contained records (wire records, or
+// old-ClassAd text), so that no record depends on a shared compression dictionary or on anything
+// else outside itself. That makes a dropbox the archive copy that survives damage to the store's
 // internal structure -- and, until this command, the one nothing could read back.
 //
 //	restore-dropbox -dir <dropbox> -table <archive> [-addr HOST:PORT] [-dry-run] [-skip-dedup]
@@ -103,8 +103,9 @@ func run(dir, table, addrFlag string, dryRun, skipDedup, quiet bool) error {
 	}
 	// A verify that found damage must fail the process, so it is usable from cron and from a
 	// monitoring check rather than only by eye.
-	if err == nil && (len(res.BadBatches) > 0 || len(res.ShortReads) > 0) {
-		return fmt.Errorf("%d damaged batch(es), %d short read(s)", len(res.BadBatches), len(res.ShortReads))
+	if err == nil && (len(res.BadBatches) > 0 || len(res.ShortReads) > 0 || res.NotRestored > 0) {
+		return fmt.Errorf("%d damaged batch(es), %d short read(s), %d record(s) not restored",
+			len(res.BadBatches), len(res.ShortReads), res.NotRestored)
 	}
 	return err
 }

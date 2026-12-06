@@ -136,6 +136,25 @@ func TestWriteAdsRejectsTrailingBackslash(t *testing.T) {
 	}
 }
 
+// A string inside a list or a nested ad is refused as one at the top level is: it was checked only
+// at the top level, so a list holding a newline was written and stored with a ';' spliced in.
+func TestWriteAdsRejectsNestedValuesOldTextCannotHold(t *testing.T) {
+	e, cleanup := newTestExec(t)
+	defer cleanup()
+
+	res, err := e.WriteAds("ads", []AdItem{
+		adItem("list", `[Name = "list"; Notes = {"a\nb", "c"}]`),
+		adItem("nested", `[Name = "nested"; Sub = [Path = "C:\\dir\\"]]`),
+		adItem("ok", `[Name = "ok"; Notes = {"a", "b"}]`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Written != 1 || len(res.Rejects) != 2 {
+		t.Fatalf("written=%d rejects=%v, want 1 written and 2 rejected", res.Written, res.Rejects)
+	}
+}
+
 // Inside a transaction the writes stage into it rather than committing on their own.
 func TestWriteAdsStagesIntoAnOpenTransaction(t *testing.T) {
 	e, cleanup := newTestExec(t)

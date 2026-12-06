@@ -25,7 +25,10 @@ type Status struct {
 	// SkippedTooDeepTotal is the cumulative count of records passed over because a value in them
 	// nests deeper than the archive can hold (see Stats.SkippedTooDeep).
 	SkippedTooDeepTotal uint64 `json:"skippedTooDeepTotal,omitempty"`
-	LastError           string `json:"lastError,omitempty"`
+	// SkippedNotExactTotal is the cumulative count of records passed over because the writer
+	// cannot carry a value in them exactly (see Stats.SkippedNotExact).
+	SkippedNotExactTotal uint64 `json:"skippedNotExactTotal,omitempty"`
+	LastError            string `json:"lastError,omitempty"`
 }
 
 // WriteStatusFile writes s to path atomically (temp + rename).
@@ -101,6 +104,7 @@ func (b *StatusBeater) RecordCycle(st Stats, err error) {
 	b.s.Failures = st.Failures
 	b.s.ImportedTotal += uint64(st.Imported)
 	b.s.SkippedTooDeepTotal += uint64(st.SkippedTooDeep)
+	b.s.SkippedNotExactTotal += uint64(st.SkippedNotExact)
 	if err != nil {
 		b.s.LastError = err.Error()
 	} else {
