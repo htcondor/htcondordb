@@ -121,6 +121,7 @@
 package repl
 
 import (
+	"github.com/PelicanPlatform/classad/collections/vm"
 	"github.com/PelicanPlatform/classad/db"
 
 	"fmt"
@@ -318,6 +319,10 @@ type SelectItem struct {
 	// AggFilter is a bare aggregate's `FILTER (WHERE ...)` condition (see AggCall.Filter).
 	// An aggregate inside an expression carries its own filter in Aggs instead.
 	AggFilter string
+	// AggArgExpr marks a bare aggregate's Col as an argument expression (see AggCall.ArgExpr).
+	AggArgExpr bool
+	// AggParam is a bare PERCENTILE's fraction (see AggCall.Param).
+	AggParam float64
 
 	// Aggs are the aggregate calls lifted out of Expr, in source order. Expr refers to
 	// each as __agg_0, __agg_1, ... so `2 * COUNT(*)` runs one COUNT per group and
@@ -335,6 +340,9 @@ type SelectItem struct {
 	// (see parseBucketWidth). It groups a time axis into fixed-width buckets.
 	Bucket      bool
 	BucketWidth int64 // seconds; >0 when Bucket
+	// BucketExpr marks Col of a time_bucket item as an EXPRESSION rather than an attribute:
+	// time_bucket(recordTime(CompletionDate, EnteredCurrentStatus), '1d').
+	BucketExpr bool
 }
 
 // aggCountDistinct is the internal Func name for COUNT(DISTINCT attr). It is not spellable
@@ -349,7 +357,15 @@ type AggCall struct {
 	Func   string
 	Arg    string
 	Filter string
+	// ArgExpr marks Arg as a ClassAd EXPRESSION (`SUM(RemoteWallClockTime * RequestCpus)`)
+	// rather than an attribute name. The server evaluates it per row (db.AggSpec.Expr).
+	ArgExpr bool
+	// Param is the constant second argument of PERCENTILE / APPROX_PERCENTILE: the fraction.
+	Param float64
 }
+
+// aggTakesParam reports whether the aggregate named up takes a constant second argument.
+func aggTakesParam(up string) bool { return up == "PERCENTILE" || up == "APPROX_PERCENTILE" }
 
 // aggPlaceholderPrefix names the attribute an aggregate is bound to when it is lifted out of
 // a SELECT expression. Double-underscored so it cannot collide with an ad's own attributes.
@@ -368,7 +384,7 @@ func (it SelectItem) GroupLevel() bool { return it.Agg != "" || len(it.Aggs) > 0
 // expression over several.
 func (it SelectItem) aggCalls() []AggCall {
 	if it.Agg != "" {
-		return []AggCall{{Func: it.Agg, Arg: it.Col, Filter: it.AggFilter}}
+		return []AggCall{{Func: it.Agg, Arg: it.Col, Filter: it.AggFilter, ArgExpr: it.AggArgExpr, Param: it.AggParam}}
 	}
 	return it.Aggs
 }
@@ -395,6 +411,9 @@ func (it SelectItem) Header() string {
 	}
 	if it.Agg != "" {
 		h := it.Agg + "(" + it.Col + ")"
+		if aggTakesParam(it.Agg) && !isUserAggName(it.Agg) {
+			h = it.Agg + "(" + it.Col + ", " + strconv.FormatFloat(it.AggParam, 'g', -1, 64) + ")"
+		}
 		if it.Agg == aggCountDistinct {
 			h = "COUNT(DISTINCT " + it.Col + ")"
 		}
@@ -1289,7 +1308,7 @@ func (p *parser) parseSelectItemInner() (SelectItem, error) {
 			p.pos = save
 			return p.parseSelectExpr()
 		}
-		it := SelectItem{Agg: call.Func, Col: call.Arg, AggFilter: call.Filter}
+		it := SelectItem{Agg: call.Func, Col: call.Arg, AggFilter: call.Filter, AggArgExpr: call.ArgExpr, AggParam: call.Param}
 		it.Alias = p.parseOptionalAlias()
 		return it, nil
 	}
@@ -1300,11 +1319,11 @@ func (p *parser) parseSelectItemInner() (SelectItem, error) {
 	}
 	// time_bucket(attr, 'width') grouping expression.
 	if strings.EqualFold(t.text, "time_bucket") && p.peekAheadPunct(1, "(") {
-		attr, secs, err := p.parseBucketCall()
+		attr, secs, isExpr, err := p.parseBucketCall()
 		if err != nil {
 			return SelectItem{}, err
 		}
-		it := SelectItem{Bucket: true, Col: attr, BucketWidth: secs}
+		it := SelectItem{Bucket: true, Col: attr, BucketWidth: secs, BucketExpr: isExpr}
 		it.Alias = p.parseOptionalAlias()
 		return it, nil
 	}
@@ -1401,34 +1420,80 @@ func (p *parser) parseAggCall() (AggCall, error) {
 		distinct = true
 	}
 	var arg string
+	argStart := p.pos
+	// The argument ends at the call's closing parenthesis or at a top-level comma: a second
+	// argument is either a percentile's fraction or a mistake, and either way is not part of
+	// the first.
+	argEnd := func() bool { return p.atPunct(")") || p.atPunct(",") }
+	name1 := false // the argument began as a bare (possibly dotted) name
 	if pk := p.peek(); pk.kind == tOp && pk.text == "*" {
 		arg = "*"
 		p.pos++
-	} else {
-		col, err := p.parseIdent()
-		if err != nil {
-			return AggCall{}, fmt.Errorf("%s(...): %w", name, err)
-		}
-		arg = col
+	} else if col, err := p.parseIdent(); err == nil {
+		arg, name1 = col, true
 		// A qualified name -- SUM(h.Cpus) -- is one argument, not an expression: in a join
 		// an attribute has to say which table it comes from, so the dotted form is the only
 		// way to name one. It stays a single dotted string, and validateAggArgs refuses it
 		// outside a join, where the store aggregates over a bare attribute name.
-		for p.peek().kind == tOp && p.peek().text == "." {
+		for name1 && p.peek().kind == tOp && p.peek().text == "." {
 			p.pos++
 			part, perr := p.parseIdent()
 			if perr != nil {
-				return AggCall{}, fmt.Errorf("%s(%s....): %w", name, arg, perr)
+				name1 = false // not a dotted name after all; re-read it as an expression
+				break
 			}
 			arg += "." + part
 		}
 	}
-	// The store aggregates over an ATTRIBUTE, so the argument has to be a bare name: there
-	// is no way to push `SUM(a + b)` down to it. Say so plainly rather than reporting a
-	// missing parenthesis.
-	if !p.atPunct(")") {
-		return AggCall{}, fmt.Errorf("%s(...) takes an attribute name, not an expression "+
-			"(for a conditional aggregate use %s(...) FILTER (WHERE ...))", name, name)
+	// Anything but a bare name (or *) is an argument EXPRESSION, which the server evaluates
+	// per row: `SUM(RemoteWallClockTime * RequestCpus)`, `SUM(2 * Cpus)`, `SUM(-Cpus)`. It is
+	// captured with the same SQL-to-ClassAd translation as a WHERE clause.
+	argExpr := false
+	// A registered aggregate of the same name takes one argument, as every registered one does.
+	takesParam := aggTakesParam(name) && !isUserAggName(name)
+	if arg != "*" && (!name1 || !argEnd()) {
+		p.pos = argStart
+		lift := []AggCall{}
+		expr, _, err := p.captureExpr(argEnd, &lift)
+		if err != nil {
+			return AggCall{}, fmt.Errorf("%s(...): %w", name, err)
+		}
+		if len(lift) > 0 {
+			return AggCall{}, fmt.Errorf("%s(...): an aggregate cannot appear inside another", name)
+		}
+		if _, perr := vm.Parse(expr); perr != nil {
+			return AggCall{}, fmt.Errorf("%s(...): the argument is not a ClassAd expression: %w", name, perr)
+		}
+		arg, argExpr = expr, true
+	}
+	var param float64
+	if takesParam {
+		if err := p.expectPunct(","); err != nil {
+			return AggCall{}, fmt.Errorf("%s(x, p) takes a fraction p as its second argument: %w", name, err)
+		}
+		t := p.peek()
+		if t.kind != tNumber {
+			return AggCall{}, fmt.Errorf("%s(x, p): p must be a number in [0, 1], not %q", name, t.text)
+		}
+		f, err := strconv.ParseFloat(t.text, 64)
+		if err != nil || f < 0 || f > 1 {
+			return AggCall{}, fmt.Errorf("%s(x, p): p must be a number in [0, 1], not %q", name, t.text)
+		}
+		p.pos++
+		param = f
+	} else if p.atPunct(",") {
+		hint := ""
+		switch name {
+		case "MEDIAN":
+			hint = "; for a percentile use PERCENTILE(x, p)"
+		case "APPROX_MEDIAN":
+			hint = "; for a percentile use APPROX_PERCENTILE(x, p)"
+		}
+		fn := name
+		if distinct {
+			fn = "COUNT(DISTINCT ...)"
+		}
+		return AggCall{}, fmt.Errorf("%s takes one argument%s", fn, hint)
 	}
 	if err := p.expectPunct(")"); err != nil {
 		return AggCall{}, err
@@ -1442,7 +1507,7 @@ func (p *parser) parseAggCall() (AggCall, error) {
 		}
 		name = aggCountDistinct
 	}
-	call := AggCall{Func: name, Arg: arg}
+	call := AggCall{Func: name, Arg: arg, ArgExpr: argExpr, Param: param}
 	filter, err := p.parseAggFilter(name)
 	if err != nil {
 		return AggCall{}, err
@@ -1601,28 +1666,46 @@ func (p *parser) peekAt(n int) token {
 	return p.toks[p.pos+n]
 }
 
-// parseBucketCall parses "time_bucket ( <attr> , '<width>' )" starting at the
-// time_bucket identifier, returning the attribute name and the width in seconds.
-func (p *parser) parseBucketCall() (attr string, secs int64, err error) {
+// parseBucketCall parses "time_bucket ( <attr or expression> , '<width>' )" starting at the
+// time_bucket identifier, returning the attribute name (or the translated expression, with
+// isExpr set) and the width in seconds.
+func (p *parser) parseBucketCall() (attr string, secs int64, isExpr bool, err error) {
 	p.pos += 2 // time_bucket + '('
-	attr, err = p.parseIdent()
-	if err != nil {
-		return "", 0, err
+	start := p.pos
+	if t := p.peek(); t.kind == tIdent && p.peekAheadPunct(1, ",") {
+		attr, err = p.parseIdent()
+		if err != nil {
+			return "", 0, false, err
+		}
+	} else {
+		p.pos = start
+		lift := []AggCall{}
+		attr, _, err = p.captureExpr(func() bool { return p.atPunct(",") }, &lift)
+		if err != nil {
+			return "", 0, false, fmt.Errorf("time_bucket(...): %w", err)
+		}
+		if len(lift) > 0 {
+			return "", 0, false, fmt.Errorf("time_bucket(...): an aggregate cannot be bucketed")
+		}
+		if _, perr := vm.Parse(attr); perr != nil {
+			return "", 0, false, fmt.Errorf("time_bucket(...): not a ClassAd expression: %w", perr)
+		}
+		isExpr = true
 	}
 	if err = p.expectPunct(","); err != nil {
-		return "", 0, fmt.Errorf("time_bucket(attr, 'width') requires a width argument: %w", err)
+		return "", 0, false, fmt.Errorf("time_bucket(attr, 'width') requires a width argument: %w", err)
 	}
 	width, err := p.parseStringLiteral()
 	if err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 	if secs, err = parseBucketWidth(width); err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 	if err = p.expectPunct(")"); err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
-	return attr, secs, nil
+	return attr, secs, isExpr, nil
 }
 
 // parseOptionalAlias consumes an optional `AS name` (or bare `name`) alias.
@@ -1973,7 +2056,8 @@ func (p *parser) peekAheadPunct(n int, s string) bool {
 
 func isAggName(up string) bool {
 	switch up {
-	case "COUNT", "SUM", "AVG", "MIN", "MAX":
+	case "COUNT", "SUM", "AVG", "MIN", "MAX",
+		"MEDIAN", "PERCENTILE", "APPROX_MEDIAN", "APPROX_PERCENTILE", "STDDEV":
 		return true
 	}
 	return isUserAggName(up)
@@ -2004,7 +2088,7 @@ func (p *parser) parseGroupCols() ([]string, error) {
 		t := p.peek()
 		switch {
 		case strings.EqualFold(t.text, "time_bucket") && p.peekAheadPunct(1, "("):
-			attr, secs, err := p.parseBucketCall()
+			attr, secs, _, err := p.parseBucketCall()
 			if err != nil {
 				return nil, err
 			}

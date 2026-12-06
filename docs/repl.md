@@ -81,6 +81,28 @@ DELETE FROM jobs WHERE JobStatus == 4;
   sums stay exact, an int+real mix promotes to real, booleans coerce to 0/1,
   undefined is skipped, an error propagates, and `MIN`/`MAX` are numeric (a string
   argument yields `error`).
+
+  **Distribution aggregates**: `MEDIAN(x)` (Python's `statistics.median`: the mean of the
+  middle two for an even count), `PERCENTILE(x, p)` (the value ranked `floor(p·n)`, clamped;
+  `p` a number in [0, 1]), `STDDEV(x)` (sample standard deviation), and the bounded-memory
+  `APPROX_MEDIAN(x)` / `APPROX_PERCENTILE(x, p)` (within 1% of the same rank, from a sketch).
+  Values that are not numbers are skipped. The exact forms keep every number until the end
+  and refuse a query past the server's cap rather than answer from a sample. A site aggregate
+  registered under one of these names takes precedence over the built-in, so one installed
+  before these were built in keeps its meaning; the built-in applies where nothing is
+  registered under the name. The precedence is decided by the CLIENT's registry: an aggregate
+  stored only on the server under such a name is not seen by a client that does not load it,
+  which then asks for the built-in -- as with every server-stored aggregate.
+
+  An aggregate's argument may be an **expression**, evaluated by the server per row:
+  `SUM(RemoteWallClockTime * RequestCpus)`, `COUNT(Memory > 4096 ? 1 : undefined)`. So may
+  a `GROUP BY` key (`GROUP BY ProjectName ?: "UNKNOWN"`) and the first argument of
+  `time_bucket` (`time_bucket(CompletionDate ?: EnteredCurrentStatus, '1d')`). A `GROUP BY`
+  term or `time_bucket` repeated in `GROUP BY` must match the `SELECT` item's text exactly,
+  or name its alias. Outside a join an expression may not qualify an attribute with the
+  FROM table's name or alias; `Ad.Attr` over any other name is a nested ad's attribute. Against a server too old to evaluate expressions, a
+  mutable table's query is reduced client-side over the projected rows, and an archive's is
+  refused, naming the missing server feature.
 - **`PRIMARY KEY`**: `CREATE TABLE t PRIMARY KEY (a, b)` declares the attributes whose
   values derive each row's storage key. It is optional and no existing table has one;
   without it nothing changes, and `INSERT … VALUES` keeps generating keys as before.
@@ -118,16 +140,18 @@ DELETE FROM jobs WHERE JobStatus == 4;
   It serves the grouped shape only. A plain row copy (`INSERT INTO t2 SELECT a, b FROM
   t1`) is refused rather than served by grouping on every column, which would silently
   collapse duplicate rows. `DISTINCT`, `HAVING`, `QUALIFY`, `ORDER BY`, `LIMIT`,
-  `AS OF`, window functions and computed columns are each refused with a message saying
-  which it was; writing into the table being read is refused too.
+  `AS OF` and window functions are each refused with a message saying which it was;
+  writing into the table being read is refused too. A computed column is accepted as a
+  group key (a primary-key column included) and an aggregate may take an expression; the
+  server evaluates both.
 
   To have the daemon rerun one on an interval, see
   [Scheduled roll-ups](schedules.md): `CREATE SCHEDULE <name> EVERY '1h' AS INSERT
   INTO … SELECT …`, `DROP SCHEDULE <name>`, and `.schedules` to list them.
 - **`DISTINCT`** over explicit columns is `GROUP BY` those columns. Plain columns
-  de-duplicate server-side (only the distinct values cross the wire); a computed
-  column has no attribute the server can group by, so such a query is grouped
-  client-side, like a computed `GROUP BY` key. `DISTINCT *` de-duplicates whole ads.
+  de-duplicate server-side (only the distinct values cross the wire), and so does a
+  computed column, which the server evaluates as it does a computed `GROUP BY` key.
+  `DISTINCT *` de-duplicates whole ads.
   The key is the VALUE, not the text it prints as, so the string `"4"` and the number
   `4` are two rows; two `undefined` rows are one, as SQL's `DISTINCT` treats `NULL`s.
 - **`ORDER BY`** one or more columns/aggregates, each `ASC` (default) or `DESC`;

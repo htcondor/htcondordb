@@ -1282,7 +1282,8 @@ func (e *Executor) scanAttrs(st *Statement) []string {
 			analyzable = false // let the whole-ad path parse it and report the error
 			return
 		}
-		for _, a := range q.ReadAttrs() {
+		// RowReadAttrs, not ReadAttrs: MY.X reads the row's X, which must be fetched too.
+		for _, a := range collections.RowReadAttrs(q) {
 			add(a)
 		}
 	}
@@ -1292,6 +1293,8 @@ func (e *Executor) scanAttrs(st *Statement) []string {
 			analyzable = false // every attribute
 		case it.Expr != "":
 			addExpr(it.Expr)
+		case it.Bucket && it.BucketExpr:
+			addExpr(it.Col) // a time_bucket over an expression reads what the expression reads
 		default:
 			add(it.Col)
 		}
@@ -1313,7 +1316,11 @@ func (e *Executor) scanAttrs(st *Statement) []string {
 	}
 	// Aggregates from the items AND from HAVING, in the one canonical order.
 	for _, a := range aggCallOrder(st) {
-		add(a.Arg)
+		if a.ArgExpr {
+			addExpr(a.Arg) // the attributes the argument expression reads, not its text
+		} else {
+			add(a.Arg)
+		}
 		if a.Filter != "" {
 			addExpr(a.Filter)
 		}
@@ -1454,6 +1461,8 @@ type explainTrace struct {
 	// bool would print a store that never spoke as a join that narrowed on nothing.
 	joinStats      dbrpc.JoinStatsReport
 	joinStatsAsked bool
+	// fallback says why a statement the plan sent to the server was answered here instead.
+	fallback string
 }
 
 // execExplain implements EXPLAIN [ANALYZE] <SELECT>. Plain EXPLAIN reports the chosen plan; with
@@ -1483,6 +1492,9 @@ func (e *Executor) execExplain(st *Statement) (*Result, error) {
 			return nil, rerr
 		}
 		lines = append(lines, "", fmt.Sprintf("time: total=%s", roundDur(total)))
+		if tr.fallback != "" {
+			lines = append(lines, "  ran: "+tr.fallback)
+		}
 		if tr.rowsFetched > 0 || tr.fetchDur > 0 {
 			phases := fmt.Sprintf("  fetch=%s  sort=%s", roundDur(tr.fetchDur), roundDur(tr.sortDur))
 			if tr.groupDur > 0 {
@@ -1551,6 +1563,12 @@ func aggregateTierLine(s collections.ScanStats) string {
 	case collections.TierScan:
 		return fmt.Sprintf("  answered by: record scan (%d record(s) read, %d reassembled) -- the accelerator "+
 			"did not cover this aggregate", s.RecordsVisited, s.RecordsReassembled)
+	case collections.TierVector:
+		return fmt.Sprintf("  answered by: columnar accelerator, expressions vectorized (expression-blocks: "+
+			"%d vectorized, %d record by record; %d exception record(s); %d record(s) in windows without columns; "+
+			"%d record(s) examined, %d reassembled)",
+			s.ExprBlocksVector, s.ExprBlocksRecord, s.ExprRecordExceptions, s.ExprRowRecords,
+			s.RecordsVisited, s.RecordsReassembled)
 	}
 	// TierUnreported: a server that predates the tier field. Fall back to the inference.
 	if s.SegmentsTotal == 0 && s.RecordsVisited == 0 {
@@ -1649,10 +1667,27 @@ func (e *Executor) describePlan(st *Statement) []string {
 			return out
 		}
 	}
+	missingFeat, missing := e.missingExprFeature(st)
 	switch {
+	case aggregate && st.AsOf == "" && missing && e.isArchive(st.Table) && archiveRefusesFallback(st):
+		out = append(out, fmt.Sprintf("  path: refused -- the server did not advertise %q, and evaluating "+
+			"the expressions here would fetch every matching record of the archive", missingFeat))
+	case aggregate && st.AsOf == "" && missing:
+		if proj := e.scanAttrs(st); proj != nil {
+			out = append(out, fmt.Sprintf("  path: client-side reduction (the server did not advertise %q; "+
+				"projected row scan; every matching row is fetched); attrs=[%s]", missingFeat, strings.Join(proj, ", ")))
+		} else {
+			out = append(out, fmt.Sprintf("  path: client-side reduction (the server did not advertise %q; "+
+				"whole ads fetched; every matching row crosses the wire)", missingFeat))
+		}
+	case aggregate && computedGroupKey(st) && st.AsOf == "":
+		// The server evaluates the key (GroupCol.Expr); a server too old to falls back to the
+		// client-side grouping below at run time.
+		out = append(out, "  path: server-side grouping on a computed key (the server evaluates the "+
+			"expression; only the grouped result crosses the wire)")
 	case aggregate && computedGroupKey(st):
-		// execSelect groups a computed key here, over fetched rows: the server groups by
-		// attribute values only, so every matching row crosses the wire.
+		// An AS OF read groups a computed key here, over fetched rows: the server aggregate has no
+		// point-in-time variant, so every matching row crosses the wire.
 		if proj := e.scanAttrs(st); proj != nil {
 			transport := "old-ClassAd text projection"
 			if e.wireEligible(st.Table) {
@@ -1737,25 +1772,32 @@ func (e *Executor) execSelect(st *Statement) (*Result, error) {
 		// bucketing for an AS OF read (the server aggregate has no time-travel
 		// variant) or against a server too old to implement the bucketed opcode.
 		//
-		// A COMPUTED key is grouped client-side whichever way the statement spells it:
-		// `SELECT Used * 2 AS d, COUNT(*) ... GROUP BY d` and `SELECT DISTINCT Used * 2`
-		// both group rows by what the arithmetic evaluates to, and neither has an attribute
-		// the server could group by. The two predicates are taken together once, because a
-		// routing decision made on one of them and re-made on the other is how a DISTINCT
-		// over an expression came to be sent off as a GROUP BY an attribute of that name.
+		// A COMPUTED key is grouped by the server evaluating it whichever way the statement
+		// spells it: `SELECT Used * 2 AS d, COUNT(*) ... GROUP BY d` and `SELECT DISTINCT
+		// Used * 2` both group rows by what the arithmetic evaluates to (GroupCol.Expr). The
+		// two predicates are taken together once, because a routing decision made on one of
+		// them and re-made on the other is how a DISTINCT over an expression came to be sent
+		// off as a GROUP BY an attribute of that name.
 		exprKey := computedGroupKey(st)
+		// A server that said it cannot evaluate an expression this needs is not asked.
+		if st.AsOf == "" && !e.txReads(st.Table) {
+			if f, missing := e.missingExprFeature(st); missing {
+				return e.exprFallback(st, groupBy, fmt.Sprintf("the server did not advertise %q", f))
+			}
+		}
 		if hasBucket(st) || groupByHasBucket(st) || exprKey {
 			// Both table kinds push the bucketing down; only an AS OF read has no server-side
 			// aggregate variant and must bucket client-side. On an archive this is what makes
 			// "jobs per group per day" answerable from the per-segment indexes instead of by
-			// decompressing every record.
-			//
-			// A computed group key is the exception whichever table it is: the server groups
-			// by raw attribute values, so an expression key cannot be pushed down at all.
-			if st.AsOf == "" && !exprKey {
+			// decompressing every record. A computed key goes the same way; a server that
+			// cannot evaluate it refuses, and exprFallback decides what happens instead.
+			if st.AsOf == "" {
 				res, err := e.execAggregateBucketServer(st)
 				if err == nil {
 					return res, nil
+				}
+				if exprPushdownUnsupported(err) {
+					return e.exprFallback(st, groupBy, err.Error())
 				}
 				if !bucketPushdownUnsupported(err) {
 					return nil, err
@@ -2045,6 +2087,9 @@ func (e *Executor) execAggregate(st *Statement, groupBy []string) (*Result, erro
 	}
 	aggs, groupIdx := aggSpecs(st, groupBy)
 	rows, err := e.c.AggregateTable(e.opCtx(), st.Table, constraint(st.Where), groupBy, aggs)
+	if exprPushdownUnsupported(err) {
+		return e.exprFallback(st, groupBy, err.Error())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2058,6 +2103,9 @@ func (e *Executor) execAggregate(st *Statement, groupBy []string) (*Result, erro
 func (e *Executor) execArchiveAggregate(st *Statement, groupBy []string) (*Result, error) {
 	aggs, groupIdx := aggSpecs(st, groupBy)
 	rows, err := e.archiveAggregateRows(st.Table, constraint(st.Where), groupBy, aggs)
+	if exprPushdownUnsupported(err) {
+		return e.exprFallback(st, groupBy, err.Error()) // refused: see exprFallback
+	}
 	if errors.Is(err, dbrpc.ErrArchiveAggregateUnsupported) {
 		return e.execAggregateAsOf(st, groupBy) // client-side fetch-and-reduce fallback
 	}
@@ -2267,6 +2315,104 @@ func (e *Executor) execAggregateAsOf(st *Statement, groupBy []string) (*Result, 
 	if err != nil {
 		return nil, err
 	}
+	return e.aggregateOverAds(st, groupBy, ads)
+}
+
+// exprFeatures lists the server features a grouped statement needs beyond the attribute
+// aggregate: a computed group key or a time_bucket over an expression needs the server to
+// evaluate group expressions, and an expression argument needs it to evaluate those.
+func exprFeatures(st *Statement) []dbrpc.Feature {
+	var fs []dbrpc.Feature
+	if computedGroupKey(st) || hasBucketExpr(st) {
+		fs = append(fs, dbrpc.FeatGroupExpr)
+	}
+	argExpr, quantile := false, false
+	for _, a := range aggCallOrder(st) {
+		argExpr = argExpr || a.ArgExpr
+		quantile = quantile || isDistributionAgg(a.Func) && aggFunc(strings.ToUpper(a.Func)) != db.AggUser
+	}
+	// A distribution aggregate rides the expression frames too, so it needs both.
+	if argExpr || quantile {
+		fs = append(fs, dbrpc.FeatAggExpr)
+	}
+	if quantile {
+		fs = append(fs, dbrpc.FeatQuantiles)
+	}
+	return fs
+}
+
+// hasBucketExpr reports whether any selected item is a time_bucket over an expression.
+func hasBucketExpr(st *Statement) bool {
+	for _, it := range st.Items {
+		if it.Bucket && it.BucketExpr {
+			return true
+		}
+	}
+	return false
+}
+
+// missingExprFeature reports the first feature exprFeatures needs that the server advertised
+// its features without. A server that advertised nothing is asked, and its refusal reaches
+// exprFallback through exprPushdownUnsupported.
+func (e *Executor) missingExprFeature(st *Statement) (dbrpc.Feature, bool) {
+	for _, f := range exprFeatures(st) {
+		if e.c.Supports(f) == dbrpc.SupportNo {
+			return f, true
+		}
+	}
+	return "", false
+}
+
+// archiveRefusesFallback reports whether a statement asks what no server before expression
+// aggregates answered over an archive -- an expression argument, a time_bucket over an expression,
+// or a built-in distribution aggregate -- so a client-side answer would be a new full fetch of the history rather than the
+// projected grouping a computed key and a DISTINCT over one have always had.
+func archiveRefusesFallback(st *Statement) bool {
+	if hasBucketExpr(st) {
+		return true
+	}
+	for _, a := range aggCallOrder(st) {
+		if a.ArgExpr || aggFunc(strings.ToUpper(a.Func)) >= db.AggMedian && aggFunc(strings.ToUpper(a.Func)) <= db.AggStddev {
+			return true
+		}
+	}
+	return false
+}
+
+// exprFallback answers a grouped statement whose expressions the server cannot evaluate, why
+// saying what it lacks.
+//
+// Over an ARCHIVE it refuses the shapes archiveRefusesFallback names: evaluating them here means
+// fetching every matching record, which on a history table is the table, and nothing would say
+// so; dbrpc refuses the same question rather than fall back for the same reason. A computed key
+// or a DISTINCT over one is grouped here over projected rows, as before expression aggregates.
+// Over a mutable table everything is reduced here over the projected rows.
+func (e *Executor) exprFallback(st *Statement, groupBy []string, why string) (*Result, error) {
+	if e.isArchive(st.Table) && archiveRefusesFallback(st) {
+		return nil, fmt.Errorf("this query evaluates expressions the server cannot (%s); computing "+
+			"them here would fetch every matching record of archive %q, so it is refused -- "+
+			"upgrade the server", why, st.Table)
+	}
+	if e.explain != nil {
+		e.explain.fallback = "client-side reduction: " + why
+	}
+	if hasBucket(st) || groupByHasBucket(st) || computedGroupKey(st) {
+		return e.execAggregateBucket(st)
+	}
+	fetchStart := time.Now()
+	ads, err := e.queryAdsForClientScan(st)
+	if err != nil {
+		return nil, err
+	}
+	if e.explain != nil {
+		e.explain.fetchDur = time.Since(fetchStart)
+		e.explain.rowsFetched = len(ads)
+	}
+	return e.aggregateOverAds(st, groupBy, ads)
+}
+
+// aggregateOverAds groups and reduces fetched ads client-side by the attribute columns groupBy.
+func (e *Executor) aggregateOverAds(st *Statement, groupBy []string, ads []*classad.ClassAd) (*Result, error) {
 	groupIdx := map[string]int{}
 	for i, g := range groupBy {
 		groupIdx[strings.ToLower(g)] = i
@@ -2314,7 +2460,10 @@ func (e *Executor) execAggregateAsOf(st *Statement, groupBy []string) (*Result, 
 	res := &Result{IsSelect: true, Columns: proj.columns()}
 	for _, key := range order {
 		b := buckets[key]
-		vals := reduceAggs(st, b.ads)
+		vals, err := reduceAggs(st, b.ads)
+		if err != nil {
+			return nil, err
+		}
 		if !proj.keep(b.group, vals) {
 			continue
 		}
@@ -2350,6 +2499,13 @@ func bucketPushdownUnsupported(err error) bool {
 		errors.Is(err, dbrpc.ErrFilteredAggregateUnsupported)
 }
 
+// exprPushdownUnsupported reports whether err means the server cannot evaluate a group or
+// argument expression itself, so the caller should reduce client-side over the rows instead.
+func exprPushdownUnsupported(err error) bool {
+	return errors.Is(err, dbrpc.ErrGroupExprUnsupported) || errors.Is(err, dbrpc.ErrAggExprUnsupported) ||
+		errors.Is(err, dbrpc.ErrQuantileUnsupported)
+}
+
 func (e *Executor) execAggregateBucketServer(st *Statement) (*Result, error) {
 	proj, err := positionalGroupProjector(st)
 	if err != nil {
@@ -2361,8 +2517,17 @@ func (e *Executor) execAggregateBucketServer(st *Statement) (*Result, error) {
 		if it.GroupLevel() {
 			continue
 		}
-		// A plain group column has BucketWidth 0; a time_bucket item carries its width.
-		groups = append(groups, dbrpc.GroupCol{Attr: it.Col, BucketWidth: it.BucketWidth})
+		// A plain group column has BucketWidth 0; a time_bucket item carries its width. A
+		// computed key -- an expression, or a time_bucket over one -- is grouped by the server
+		// evaluating it (dbrpc.GroupCol.Expr).
+		g := dbrpc.GroupCol{Attr: it.Col, BucketWidth: it.BucketWidth}
+		switch {
+		case it.Expr != "":
+			g.Expr = it.Expr
+		case it.Bucket && it.BucketExpr:
+			g.Expr = it.Col
+		}
+		groups = append(groups, g)
 	}
 	// Archives and mutable tables have separate aggregate opcodes; both carry group bucket
 	// widths, so the only difference here is which one to call. The archive goes through
@@ -2441,7 +2606,13 @@ func (e *Executor) execAggregateBucket(st *Statement) (*Result, error) {
 				continue
 			}
 			if it.Bucket {
-				sec, ok := ad.EvaluateAttrNumber(it.Col)
+				var sec float64
+				var ok bool
+				if it.BucketExpr {
+					sec, ok = bucketExprNumber(it.Col, ad)
+				} else {
+					sec, ok = ad.EvaluateAttrNumber(it.Col)
+				}
 				if !ok {
 					drop = true // undefined bucket timestamp: row falls out of the series
 					break
@@ -2484,7 +2655,10 @@ func (e *Executor) execAggregateBucket(st *Statement) (*Result, error) {
 	res := &Result{IsSelect: true, Columns: proj.columns()}
 	for _, key := range order {
 		g := groups[key]
-		vals := reduceAggs(st, g.ads)
+		vals, err := reduceAggs(st, g.ads)
+		if err != nil {
+			return nil, err
+		}
 		if !proj.keep(g.vals, vals) {
 			continue
 		}
@@ -2527,7 +2701,7 @@ func bucketFloorSec(sec float64, width int64) (int64, bool) {
 // select over the row's member ad, so it is compiled once and evaluated per row. An argument
 // that does not compile reads as undefined, which the reducers already skip.
 func aggArgEval(arg string) func(*classad.ClassAd) classad.Value {
-	if !strings.Contains(arg, ".") {
+	if isBareIdent(arg) {
 		return func(ad *classad.ClassAd) classad.Value { return ad.EvaluateAttr(arg) }
 	}
 	ex, err := classad.ParseExpr(arg)
@@ -2537,7 +2711,7 @@ func aggArgEval(arg string) func(*classad.ClassAd) classad.Value {
 	return func(ad *classad.ClassAd) classad.Value { return ex.Eval(ad) }
 }
 
-func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
+func aggregateAds(it AggCall, ads []*classad.ClassAd) (string, error) {
 	// A conditional aggregate sees only its own rows. The client-side paths reduce over ads
 	// rather than projected values, so the filter is applied here -- if it were skipped the
 	// AS OF and time_bucket paths would quietly answer the unfiltered question.
@@ -2545,10 +2719,15 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 		ads = filterAds(it.Filter, ads)
 	}
 	argOf := aggArgEval(it.Arg)
+	// A registered aggregate is reduced by itself, as the server reduces it -- including one
+	// registered under a distribution aggregate's name, which takes precedence over the built-in.
+	if aggFunc(strings.ToUpper(it.Func)) == db.AggUser {
+		return userAggText(it.Func, argOf, ads)
+	}
 	switch strings.ToUpper(it.Func) {
 	case "COUNT":
 		if it.Arg == "*" || it.Arg == "" {
-			return strconv.Itoa(len(ads))
+			return strconv.Itoa(len(ads)), nil
 		}
 		n := 0
 		for _, ad := range ads {
@@ -2556,7 +2735,7 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 				n++
 			}
 		}
-		return strconv.Itoa(n)
+		return strconv.Itoa(n), nil
 	case aggCountDistinct:
 		// Keyed on the rendered value, as the server's reducer and the group tuple both are,
 		// so all three agree on what "the same value" is. Undefined is not a value.
@@ -2566,7 +2745,7 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 				seen[valueDisplay(v)] = struct{}{}
 			}
 		}
-		return strconv.Itoa(len(seen))
+		return strconv.Itoa(len(seen)), nil
 	case "SUM", "AVG", "MIN", "MAX":
 		var sum, min, max float64
 		n := 0
@@ -2585,20 +2764,99 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 			n++
 		}
 		if n == 0 {
-			return "" // no numeric values
+			return "", nil // no numeric values
 		}
 		switch strings.ToUpper(it.Func) {
 		case "SUM":
-			return trimFloat(sum)
+			return trimFloat(sum), nil
 		case "AVG":
-			return trimFloat(sum / float64(n))
+			return trimFloat(sum / float64(n)), nil
 		case "MIN":
-			return trimFloat(min)
+			return trimFloat(min), nil
 		default:
-			return trimFloat(max)
+			return trimFloat(max), nil
+		}
+	case "MEDIAN", "PERCENTILE", "APPROX_MEDIAN", "APPROX_PERCENTILE", "STDDEV":
+		// Client-side, the exact answer stands in for the approximate one.
+		var xs []classad.Value
+		for _, ad := range ads {
+			if v := argOf(ad); v.IsInteger() || v.IsReal() {
+				xs = append(xs, v)
+			}
+		}
+		return distributionText(strings.ToUpper(it.Func), it.Param, xs)
+	}
+	return "", nil
+}
+
+// userAggText reduces the registered aggregate name over ads client-side with the server's own
+// engine, rendering as the server renders. "" when the reduction fails.
+func userAggText(name string, argOf func(*classad.ClassAd) classad.Value, ads []*classad.ClassAd) (string, error) {
+	spec := db.AggSpec{Func: db.AggUser, UserFunc: name, Arg: "x"}
+	rows := func(yield func([]classad.Value) bool) {
+		for _, ad := range ads {
+			if !yield([]classad.Value{argOf(ad)}) {
+				return
+			}
 		}
 	}
-	return ""
+	out, err := db.AggregateValues(rows, []string{"x"}, nil, []db.AggSpec{spec}, nil, []int{0}, nil)
+	if err != nil {
+		return "", fmt.Errorf("aggregate %s: %w", name, err)
+	}
+	return out[0].Values[0], nil
+}
+
+// isDistributionAgg reports whether fn is MEDIAN, PERCENTILE, their APPROX_ forms or STDDEV.
+func isDistributionAgg(fn string) bool {
+	switch strings.ToUpper(fn) {
+	case "MEDIAN", "PERCENTILE", "APPROX_MEDIAN", "APPROX_PERCENTILE", "STDDEV":
+		return true
+	}
+	return false
+}
+
+// distributionText is the client-side MEDIAN/PERCENTILE/STDDEV over xs (integers and reals),
+// computed and rendered as the server computes and renders them: db.ReduceValues runs the server's
+// own reduction over the values, so an integer stays an integer and a rank is the server's rank.
+// "" for no number (STDDEV: fewer than two), as the other client-side reductions say "no value";
+// a reduction that fails is an error, never an empty cell.
+//
+// The selector is the BUILT-IN's, never aggFunc's: fn reaches here only when no site aggregate of
+// its name is registered, and the approximate forms are answered as the exact PERCENTILE, whose
+// name a registered aggregate may hold.
+func distributionText(fn string, p float64, xs []classad.Value) (string, error) {
+	var f dbrpc.AggFunc
+	switch fn {
+	case "MEDIAN":
+		f = dbrpc.AggMedian
+	case "PERCENTILE":
+		f = dbrpc.AggPercentile
+	case "STDDEV":
+		f = dbrpc.AggStddev
+	case "APPROX_MEDIAN": // the exact answer stands in, at the rank the sketch answers
+		f, p = dbrpc.AggPercentile, 0.5
+	case "APPROX_PERCENTILE":
+		f = dbrpc.AggPercentile
+	default:
+		return "", fmt.Errorf("%s is not a distribution aggregate", fn)
+	}
+	spec := dbrpc.AggSpec{Func: f, Arg: "x", Param: p}
+	rows := func(yield func([]classad.Value) bool) {
+		for _, x := range xs {
+			if !yield([]classad.Value{x}) {
+				return
+			}
+		}
+	}
+	out, err := db.AggregateValues(rows, []string{"x"}, nil, []db.AggSpec{spec}, nil, []int{0}, nil)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", fn, err)
+	}
+	if out[0].TypedValues[0].IsUndefined() {
+		return "", nil
+	}
+	return out[0].Values[0], nil
 }
 
 // numValue extracts a float from an integer/real ClassAd value.
@@ -2639,6 +2897,11 @@ func parseAsOf(s string) (time.Time, error) {
 
 // aggFunc maps a SQL aggregate name to the dbrpc function code.
 func aggFunc(name string) dbrpc.AggFunc {
+	// A site aggregate registered under a distribution aggregate's name keeps that name: it was
+	// there before the built-in, and a query naming it means it (see db.RegisterAggregate).
+	if isDistributionAgg(name) && isUserAggName(name) {
+		return db.AggUser
+	}
 	switch name {
 	case "SUM":
 		return dbrpc.AggSum
@@ -2652,6 +2915,16 @@ func aggFunc(name string) dbrpc.AggFunc {
 		return dbrpc.AggCountDistinct
 	case "COUNT":
 		return dbrpc.AggCount
+	case "MEDIAN":
+		return dbrpc.AggMedian
+	case "PERCENTILE":
+		return dbrpc.AggPercentile
+	case "APPROX_MEDIAN":
+		return dbrpc.AggApproxMedian
+	case "APPROX_PERCENTILE":
+		return dbrpc.AggApproxPercentile
+	case "STDDEV":
+		return dbrpc.AggStddev
 	}
 	// A name the site installed. It has to be checked AFTER the built-ins, which may not be
 	// shadowed, and before the fallback below -- an aggregate mapped to the wrong selector is
@@ -3275,4 +3548,14 @@ func unquoteClassAd(lit string) string {
 func trimFloat(f float64) string {
 	s := strconv.FormatFloat(f, 'g', -1, 64)
 	return s
+}
+
+// bucketExprNumber evaluates a time_bucket expression over one ad, as a number.
+func bucketExprNumber(src string, ad *classad.ClassAd) (float64, bool) {
+	ex, err := classad.ParseExpr(src)
+	if err != nil {
+		return 0, false
+	}
+	f, err := ex.Eval(ad).NumberValue()
+	return f, err == nil
 }
