@@ -42,6 +42,10 @@ type Config struct {
 	// Claim takes ownership of the schedules table, when a table that was not adoptable at
 	// start-up has since been dropped or emptied. Nil: nothing to claim.
 	Claim func() error
+	// Trust holds the token of the MetaTable record this daemon trusts (see TrustStore). Nil
+	// keeps it in memory, which suits an in-memory catalog; a persistent catalog needs a store
+	// under its directory, or every restart would find its own record untrusted.
+	Trust *TrustStore
 }
 
 // Scheduler keeps the schedules and starts their runs.
@@ -121,6 +125,9 @@ func New(cfg Config) *Scheduler {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	if cfg.Trust == nil {
+		cfg.Trust = NewTrustStore("")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Scheduler{cfg: cfg, log: log, ctx: ctx, cancel: cancel, entries: map[string]*entry{},
 		busy: map[string]int{}, settled: map[string]time.Time{}}
@@ -153,7 +160,9 @@ func (s *Scheduler) Disable(reason string) {
 // metaKey). It is a separate table, owned by the daemon from start-up whatever state the
 // schedules table is in, so no session can write the record -- unlike anything inside a
 // schedules table that may have begun life as a client's. It replicates like any other table,
-// so a promoted follower adopts what its leader created.
+// so a promoted follower adopts what its leader created. The record is trusted only when its
+// AttrToken matches the daemon's TrustStore, which covers a MetaTable a client created before
+// the daemon owned the name.
 const MetaTable = "schedule_meta"
 
 const metaKey = "schedules"
@@ -165,27 +174,191 @@ func ReplicationOrder() map[string][]string {
 	return map[string][]string{repl.ScheduleTable: {MetaTable}}
 }
 
+// ReplicationReplay lists the tables a follower re-reads from the start in every replication
+// session (leaderfollower.ReplicatorConfig.Replay), so the upsert hook sees MetaTable's record
+// even when it arrived before the follower ran a build with the hook.
+func ReplicationReplay() []string { return []string{MetaTable} }
+
 // Adoptable reports why the existing table named schedules is not one this scheduler may take
-// over, or "" when it may: the table does not exist, MetaTable records that the scheduler
-// created it, or it holds no rows. A table someone else created and filled is left to them --
-// its rows are not run, whatever they contain.
+// over, or "" when it may: the table does not exist, MetaTable holds a record of the scheduler
+// creating it that the TrustStore vouches for, or it holds no rows. A table someone else created
+// and filled is left to them -- its rows are not run, whatever they contain.
 func (s *Scheduler) Adoptable() string {
+	_, reason := s.AdoptionState()
+	return reason
+}
+
+// The classes of reason a schedules table is not adopted (AdoptionState).
+const (
+	// NotAdoptedForeign: no record in MetaTable; the table is someone else's.
+	NotAdoptedForeign = "foreign"
+	// NotAdoptedNoToken: a record written before records carried a token (v0.33, v0.34).
+	NotAdoptedNoToken = "no_token"
+	// NotAdoptedTrustFile: the record has a token, and the daemon's trust file is missing,
+	// unreadable or holds no token.
+	NotAdoptedTrustFile = "trust_file"
+	// NotAdoptedMismatch: the record's token is not the one the trust file holds.
+	NotAdoptedMismatch = "mismatch"
+)
+
+// NotAdoptedClasses lists every class AdoptionState reports.
+func NotAdoptedClasses() []string {
+	return []string{NotAdoptedForeign, NotAdoptedNoToken, NotAdoptedTrustFile, NotAdoptedMismatch}
+}
+
+// AdoptionState is Adoptable with the class of its reason (NotAdoptedClasses); both are empty
+// when the table may be adopted.
+func (s *Scheduler) AdoptionState() (class, reason string) {
 	tbl, ok := s.cfg.Catalog.Table(repl.ScheduleTable)
 	if !ok {
-		return ""
+		return "", ""
 	}
-	if meta, ok := s.cfg.Catalog.Table(MetaTable); ok {
-		if _, ok := meta.LookupClassAd(metaKey); ok {
-			return ""
-		}
+	rec, haveRec := s.metaRecord()
+	if haveRec && s.cfg.Trust.Trusts(rec) {
+		return "", ""
 	}
+	empty := true
 	for _, key := range tbl.Keys() {
 		if !db.IsSystemKey(key) {
-			return fmt.Sprintf("a table named %s already exists and holds rows this scheduler did not "+
-				"write; drop or rename that table, then retry", repl.ScheduleTable)
+			empty = false
+			break
 		}
 	}
-	return ""
+	if empty {
+		return "", ""
+	}
+	if !haveRec {
+		return NotAdoptedForeign, fmt.Sprintf("a table named %s already exists and holds rows this scheduler did not "+
+			"write; drop or rename that table, then retry", repl.ScheduleTable)
+	}
+	const adopt = "inspect its rows (SELECT * FROM " + repl.ScheduleTable + "); if they are this daemon's " +
+		"schedules, ADOPT SCHEDULES keeps them"
+	tok, _ := rec.EvaluateAttrString(AttrToken)
+	switch {
+	case tok == "":
+		return NotAdoptedNoToken, fmt.Sprintf("the %s record of the %s table carries no adoption token "+
+			"(it was written by v0.33 or v0.34, or not by this daemon), so its schedules are not run; %s",
+			MetaTable, repl.ScheduleTable, adopt)
+	case s.cfg.Trust.Problem() != "":
+		return NotAdoptedTrustFile, fmt.Sprintf("the daemon's record of which %s it trusts is unusable (%s), "+
+			"so the %s table's schedules are not run; %s", MetaTable, s.cfg.Trust.Problem(), repl.ScheduleTable, adopt)
+	default:
+		where := "the daemon's trust store"
+		if p := s.cfg.Trust.Path(); p != "" {
+			where = p
+		}
+		return NotAdoptedMismatch, fmt.Sprintf("the %s record's adoption token does not match %s, so the %s "+
+			"table's schedules are not run; %s", MetaTable, where, repl.ScheduleTable, adopt)
+	}
+}
+
+// HasMetaRecord reports whether MetaTable holds a record of a schedules table, trusted or not.
+// The daemon keeps the schedules table claimed while one does, so no session can change the rows
+// an administrator is deciding whether to adopt.
+func (s *Scheduler) HasMetaRecord() bool {
+	_, ok := s.metaRecord()
+	return ok
+}
+
+func (s *Scheduler) metaRecord() (*classad.ClassAd, bool) {
+	meta, ok := s.cfg.Catalog.Table(MetaTable)
+	if !ok {
+		return nil, false
+	}
+	return meta.LookupClassAd(metaKey)
+}
+
+// Adopt takes the existing schedules table as this scheduler's, whatever its MetaTable record
+// says, and loads its rows -- definitions and status as they stand, with no restart. It is the
+// administrator's decision, for a table the scheduler will not adopt on its own: one recorded by
+// a release before records carried a token, or one whose record the daemon's trust file no
+// longer matches. Every row is still checked before it runs (see checkStored).
+func (s *Scheduler) Adopt(who string) (string, error) {
+	if !s.active() {
+		return "", ErrNotActive
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usableLocked(); err != nil {
+		return "", err
+	}
+	if _, ok := s.cfg.Catalog.Table(repl.ScheduleTable); !ok {
+		return "", fmt.Errorf("there is no %s table to adopt", repl.ScheduleTable)
+	}
+	class, _ := s.AdoptionState()
+	switch {
+	case class == "" && s.foreign == "":
+		return fmt.Sprintf("ADOPT SCHEDULES: the %s table is already this scheduler's", repl.ScheduleTable), nil
+	case class == NotAdoptedForeign:
+		// No record of the scheduler ever writing it, and unclaimed until now: any session could
+		// have written its rows. It is not adopted; dropping or emptying it frees the name.
+		return "", fmt.Errorf("the %s table was not created by a scheduler (%s holds no record of it) and is "+
+			"writable by any session, so it cannot be adopted; drop or rename it, or empty it, and CREATE "+
+			"SCHEDULE takes the name", repl.ScheduleTable, MetaTable)
+	}
+	if s.cfg.Claim != nil {
+		if err := s.cfg.Claim(); err != nil {
+			return "", fmt.Errorf("claiming the %s table: %w", repl.ScheduleTable, err)
+		}
+	}
+	meta, err := s.cfg.Catalog.CreateTable(MetaTable)
+	if err != nil {
+		return "", fmt.Errorf("opening %s: %w", MetaTable, err)
+	}
+	if err := stampMeta(meta, s.cfg.Trust, s.now()); err != nil {
+		return "", err
+	}
+	s.foreign = ""
+	s.loaded = false
+	s.loadLocked()
+	// Nothing runs at the moment of adoption: each adopted schedule's next run is one interval
+	// later, so an administrator who adopts in order to inspect or drop rows has that interval to
+	// do it in.
+	now := s.now()
+	unusable := 0
+	for _, e := range s.entries {
+		if e.broken != "" {
+			unusable++
+			continue
+		}
+		if due := now.Add(e.def.Every); e.nextDue.Before(due) {
+			e.nextDue = due
+		}
+	}
+	s.log.Info("schedules adopted", "by", who, "schedules", len(s.entries), "unusable", unusable)
+	return fmt.Sprintf("ADOPT SCHEDULES: %d schedule(s) in %s are now this scheduler's (%d unusable; "+
+		"they keep their definitions and status, and each runs next one interval from now)",
+		len(s.entries), repl.ScheduleTable, unusable), nil
+}
+
+// stampMeta writes the MetaTable record with a fresh token, keeping the creation time of a record
+// already there, and makes the trust store hold that token. The store is written first, so a
+// failure between the two leaves a record the store does not vouch for, never the reverse.
+func stampMeta(meta *db.DB, trust *TrustStore, now time.Time) error {
+	tok, err := newToken()
+	if err != nil {
+		return err
+	}
+	if err := trust.Set(tok); err != nil {
+		return fmt.Errorf("recording the %s token: %w", MetaTable, err)
+	}
+	created := now
+	if prev, ok := meta.LookupClassAd(metaKey); ok {
+		if t := getTime(prev, AttrCreatedAt); !t.IsZero() {
+			created = t
+		}
+	}
+	m := classad.New()
+	m.InsertAttr(AttrFormat, rowFormat)
+	m.InsertAttrString("Table", repl.ScheduleTable)
+	m.InsertAttrString(AttrToken, tok)
+	putTime(m, AttrCreatedAt, created)
+	tx := meta.Begin()
+	tx.NewClassAd(metaKey, m)
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("recording the %s table in %s: %w", repl.ScheduleTable, MetaTable, err)
+	}
+	return nil
 }
 
 // ErrNotActive is returned by Create and Drop on a node that does not run schedules.
@@ -259,6 +432,9 @@ func (s *Scheduler) Drop(name string) (string, error) {
 		return "", err
 	}
 	if err := s.recheckForeignLocked(); err != nil {
+		if class, _ := s.AdoptionState(); class != "" && class != NotAdoptedForeign {
+			return s.dropHeldLocked(name)
+		}
 		return "", err
 	}
 	e := s.findLocked(name)
@@ -283,6 +459,51 @@ func (s *Scheduler) Drop(name string) (string, error) {
 	}
 	s.log.Info("schedule dropped", "name", e.def.Name)
 	return note, nil
+}
+
+// dropHeldLocked removes a row from a schedules table that is held (recorded in MetaTable, not
+// trusted) without adopting the table, so an administrator can discard rows before ADOPT
+// SCHEDULES, or instead of it. Rows are matched by name, as DROP SCHEDULE matches; a table the
+// scheduler did not keep may hold several rows of one name, and all of them are removed.
+func (s *Scheduler) dropHeldLocked(name string) (string, error) {
+	tbl, ok := s.cfg.Catalog.Table(repl.ScheduleTable)
+	if !ok {
+		return "", fmt.Errorf("no such schedule: %s", name)
+	}
+	var keys []string
+	for _, k := range tbl.Keys() {
+		if db.IsSystemKey(k) {
+			continue
+		}
+		a, ok := tbl.LookupClassAd(k)
+		if !ok {
+			continue
+		}
+		n, _ := a.EvaluateAttrString(AttrName)
+		if n == "" {
+			n = k
+		}
+		if equalFold(n, name) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return "", fmt.Errorf("no such schedule: %s", name)
+	}
+	tx := tbl.Begin()
+	for _, k := range keys {
+		tx.DestroyClassAd(k)
+	}
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("removing schedule %s: %w", name, err)
+	}
+	s.log.Info("schedule dropped from the held schedules table", "name", name, "rows", len(keys))
+	rows := "its row"
+	if len(keys) > 1 {
+		rows = fmt.Sprintf("its %d rows", len(keys))
+	}
+	return fmt.Sprintf("DROP SCHEDULE %s (%s removed from the %s table, which is still not adopted; "+
+		"it never ran here)", name, rows, repl.ScheduleTable), nil
 }
 
 // Tick starts every schedule due at now.
@@ -639,15 +860,12 @@ func (s *Scheduler) tableLocked() (*db.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", MetaTable, err)
 	}
-	if _, ok := meta.LookupClassAd(metaKey); !ok {
-		m := classad.New()
-		m.InsertAttr(AttrFormat, rowFormat)
-		m.InsertAttrString("Table", repl.ScheduleTable)
-		putTime(m, AttrCreatedAt, s.now())
-		tx := meta.Begin()
-		tx.NewClassAd(metaKey, m)
-		if err := tx.Commit(); err != nil {
-			return nil, fmt.Errorf("recording the %s table in %s: %w", repl.ScheduleTable, MetaTable, err)
+	// The record is (re)written with a fresh token whenever the trust store does not vouch for
+	// the one there: this point is reached only once the schedules table was adoptable, so the
+	// table is now the scheduler's whatever the record said before.
+	if a, ok := meta.LookupClassAd(metaKey); !ok || !s.cfg.Trust.Trusts(a) {
+		if err := stampMeta(meta, s.cfg.Trust, s.now()); err != nil {
+			return nil, err
 		}
 	}
 	tbl, ok := s.cfg.Catalog.Table(repl.ScheduleTable)

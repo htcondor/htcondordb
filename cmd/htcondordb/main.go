@@ -44,6 +44,7 @@ import (
 	"github.com/htcondor/htcondordb/dbdir"
 	"github.com/htcondor/htcondordb/locate"
 	"github.com/htcondor/htcondordb/metrics"
+	"github.com/htcondor/htcondordb/schedule"
 	"github.com/htcondor/htcondordb/server"
 	"github.com/htcondor/htcondordb/userfunc"
 )
@@ -387,8 +388,27 @@ func run() error {
 	// live data. An encrypted snapshot is opened with this daemon's pool keys.
 	boot.mark("open-database")
 
-	if restoreFile := getStr(cfg, "HTCONDORDB_RESTORE_FILE"); restoreFile != "" {
-		if restored, rerr := svc.RestoreOnStartup(restoreFile); rerr != nil {
+	// The record of which schedule_meta row this daemon trusts lives under the database
+	// directory, outside the catalog (see schedule.TrustStore).
+	scheduleTrust := schedule.NewTrustStore(dbDir)
+	ha.scheduleTrust = scheduleTrust
+	// A restore that the daemon did not live through leaves the schedule_meta record set aside;
+	// put it back before anything reads it.
+	if rerr := scheduleTrust.RecoverSetAside(svc.Catalog()); rerr != nil {
+		return rerr
+	}
+	if restoreFile := getStr(cfg, "HTCONDORDB_RESTORE_FILE"); restoreFile != "" && fileExists(restoreFile) {
+		// The schedule_meta record is set aside first, so a record present after the restore is
+		// the snapshot's: the administrator chose it, so its schedules are this daemon's. Without
+		// one in the snapshot the record set aside is put back.
+		if herr := scheduleTrust.SetAsideForRestore(svc.Catalog()); herr != nil {
+			return herr
+		}
+		restored, rerr := svc.RestoreOnStartup(restoreFile)
+		if verr := scheduleTrust.FinishRestore(svc.Catalog()); verr != nil {
+			log.Warn(logging.DestinationGeneral, "restored schedules are not adopted", "err", verr.Error())
+		}
+		if rerr != nil {
 			return fmt.Errorf("restore-on-startup from %s: %w", restoreFile, rerr)
 		} else if restored {
 			log.Info(logging.DestinationGeneral, "restored database from snapshot", "file", restoreFile)
@@ -607,7 +627,7 @@ func run() error {
 	// schedules table, which this daemon owns so that the only way to add one is the
 	// ADMINISTRATOR command below. Runs happen only where writes are accepted under the HA mode,
 	// and stop (cancelled, then joined) before svc.Close.
-	sched := newScheduler(svc, ha.runsSchedules, d.Slog())
+	sched := newScheduler(svc, scheduleTrust, ha.runsSchedules, d.Slog())
 	adoptSchedules(sched, svc.Owners())
 	ha.restrictSchedules(sched)
 	defer sched.Close()

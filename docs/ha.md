@@ -51,6 +51,16 @@ htcondordb-cli -addr '<db2.example.org:9618?sock=htcondordb>' -e "SELECT COUNT(*
 htcondordb-cli -addr '<db1.example.org:9618?sock=htcondordb>' -e "DELETE FROM machines WHERE Name == \"old.example.org\""
 ```
 
+A `PRIMARY KEY` declaration is table metadata, not a row, so no change event
+carries it. A follower reads every table's key from the leader when its session
+opens, then again every `DiscoverInterval` (5 seconds). An `ALTER TABLE … PRIMARY
+KEY` on the leader therefore reaches followers up to 5 seconds after its rows'
+writes do. A follower promoted inside that window keeps the old key: its
+`INSERT … SELECT` and schedule runs derive row keys from the old declaration.
+Promotion is a restart with `HTCONDORDB_ROLE = leader`; if the old leader was
+lost within seconds of an `ALTER`, repeat it on the new leader
+(`ALTER TABLE t DROP PRIMARY KEY`, then `ALTER TABLE t ADD PRIMARY KEY (…)`).
+
 ### Check it
 
 Each daemon logs its mode as it starts:

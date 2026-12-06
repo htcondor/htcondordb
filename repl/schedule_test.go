@@ -87,6 +87,12 @@ func TestExecScheduleUsesTheControlHook(t *testing.T) {
 	if got[1].Action != "drop" || got[1].Name != "s" {
 		t.Errorf("drop request = %+v", got[1])
 	}
+	if _, err := e.ExecString(`ADOPT SCHEDULES`); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[2].Action != "adopt" {
+		t.Errorf("ADOPT SCHEDULES sent %+v", got[len(got)-1])
+	}
 
 	bare := NewExecutor(nil, ExecConfig{})
 	if _, err := bare.ExecString(`DROP SCHEDULE s`); err == nil || !strings.Contains(err.Error(), "not available") {

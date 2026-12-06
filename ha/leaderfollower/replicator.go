@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	"github.com/htcondor/htcondordb/watchfeed"
@@ -67,6 +68,20 @@ type ReplicatorConfig struct {
 	// meaning depends on another -- a record that says how to read it -- then never reaches
 	// this follower ahead of it. A named table the leader does not have is not waited for.
 	Order map[string][]string
+
+	// OnUpsert, if set, is called after each replicated row is applied, with the row as the
+	// leader sent it. It is how a follower learns that a row came from the leader rather than
+	// from local state (see schedule.TrustStore). An error is logged at ERROR and replication
+	// goes on; a table in Replay hands its rows over again in the next session.
+	OnUpsert func(table, key string, ad *classad.ClassAd) error
+
+	// Replay lists tables read from the leader from the start in every session, their persisted
+	// cursors ignored, so every row passes OnUpsert again. The local copy is not cleared first:
+	// rows are replaced in place, and rows the leader no longer has are deleted once the replay
+	// has caught up, so the table never passes through empty. It is not counted or logged as a
+	// resync. It is for small tables whose rows OnUpsert must have seen, even when they arrived
+	// before the hook existed (a follower upgraded after the leader).
+	Replay []string
 }
 
 // Replicator streams the leader's per-table commits into the local catalog.
@@ -344,7 +359,13 @@ func (r *Replicator) watchTable(ctx context.Context, client *dbrpc.Client, table
 	if err != nil {
 		return err
 	}
-	events, stop, wireForm, err := watchfeed.Watch(ctx, client, table, r.cursorFor(table))
+	cursor := r.cursorFor(table)
+	// replayed collects the keys a Replay table's catch-up delivers; nil for other tables.
+	var replayed map[string]struct{}
+	if slices.Contains(r.cfg.Replay, table) {
+		cursor, replayed = nil, map[string]struct{}{}
+	}
+	events, stop, wireForm, err := watchfeed.Watch(ctx, client, table, cursor)
 	if err != nil {
 		return err
 	}
@@ -357,6 +378,21 @@ func (r *Replicator) watchTable(ctx context.Context, client *dbrpc.Client, table
 		case ev, ok := <-events:
 			if !ok {
 				return errStreamEnded
+			}
+			if replayed != nil {
+				switch ev.Kind {
+				case wkReset:
+					// The local copy is replaced row by row, not cleared.
+					r.setCursor(table, ev.Cursor)
+					continue
+				case wkUpsert:
+					replayed[ev.Key] = struct{}{}
+				case wkSynced:
+					if err := dropUnreplayed(local, replayed); err != nil {
+						return err
+					}
+					replayed = nil
+				}
 			}
 			if err := r.applyEvent(local, table, ev); err != nil {
 				return err
@@ -387,6 +423,11 @@ func (r *Replicator) applyEvent(local *db.DB, table string, ev watchfeed.Event) 
 		if err := tx.CommitNondurable(); err != nil {
 			return err
 		}
+		if r.cfg.OnUpsert != nil {
+			if err := r.cfg.OnUpsert(table, ev.Key, ev.Ad); err != nil {
+				r.log.Error("replication: upsert hook failed", "table", table, "key", ev.Key, "err", err.Error())
+			}
+		}
 	case wkDelete:
 		tx := local.Begin()
 		tx.DestroyClassAd(ev.Key)
@@ -397,6 +438,27 @@ func (r *Replicator) applyEvent(local *db.DB, table string, ev watchfeed.Event) 
 	r.applied.Add(1)
 	r.setCursor(table, ev.Cursor)
 	return nil
+}
+
+// dropUnreplayed deletes the local rows a replay did not deliver: rows the leader no longer has.
+func dropUnreplayed(local *db.DB, replayed map[string]struct{}) error {
+	var stale []string
+	for _, k := range local.Keys() {
+		if db.IsSystemKey(k) {
+			continue
+		}
+		if _, ok := replayed[k]; !ok {
+			stale = append(stale, k)
+		}
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	tx := local.Begin()
+	for _, k := range stale {
+		tx.DestroyClassAd(k)
+	}
+	return tx.CommitNondurable()
 }
 
 // clearTable removes every key from a table (for a full resync).

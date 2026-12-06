@@ -44,6 +44,10 @@ type haRuntime struct {
 	forceReadOnly bool
 
 	coord *consistent.Coordinator // set in consistent mode
+
+	// scheduleTrust learns, on a follower, the schedule_meta record that arrived from the
+	// leader, so this node adopts the replicated schedules if it is promoted.
+	scheduleTrust *schedule.TrustStore
 }
 
 // detectHA reads the HA knobs and validates them.
@@ -138,6 +142,10 @@ func (h *haRuntime) startFollower(ctx context.Context, d *daemon.Daemon, cfg *co
 		// schedule_meta before schedules, so a promoted follower never holds schedule rows
 		// without the record that the scheduler created their table.
 		Order: schedule.ReplicationOrder(),
+		// Trust the schedule_meta record the leader sent: only its daemon writes it there. It is
+		// re-read in every session, so a follower upgraded after the record arrived sees it too.
+		OnUpsert: h.observeReplicated,
+		Replay:   schedule.ReplicationReplay(),
 	})
 	if err != nil {
 		return err
@@ -149,6 +157,14 @@ func (h *haRuntime) startFollower(ctx context.Context, d *daemon.Daemon, cfg *co
 		}
 	}()
 	return nil
+}
+
+// observeReplicated hands a replicated row to the schedule trust store.
+func (h *haRuntime) observeReplicated(table, key string, ad *classad.ClassAd) error {
+	if h.scheduleTrust == nil {
+		return nil
+	}
+	return h.scheduleTrust.ObserveReplicated(table, key, ad)
 }
 
 // followerCursorFile is the directory where the follower persists its per-table stream

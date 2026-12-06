@@ -57,7 +57,8 @@ func TestReplicatorReplicatesPrimaryKeys(t *testing.T) {
 // The promotion happens the moment the schedule's row is on the follower, which is the window
 // the replication order closes: schedule_meta, the record that the scheduler created the table,
 // is caught up before the schedules table starts replicating, so a schedules row never reaches
-// the follower without it.
+// the follower without it. The follower trusts that record because the replicator's upsert hook
+// saw it arrive from the leader; the promoted scheduler reads the same trust store.
 func TestPromotedFollowerRunsReplicatedSchedule(t *testing.T) {
 	lcat := newCat(t)
 	jobs, _ := lcat.CreateTable("jobs")
@@ -75,13 +76,21 @@ func TestPromotedFollowerRunsReplicatedSchedule(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f := follow(t, lcat, ReplicatorConfig{Order: schedule.ReplicationOrder()})
+	stateDir := t.TempDir() // the follower's database directory
+	trust := schedule.NewTrustStore(stateDir)
+	f := follow(t, lcat, ReplicatorConfig{Order: schedule.ReplicationOrder(), OnUpsert: trust.ObserveReplicated})
 	waitFor(t, 5*time.Second, func() bool {
 		return has(f.cat, repl.ScheduleTable, "rollup") && has(f.cat, "jobs", "2.0") && pkIs(f.cat, "daily", []string{"Owner"})
 	}, "the schedule, its source and its target's key on the follower")
 	f.stop() // the leader is gone; this node is promoted
 
-	promoted := schedule.New(schedule.Config{Catalog: f.cat,
+	// Without the record of its arrival the same table is someone else's.
+	untrusting := schedule.New(schedule.Config{Catalog: f.cat})
+	defer untrusting.Close()
+	if untrusting.Adoptable() == "" {
+		t.Fatal("a schedules table adopted with no trusted record of the scheduler creating it")
+	}
+	promoted := schedule.New(schedule.Config{Catalog: f.cat, Trust: schedule.NewTrustStore(stateDir),
 		Run: schedule.LoopbackRunner(f.server(), dbrpc.ServeOptions{})})
 	defer promoted.Close()
 	if reason := promoted.Adoptable(); reason != "" {

@@ -15,6 +15,9 @@ type ScheduleStats struct {
 	// Unusable counts the stored schedules that will not run because their row failed its
 	// check, by class of reason. A class with none is reported as 0 when it is present here.
 	Unusable map[string]int
+	// NotAdopted is 1 for the class of reason the existing schedules table is not run at all
+	// (none of its rows), 0 for the other classes; nil reports nothing.
+	NotAdopted map[string]int
 }
 
 // Schedule is one schedule's counters. Runs, Failures and Skips are totals since the schedule
@@ -42,7 +45,7 @@ type scheduleCollector struct {
 	now   func() time.Time
 
 	active, running, runs, failures, skips, duration, covered, lag *prometheus.Desc
-	retention, unusable                                            *prometheus.Desc
+	retention, unusable, notAdopted                                *prometheus.Desc
 }
 
 // NewScheduleCollector builds the schedule collector. Pass it to Handler as an extra collector.
@@ -74,6 +77,11 @@ func newScheduleCollector(stats func() ScheduleStats, now func() time.Time) *sch
 		retention: d("retention_exceeded",
 			"1 if the latest run was refused because the schedule's window reaches further back than "+
 				"the source archive's retention now keeps, else 0.", labels),
+		notAdopted: d("not_adopted",
+			"1 for the reason the existing schedules table is not this scheduler's and none of its rows run "+
+				"(foreign: no schedule_meta record; no_token: recorded by v0.33/v0.34; trust_file: the "+
+				"daemon's trust file is missing or unreadable; mismatch: the record's token is not the trust "+
+				"file's), else 0. ADOPT SCHEDULES takes a table that is this daemon's.", []string{"reason"}),
 		unusable: d("unusable",
 			"Stored schedules that will not run because their row failed its check, by class of reason. "+
 				"DROP SCHEDULE removes one.", []string{"reason"}),
@@ -94,6 +102,9 @@ func (c *scheduleCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(c.active, prometheus.GaugeValue, active)
 	for reason, n := range s.Unusable {
 		ch <- prometheus.MustNewConstMetric(c.unusable, prometheus.GaugeValue, float64(n), reason)
+	}
+	for reason, n := range s.NotAdopted {
+		ch <- prometheus.MustNewConstMetric(c.notAdopted, prometheus.GaugeValue, float64(n), reason)
 	}
 	now := c.now()
 	for _, sc := range s.Schedules {

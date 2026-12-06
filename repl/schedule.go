@@ -11,6 +11,7 @@ import (
 //
 //	CREATE SCHEDULE <name> EVERY '<interval>' AS INSERT INTO <table> SELECT ...;
 //	DROP SCHEDULE <name>;
+//	ADOPT SCHEDULES;
 //
 // The shell parses and checks the statement, and the daemon stores it and runs it: the
 // definition is a row in the daemon-owned ScheduleTable, and every run is the statement's text
@@ -46,7 +47,7 @@ type ScheduleSpec struct {
 
 // ScheduleRequest is what ExecConfig.ScheduleControl carries to the daemon.
 type ScheduleRequest struct {
-	Action    string // "create" or "drop"
+	Action    string // "create", "drop" or "adopt"
 	Name      string
 	Every     int64
 	EveryText string
@@ -223,6 +224,8 @@ func StatementKindName(st *Statement) string {
 		return "CREATE SCHEDULE"
 	case StmtDropSchedule:
 		return "DROP SCHEDULE"
+	case StmtAdoptSchedules:
+		return "ADOPT SCHEDULES"
 	}
 	return "an unknown statement"
 }
@@ -233,13 +236,16 @@ func (e *Executor) execSchedule(st *Statement) (*Result, error) {
 		return nil, fmt.Errorf("schedules are not available on this connection")
 	}
 	if e.txActive {
-		return nil, fmt.Errorf("CREATE/DROP SCHEDULE cannot run inside a transaction")
+		return nil, fmt.Errorf("%s cannot run inside a transaction", StatementKindName(st))
 	}
 	sp := st.Schedule
 	req := ScheduleRequest{Action: "drop", Name: sp.Name}
-	if st.Kind == StmtCreateSchedule {
+	switch st.Kind {
+	case StmtCreateSchedule:
 		req = ScheduleRequest{Action: "create", Name: sp.Name, Every: sp.Every, EveryText: sp.EveryText,
 			Statement: sp.Body, Dialect: e.dialect.String()}
+	case StmtAdoptSchedules:
+		req = ScheduleRequest{Action: "adopt"}
 	}
 	note, err := e.schedCtl(req)
 	if err != nil {

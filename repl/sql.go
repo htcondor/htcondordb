@@ -159,6 +159,9 @@ const (
 	// DROP SCHEDULE <name>. The daemon stores and runs them; see schedule.go.
 	StmtCreateSchedule
 	StmtDropSchedule
+	// StmtAdoptSchedules is ADOPT SCHEDULES: the administrator tells the daemon to take an
+	// existing schedules table as its own (see schedule.go).
+	StmtAdoptSchedules
 )
 
 // Statement is one parsed SQL-like statement.
@@ -682,6 +685,11 @@ func (p *parser) parseStatement() (*Statement, error) {
 		return p.parseMatch()
 	case p.takeKeyword("WATCH"):
 		return p.parseWatch()
+	case p.takeKeyword("ADOPT"):
+		if !p.takeKeyword("SCHEDULES") {
+			return nil, fmt.Errorf("expected SCHEDULES after ADOPT")
+		}
+		return &Statement{Kind: StmtAdoptSchedules, Schedule: &ScheduleSpec{}}, nil
 	case p.takeKeyword("BEGIN"), p.takeKeyword("START"):
 		return p.parseTransaction(StmtBegin)
 	case p.takeKeyword("COMMIT"), p.takeKeyword("END"):
