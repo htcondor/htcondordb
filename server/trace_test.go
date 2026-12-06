@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/PelicanPlatform/classad/collections"
+	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -30,9 +32,17 @@ const trustedPeer = "apiserver@example.org"
 // requests into rec, through the same tracing.Hook and sampler the daemon installs.
 func newTracedService(t *testing.T, rec *tracetest.SpanRecorder) *Service {
 	t.Helper()
+	return newTracedServiceIn(t, rec, "")
+}
+
+// newTracedServiceIn is newTracedService with its catalog in dir, persistent unless dir is
+// empty: an archive table needs one.
+func newTracedServiceIn(t testing.TB, rec *tracetest.SpanRecorder, dir string) *Service {
+	t.Helper()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec), sdktrace.WithSampler(tracing.Sampler()))
 	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
 	svc, err := New(Config{
+		Dir:                dir,
 		Authorize:          func(_, _, _ string) bool { return true },
 		DisableMaintenance: true,
 		TraceRequest:       tracing.Hook(tp),
@@ -46,7 +56,7 @@ func newTracedService(t *testing.T, rec *tracetest.SpanRecorder) *Service {
 }
 
 // dialTraced connects as trustedPeer; see dialTracedAs.
-func dialTraced(t *testing.T, svc *Service, level Level) *dbrpc.Client {
+func dialTraced(t testing.TB, svc *Service, level Level) *dbrpc.Client {
 	t.Helper()
 	return dialTracedAs(t, svc, level, trustedPeer)
 }
@@ -54,7 +64,7 @@ func dialTraced(t *testing.T, svc *Service, level Level) *dbrpc.Client {
 // dialTracedAs serves one in-memory connection with the options handleSession builds for a
 // peer authorized as user, and returns a client that knows the server's advertisement (so
 // it may send a trace context) and forwards the OpenTelemetry span context of each call's ctx.
-func dialTracedAs(t *testing.T, svc *Service, level Level, user string) *dbrpc.Client {
+func dialTracedAs(t testing.TB, svc *Service, level Level, user string) *dbrpc.Client {
 	t.Helper()
 	opts := svc.ServeOptions(level, "")
 	opts.Peer = user
@@ -434,5 +444,98 @@ func TestTraceRequestQueryPhases(t *testing.T) {
 			t.Errorf("child span %q [%v, %v] outside the server span [%v, %v]",
 				ch.Name(), ch.StartTime(), ch.EndTime(), s.StartTime(), s.EndTime())
 		}
+	}
+}
+
+// TestTraceRequestTopKSpans runs a top-K against a history archive and checks the span tree the
+// daemon exports for it: the server span with the ORDER BY and the cutoff's scan counts, a span per
+// pass the top-K ran, and any sequential phase drawn under the pass that ran it.
+func TestTraceRequestTopKSpans(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	svc := newTracedServiceIn(t, rec, t.TempDir())
+	a, err := svc.Catalog().CreateArchiveTable("history", db.ArchiveConfig{SegmentSize: 1 << 13, ZoneAttrs: []string{"EnteredHistoryTime"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3000 {
+		ad := fmt.Sprintf("ClusterId = %d\nProcId = 0\nOwner = \"user%d\"\nJobStatus = %d\nEnteredHistoryTime = %d\n",
+			i, i%7, 3+i%2, 1700000000+i)
+		if err := a.AppendOld(ad); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	a.BuildAndEnableSchemaScan(2000, 4)
+
+	c := dialTraced(t, svc, LevelRead)
+	proj := []string{"ClusterId", "ProcId", "Owner", "EnteredHistoryTime"}
+	for _, tc := range []struct {
+		name, constraint, pass string
+	}{
+		{"numeric filter: cutoff, then projection", "JobStatus == 4", "dbrpc.topk.project"},
+		{"string filter: zone-ordered walk", `Owner == "user3"`, "dbrpc.topk.zone_walk"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(rec.Ended())
+			var rows []string
+			s, children := serverSpan(t, rec, func(ctx context.Context) error {
+				var err error
+				rows, err = c.TopK(ctx, "history", tc.constraint, proj, "EnteredHistoryTime", true, 25)
+				return err
+			})
+			if len(rows) != 25 || s.Name() != "dbrpc.TopK" {
+				t.Fatalf("%s returned %d rows, want dbrpc.TopK with 25", s.Name(), len(rows))
+			}
+			attrs := spanAttrs(s)
+			wantStr(t, attrs, "db.collection.name", "history")
+			wantStr(t, attrs, "dbrpc.query.order_attr", "EnteredHistoryTime")
+			wantInt(t, attrs, "dbrpc.query.limit", 25)
+			wantInt(t, attrs, "dbrpc.query.rows", 25)
+			if v := attrs["dbrpc.query.order_desc"]; !v.AsBool() {
+				t.Error("dbrpc.query.order_desc is not true")
+			}
+			if v := attrs["dbrpc.scan.segments_total"]; v.AsInt64() == 0 {
+				t.Error("the server span carries no scan counts")
+			}
+			var names []string
+			byName := map[string]sdktrace.ReadOnlySpan{}
+			for _, ch := range children {
+				names = append(names, ch.Name())
+				byName[ch.Name()] = ch
+				if ch.StartTime().Before(s.StartTime()) || ch.EndTime().After(s.EndTime()) {
+					t.Errorf("child %s outside the server span", ch.Name())
+				}
+			}
+			for _, want := range []string{"dbrpc.topk.cutoff", tc.pass, "dbrpc.encode"} {
+				if byName[want] == nil {
+					t.Errorf("children %v: no %s", names, want)
+				}
+			}
+			if p := byName[tc.pass]; p != nil {
+				pa := spanAttrs(p)
+				wantInt(t, pa, "dbrpc.step.rows", 25)
+				if pa["dbrpc.step.segments_scanned"].AsInt64() == 0 {
+					t.Errorf("%s scanned no segment", tc.pass)
+				}
+			}
+			// Every phase drawn inside a pass's interval is that pass's child, not the server
+			// span's. (Which phases are drawn at all depends on whether each ran in one
+			// stretch this time; see tracing.phaseSpans.)
+			for _, g := range rec.Ended()[before:] {
+				if !strings.HasPrefix(g.Name(), "dbrpc.phase.") {
+					continue
+				}
+				for _, st := range children {
+					if strings.HasPrefix(st.Name(), "dbrpc.phase.") || g.StartTime().Before(st.StartTime()) || g.EndTime().After(st.EndTime()) {
+						continue
+					}
+					if g.Parent().SpanID() != st.SpanContext().SpanID() {
+						t.Errorf("%s lies inside %s but is not its child", g.Name(), st.Name())
+					}
+				}
+			}
+		})
 	}
 }

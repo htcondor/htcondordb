@@ -505,3 +505,109 @@ func TestPhaseSpans(t *testing.T) {
 		}
 	}
 }
+
+// TestStepSpans: a query that reports steps draws a span per step under the server span, at the
+// times it ran and with its counts, and each sequential phase under the step that holds it. A top-K
+// also reports its ORDER BY on the server span.
+func TestStepSpans(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec), sdktrace.WithSampler(Sampler()))
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+	hook := Hook(tp)
+
+	start := time.Now().Add(-time.Second)
+	var q dbrpc.TracedQuery
+	q.Op, q.Table, q.Limit, q.Rows, q.Duration = "TopK", "history", 50, 50, 100*time.Millisecond
+	q.OrderAttr, q.Desc = "EnteredHistoryTime", true
+	p := &q.Phases
+	p.Start = start
+	at := func(ph collections.Phase, from, to time.Duration) { p.Add(ph, start.Add(from), start.Add(to)) }
+	step := func(s collections.Step, o collections.StepOutcome, from, to time.Duration, rows, scanned, skipped int32) {
+		p.Steps[p.NSteps] = collections.StepSpan{Step: s, Outcome: o, First: from, End: to, Rows: rows,
+			SegmentsScanned: scanned, SegmentsSkipped: skipped}
+		p.NSteps++
+	}
+	at(collections.PhaseParse, 0, 1*time.Millisecond) // before any step: under the server span
+	step(collections.StepTopKCutoff, collections.OutcomeDeclined, 1*time.Millisecond, 2*time.Millisecond, 0, 0, 0)
+	step(collections.StepTopKZoneWalk, collections.OutcomeNone, 2*time.Millisecond, 90*time.Millisecond, 50, 3, 40)
+	at(collections.PhasePlan, 2*time.Millisecond, 4*time.Millisecond)
+	at(collections.PhaseRecords, 4*time.Millisecond, 90*time.Millisecond)
+	step(collections.StepEncode, collections.OutcomeNone, 90*time.Millisecond, 99*time.Millisecond, 50, 0, 0)
+	at(collections.PhaseEncode, 90*time.Millisecond, 99*time.Millisecond)
+
+	end := hook(context.Background(), dbrpc.TracedRequest{
+		Op:    "TopK",
+		Trace: dbrpc.TraceContext{TraceID: [16]byte{1}, SpanID: [8]byte{2}, Flags: 1},
+	})
+	end(dbrpc.TraceResult{HasQuery: true, Query: q})
+
+	ended := rec.Ended()
+	byName := map[string]sdktrace.ReadOnlySpan{}
+	for _, s := range ended {
+		byName[s.Name()] = s
+	}
+	server := byName["dbrpc.TopK"]
+	if server == nil {
+		t.Fatalf("no server span among %d", len(ended))
+	}
+	parentOf := map[string]string{
+		"dbrpc.phase.parse":    "dbrpc.TopK",
+		"dbrpc.topk.cutoff":    "dbrpc.TopK",
+		"dbrpc.topk.zone_walk": "dbrpc.TopK",
+		"dbrpc.encode":         "dbrpc.TopK",
+		"dbrpc.phase.plan":     "dbrpc.topk.zone_walk",
+		"dbrpc.phase.encode":   "dbrpc.encode",
+	}
+	if len(ended) != len(parentOf)+1 {
+		names := []string{}
+		for _, s := range ended {
+			names = append(names, s.Name())
+		}
+		t.Errorf("spans %v, want the server span and %d children", names, len(parentOf))
+	}
+	for name, parent := range parentOf {
+		s, ps := byName[name], byName[parent]
+		if s == nil || ps == nil {
+			t.Errorf("span %s or its parent %s missing", name, parent)
+			continue
+		}
+		if s.Parent().SpanID() != ps.SpanContext().SpanID() {
+			t.Errorf("%s is not a child of %s", name, parent)
+		}
+	}
+	walk := byName["dbrpc.topk.zone_walk"]
+	if walk != nil {
+		if !walk.StartTime().Equal(start.Add(2*time.Millisecond)) || !walk.EndTime().Equal(start.Add(90*time.Millisecond)) {
+			t.Errorf("zone walk span [%v, %v], want [2ms, 90ms] from the start", walk.StartTime().Sub(start), walk.EndTime().Sub(start))
+		}
+		a := map[attribute.Key]attribute.Value{}
+		for _, kv := range walk.Attributes() {
+			a[kv.Key] = kv.Value
+		}
+		for k, want := range map[attribute.Key]int64{"dbrpc.step.rows": 50, "dbrpc.step.segments_scanned": 3, "dbrpc.step.segments_skipped": 40} {
+			if a[k].AsInt64() != want {
+				t.Errorf("zone walk %s = %v, want %d", k, a[k].AsInterface(), want)
+			}
+		}
+		if _, ok := a["dbrpc.step.outcome"]; ok {
+			t.Error("a step with no outcome reports one")
+		}
+	}
+	if cut := byName["dbrpc.topk.cutoff"]; cut != nil {
+		found := false
+		for _, kv := range cut.Attributes() {
+			found = found || (kv.Key == "dbrpc.step.outcome" && kv.Value.AsString() == "declined")
+		}
+		if !found {
+			t.Error("cutoff span does not say it declined")
+		}
+	}
+	a := map[attribute.Key]attribute.Value{}
+	for _, kv := range server.Attributes() {
+		a[kv.Key] = kv.Value
+	}
+	if a["dbrpc.query.order_attr"].AsString() != "EnteredHistoryTime" || !a["dbrpc.query.order_desc"].AsBool() || a["dbrpc.query.limit"].AsInt64() != 50 {
+		t.Errorf("server span order_attr=%v order_desc=%v limit=%v, want EnteredHistoryTime, true, 50",
+			a["dbrpc.query.order_attr"].AsInterface(), a["dbrpc.query.order_desc"].AsInterface(), a["dbrpc.query.limit"].AsInterface())
+	}
+}
