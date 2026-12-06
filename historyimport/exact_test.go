@@ -9,6 +9,7 @@ import (
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db"
 
+	"github.com/htcondor/htcondordb/dropboxrestore"
 	"github.com/htcondor/htcondordb/internal/hardad"
 	"github.com/htcondor/htcondordb/oldad"
 )
@@ -138,5 +139,85 @@ func TestStatusAccumulatesSkippedNotExact(t *testing.T) {
 	}
 	if s.SkippedNotExactTotal != 3 {
 		t.Errorf("SkippedNotExactTotal = %d, want 3", s.SkippedNotExactTotal)
+	}
+}
+
+type failingSkipStore struct{}
+
+func (failingSkipStore) Save(Job, string, []*classad.ClassAd) error { return errors.New("disk full") }
+
+// A record skipped as not exact is kept, exactly, in a dropbox directory before the cursor moves
+// past it, so it can be restored into the table once the database can take it.
+func TestSkippedRecordsAreKeptForLater(t *testing.T) {
+	cat, err := db.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	const reason = "Transfer input files failure:\nplugin exited 1"
+	multi := histAd(2, 0, "schedA")
+	multi.InsertAttrString("HoldReason", reason)
+	src := fakeSource{hist: map[string][]*classad.ClassAd{"schedA": {histAd(1, 0, "schedA"), multi, histAd(3, 0, "schedA")}}}
+	cur := fakeCursors{}
+	dir := t.TempDir()
+	im := newImporter(fakeDiscovery{schedds: []ScheddRef{{Name: "schedA", Address: "<a>"}}}, src, rpcWriter(t, cat), cur)
+	im.Skipped = &SkippedDropbox{Dir: dir}
+	job := Job{Name: "j1", Pool: "p", Table: "history"}
+	if _, err := im.RunJob(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err := dropboxrestore.List(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(l.Batches) != 1 || l.Batches[0].Manifest == nil || l.Batches[0].Manifest.Table != "history" {
+		t.Fatalf("want one batch with a manifest naming the table, got %+v", l.Batches)
+	}
+	recs, err := dropboxrestore.ReadBatch(l.Batches[0])
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("read %d records, err %v; want the one skipped record", len(recs), err)
+	}
+	if s, _ := recs[0].Ad.EvaluateAttrString("HoldReason"); s != reason {
+		t.Errorf("kept HoldReason %q, want %q", s, reason)
+	}
+	if id, _ := recs[0].Ad.EvaluateAttrString("GlobalJobId"); id != "schedA#2.0#100" {
+		t.Errorf("kept record %q", id)
+	}
+
+	// Restored with a writer that can carry it (the in-process one), it lands exactly.
+	res, err := dropboxrestore.Restore(context.Background(), &ArchiveWriter{Cat: cat}, dropboxrestore.Options{Dir: dir, Table: "history"})
+	if err != nil || res.Appended != 1 {
+		t.Fatalf("restore of the skipped records: %+v, %v", res, err)
+	}
+	if got := archived(t, cat, "history")["schedA#2.0#100"]; got == nil {
+		t.Error("the skipped record is not in the table after restoring it")
+	} else if s, _ := got.EvaluateAttrString("HoldReason"); s != reason {
+		t.Errorf("restored HoldReason %q, want %q", s, reason)
+	}
+}
+
+// If the skipped records cannot be kept, the cursor does not move past them.
+func TestSkippedRecordsNotKeptHoldTheCursor(t *testing.T) {
+	cat, err := db.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	multi := histAd(2, 0, "schedA")
+	multi.InsertAttrString("HoldReason", "a\nb")
+	src := fakeSource{hist: map[string][]*classad.ClassAd{"schedA": {histAd(1, 0, "schedA"), multi, histAd(3, 0, "schedA")}}}
+	cur := fakeCursors{}
+	im := newImporter(fakeDiscovery{schedds: []ScheddRef{{Name: "schedA", Address: "<a>"}}}, src, rpcWriter(t, cat), cur)
+	im.Skipped = failingSkipStore{}
+	st, err := im.RunJob(context.Background(), Job{Name: "j1", Pool: "p", Table: "history"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Failures != 1 {
+		t.Errorf("stats %+v: want the schedd counted as failed", st)
+	}
+	if v, ok := cur.Get("j1", "schedA"); ok {
+		t.Errorf("cursor advanced to %q past records that were not kept", v)
 	}
 }

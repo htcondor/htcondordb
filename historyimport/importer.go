@@ -90,6 +90,10 @@ type Importer struct {
 	Log  *slog.Logger
 	Now  func() time.Time // injectable clock; defaults to time.Now
 
+	// Skipped, if set, keeps the records skipped as not exact (see Stats.SkippedNotExact), saved
+	// before the cursor advances past them. Unset, they are only logged.
+	Skipped SkipStore
+
 	// OnCycle, if set, is called after each RunLoop cycle with its stats and error
 	// (the runner uses it to publish a status beat). Ignored by a bare RunJob.
 	OnCycle func(Stats, error)
@@ -240,7 +244,7 @@ func (im *Importer) importSchedd(ctx context.Context, j Job, sd ScheddRef) (impo
 		}
 		stamp(ad, sd.Name, historyEventTime, im.now())
 		if aerr := im.W.Append(ctx, j.Table, ad); aerr != nil {
-			if im.skipRefused(j, sd, id, aerr, &skipped) {
+			if im.skipRefused(j, sd, id, ad, aerr, &skipped) {
 				return nil
 			}
 			return fmt.Errorf("append: %w", aerr)
@@ -249,6 +253,9 @@ func (im *Importer) importSchedd(ctx context.Context, j Job, sd ScheddRef) (impo
 		return nil
 	})
 	if err != nil && !errors.Is(err, errStopScan) {
+		return imported, skipped, err
+	}
+	if err := im.saveSkipped(j, sd, skipped); err != nil {
 		return imported, skipped, err
 	}
 
@@ -263,10 +270,24 @@ func (im *Importer) importSchedd(ctx context.Context, j Job, sd ScheddRef) (impo
 	return imported, skipped, nil
 }
 
-// skips counts the records one schedd's import passed over, by reason.
+// skips counts the records one schedd's import passed over, by reason, and holds the ones that can
+// be imported later.
 type skips struct {
 	tooDeep  int
 	notExact int
+	keep     []*classad.ClassAd // the not-exact records, for Importer.Skipped
+}
+
+// saveSkipped hands the records skipped as not exact to im.Skipped, before the cursor moves past
+// them. A failure is the cycle's error, so the cursor stays and the next cycle meets them again.
+func (im *Importer) saveSkipped(j Job, sd ScheddRef, s skips) error {
+	if im.Skipped == nil || len(s.keep) == 0 {
+		return nil
+	}
+	if err := im.Skipped.Save(j, sd.Name, s.keep); err != nil {
+		return fmt.Errorf("saving %d skipped record(s): %w", len(s.keep), err)
+	}
+	return nil
 }
 
 // skipRefused reports whether an Append error is a permanent refusal of the record, counting and
@@ -278,7 +299,8 @@ type skips struct {
 //   - The archive refuses a value nested deeper than it can hold. Both writers report it the same
 //     way (dbrpc.ErrTooDeep is db.ErrTooDeep).
 //   - DBWriter refuses a record its text append operation cannot carry exactly (oldad.ErrNotExact).
-func (im *Importer) skipRefused(j Job, sd ScheddRef, record string, err error, s *skips) bool {
+//     The record is kept in s for Importer.Skipped: it can be imported once the writer can carry it.
+func (im *Importer) skipRefused(j Job, sd ScheddRef, record string, ad *classad.ClassAd, err error, s *skips) bool {
 	switch {
 	case errors.Is(err, dbrpc.ErrTooDeep):
 		s.tooDeep++
@@ -287,6 +309,7 @@ func (im *Importer) skipRefused(j Job, sd ScheddRef, record string, err error, s
 		return true
 	case errors.Is(err, oldad.ErrNotExact):
 		s.notExact++
+		s.keep = append(s.keep, ad)
 		im.log().Warn("historyimport: skipping record with a value the archive append cannot carry exactly",
 			"job", j.Name, "schedd", sd.Name, "record", record, "err", err)
 		return true

@@ -109,7 +109,7 @@ func (im *Importer) importEpochSchedd(ctx context.Context, j Job, sd ScheddRef) 
 		}
 		stamp(ad, sd.Name, epochEventTime, im.now())
 		if aerr := im.W.Append(ctx, j.Table, ad); aerr != nil {
-			if im.skipRefused(j, sd, key, aerr, &skipped) {
+			if im.skipRefused(j, sd, key, ad, aerr, &skipped) {
 				return nil
 			}
 			return fmt.Errorf("append: %w", aerr)
@@ -118,6 +118,9 @@ func (im *Importer) importEpochSchedd(ctx context.Context, j Job, sd ScheddRef) 
 		return nil
 	})
 	if err != nil {
+		return imported, skipped, err
+	}
+	if err := im.saveSkipped(j, sd, skipped); err != nil {
 		return imported, skipped, err
 	}
 
