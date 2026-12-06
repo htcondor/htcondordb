@@ -192,6 +192,16 @@ so a configuration-management change takes effect without recreating the databas
 
 See [Configuration](configuration.md) for the full knob list.
 
+### Restarting
+
+The history and epoch tailers save their position (`history.pos`, `epoch.pos`): a file's device,
+inode, a hash of its first 4 KiB, and an offset. On start a tailer resumes from it only if the file
+at that inode still has that hash and the offset follows a record's `***` banner line. Otherwise,
+or with no position file, it re-reads the rotated files and the current file, skipping records the
+archive already holds; nothing is duplicated. If the saved file was deleted by rotation while
+htcondordb was down, the jobs it held after the saved offset are lost; this is logged and counted
+as a gap (`GapDetected`). Positions saved by releases without the hash are not trusted.
+
 ### Naming the mirrored schedd
 
 While schedd sync runs, the collector ad and the `DBSyncStatus` reply carry

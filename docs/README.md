@@ -10,7 +10,7 @@ quickstart. These pages cover the details:
   and bulk-loading ads.
 - **[Configuration](configuration.md)** — every `HTCONDORDB_*` knob and address
   resolution.
-- **[Authorization & security](authorization.md)** — READ/WRITE/DAEMON access
+- **[Authorization & security](authorization.md)** — READ/WRITE/ADMINISTRATOR/DAEMON access
   levels, the command set, and how to get WRITE.
 - **[Arrow Flight SQL](arrow-flight-sql.md)** — serve tables to Arrow-native
   clients (ADBC, pandas, Polars, DuckDB): turning it on, who may read what, the

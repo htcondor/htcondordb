@@ -206,7 +206,7 @@ func TestSlowRendersUnprunedScan(t *testing.T) {
 		}},
 	}, "", slowDefaultTop)
 	out := buf.String()
-	if !strings.Contains(out, "400 scanned, 0 pruned (0% skipped)") {
+	if !strings.Contains(out, "400 scanned, 0 pruned (0% pruned)") {
 		t.Errorf("the scan ratio is not reported:\n%s", out)
 	}
 	if !strings.Contains(out, "every attribute of every matched ad") {
@@ -354,5 +354,19 @@ func TestSlowPlainReadKeepsProjectionLine(t *testing.T) {
 	}
 	if strings.Contains(out, "tier ") {
 		t.Errorf("an unreported tier was printed:\n%s", out)
+	}
+}
+
+// TestSlowExemplarNamesOrderSkipped: an exemplar's segment total includes the segments an ordered
+// top-K walk never reached, so the line names them beside the scanned count.
+func TestSlowExemplarNamesOrderSkipped(t *testing.T) {
+	var ex dbrpc.QueryExemplar
+	ex.Scan.SegmentsTotal, ex.Scan.SegmentsScanned, ex.Scan.SegmentsOrderSkipped = 67, 3, 64
+	if got, want := exemplarScan(ex), "  segments 3/67 scanned, 64 skipped by order"; !strings.HasPrefix(got, want) {
+		t.Errorf("exemplarScan = %q, want prefix %q", got, want)
+	}
+	ex.Scan.SegmentsOrderSkipped = 0
+	if got := exemplarScan(ex); strings.Contains(got, "skipped by order") {
+		t.Errorf("exemplarScan names order-skipped segments when there are none: %q", got)
 	}
 }

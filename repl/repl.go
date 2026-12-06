@@ -444,18 +444,19 @@ Diagnostics (current table, or an explicit one where noted):
   .schema [table]       the columnar accelerator's derived schema, field by field
   .schema fit [table]   whether that schema still fits the data (per-field escape rates)
   .schema groups [table] committed secondary schemas + their churn history (READ)
-  .schema groups sample [table] candidate secondary schemas from a fresh sample (needs DAEMON)
+  .schema groups sample [table] candidate secondary schemas from a fresh sample
+                        (needs ADMINISTRATOR or DAEMON)
   .schema require [table] attributes required in the schema whatever their presence rate
   .slow [table] [n]     costliest query shapes, ranked by total time (all tables by
                         default); each shape lists the slowest actual queries that
                         match it, which need DAEMON to see
-  .slow reset [table]   clear the aggregation window (needs DAEMON)
+  .slow reset [table]   clear the aggregation window (needs ADMINISTRATOR or DAEMON)
   .suggest [table]      index add/drop suggestions from observed demand
   .suggest -i [table]   review suggestions interactively and apply the accepted ones
   .explain <expr>       how the current table's planner would run a constraint
   .explain MATCH KEY '<k>' IN <req> TO <res>   how matchmaking one request would run
 
-Management (needs WRITE). A leading [table] targets that table -- a mutable table
+Management (needs ADMINISTRATOR or DAEMON). A leading [table] targets that table -- a mutable table
 or an append-only history archive (e.g. .retrain history, .addindex history value
 CompletionDate); with none, the current table:
   .addindex [table] value|categorical <attr>[, ...]   create an index
@@ -475,7 +476,8 @@ CompletionDate); with none, the current table:
   .retention [table] [maxSegments maxBytes [attr ageSecs]]
                                                show/set an archive's retention bounds
                                                (maxBytes takes a KiB/MiB/GiB suffix; 0=none)
-  .truncate <table>                            empty a table (needs DAEMON, destructive);
+  .truncate <table>                            empty a table (needs ADMINISTRATOR or
+                                               DAEMON, destructive);
                                                a schedd-sync history archive is wiped and
                                                re-read from the history file by the sync
   .resync <jobs|history|epoch|exporter>        re-read/re-export a sync source from the start
@@ -492,9 +494,11 @@ CompletionDate); with none, the current table:
                                                jobs/syncstatus/federation_sources now (needs
                                                DAEMON; archives age out with retention)
   .memory [table]                              drop a table's on-disk backing, keeping
-                                               its data in RAM only (needs DAEMON)
+                                               its data in RAM only (needs ADMINISTRATOR
+                                               or DAEMON)
   .timetravel on <window> [checkpoint] | off   enable/disable point-in-time queries on
-                                               the current table (needs DAEMON), e.g.
+                                               the current table (needs ADMINISTRATOR or
+                                               DAEMON), e.g.
                                                .timetravel on 168h 1m
   (-all runs the command on every table)
 

@@ -1565,7 +1565,7 @@ func scanStatsLines(tr *explainTrace) []string {
 	}
 	s := tr.scan
 	out := []string{
-		fmt.Sprintf("scan: segments scanned=%d pruned=%d of %d", s.SegmentsScanned, s.SegmentsPruned, s.SegmentsTotal),
+		segmentsLine(s),
 		fmt.Sprintf("      records visited=%d  column-decided=%d  reassembled=%d  matched=%d",
 			s.RecordsVisited, s.RecordsColumnDecided, s.RecordsReassembled, s.RowsMatched),
 	}
@@ -1574,6 +1574,17 @@ func scanStatsLines(tr *explainTrace) []string {
 			"a value index or columnar coverage on the filtered/ordered attributes avoids it", s.RecordsReassembled))
 	}
 	return out
+}
+
+// segmentsLine is the first line of the scan breakdown. The total counts every segment in the
+// snapshot, so the segments an ordered top-K walk never reached are named beside it; otherwise
+// "scanned=1 pruned=0 of 77" leaves 76 unaccounted for.
+func segmentsLine(s collections.ScanStats) string {
+	if s.SegmentsOrderSkipped > 0 {
+		return fmt.Sprintf("scan: segments scanned=%d pruned=%d skipped-by-order=%d of %d",
+			s.SegmentsScanned, s.SegmentsPruned, s.SegmentsOrderSkipped, s.SegmentsTotal)
+	}
+	return fmt.Sprintf("scan: segments scanned=%d pruned=%d of %d", s.SegmentsScanned, s.SegmentsPruned, s.SegmentsTotal)
 }
 
 // roundDur formats a duration for the EXPLAIN report at a sensible precision.
