@@ -12,6 +12,9 @@ type ScheduleStats struct {
 	// Active is whether this node runs schedules (it accepts writes under its HA mode).
 	Active    bool
 	Schedules []Schedule
+	// Unusable counts the stored schedules that will not run because their row failed its
+	// check, by class of reason. A class with none is reported as 0 when it is present here.
+	Unusable map[string]int
 }
 
 // Schedule is one schedule's counters. Runs, Failures and Skips are totals since the schedule
@@ -23,6 +26,9 @@ type Schedule struct {
 	LastDuration          time.Duration
 	CoveredThrough        time.Time // zero: no run has succeeded
 	CreatedAt             time.Time
+	// RetentionExceeded: the latest run was refused because its window reaches past the
+	// source archive's retention.
+	RetentionExceeded bool
 }
 
 // scheduleCollector exports the scheduler's state, one series per schedule.
@@ -36,6 +42,7 @@ type scheduleCollector struct {
 	now   func() time.Time
 
 	active, running, runs, failures, skips, duration, covered, lag *prometheus.Desc
+	retention, unusable                                            *prometheus.Desc
 }
 
 // NewScheduleCollector builds the schedule collector. Pass it to Handler as an extra collector.
@@ -64,6 +71,12 @@ func newScheduleCollector(stats func() ScheduleStats, now func() time.Time) *sch
 		lag: d("lag_seconds",
 			"Seconds between now and covered_through (or the schedule's creation, if no run has "+
 				"succeeded). Alert on it exceeding a few intervals.", labels),
+		retention: d("retention_exceeded",
+			"1 if the latest run was refused because the schedule's window reaches further back than "+
+				"the source archive's retention now keeps, else 0.", labels),
+		unusable: d("unusable",
+			"Stored schedules that will not run because their row failed its check, by class of reason. "+
+				"DROP SCHEDULE removes one.", []string{"reason"}),
 	}
 }
 
@@ -79,6 +92,9 @@ func (c *scheduleCollector) Collect(ch chan<- prometheus.Metric) {
 		active = 1
 	}
 	ch <- prometheus.MustNewConstMetric(c.active, prometheus.GaugeValue, active)
+	for reason, n := range s.Unusable {
+		ch <- prometheus.MustNewConstMetric(c.unusable, prometheus.GaugeValue, float64(n), reason)
+	}
 	now := c.now()
 	for _, sc := range s.Schedules {
 		lv := []string{sc.Name, sc.Target}
@@ -101,5 +117,10 @@ func (c *scheduleCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(c.duration, prometheus.GaugeValue, sc.LastDuration.Seconds(), lv...)
 		ch <- prometheus.MustNewConstMetric(c.covered, prometheus.GaugeValue, covered, lv...)
 		ch <- prometheus.MustNewConstMetric(c.lag, prometheus.GaugeValue, lag, lv...)
+		retention := 0.0
+		if sc.RetentionExceeded {
+			retention = 1
+		}
+		ch <- prometheus.MustNewConstMetric(c.retention, prometheus.GaugeValue, retention, lv...)
 	}
 }

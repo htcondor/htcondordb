@@ -168,12 +168,23 @@ func registerScheduleControl(srv *cedarserver.Server, sc *scheduleController) {
 func scheduleMetrics(sched *schedule.Scheduler) func() metrics.ScheduleStats {
 	return func() metrics.ScheduleStats {
 		out := metrics.ScheduleStats{Active: sched.Active()}
-		for _, s := range sched.Snapshots() {
+		snaps := sched.Snapshots()
+		if out.Active {
+			out.Unusable = map[string]int{}
+			for _, class := range schedule.UnusableClasses() {
+				out.Unusable[class] = 0
+			}
+		}
+		for _, s := range snaps {
 			out.Schedules = append(out.Schedules, metrics.Schedule{
 				Name: s.Name, Target: s.Target, Running: s.Running,
 				Runs: s.Runs, Failures: s.Failures, Skips: s.Skips,
 				LastDuration: s.LastDuration, CoveredThrough: s.CoveredThrough, CreatedAt: s.CreatedAt,
+				RetentionExceeded: s.RetentionExceeded,
 			})
+			if s.Unusable != "" && out.Unusable != nil {
+				out.Unusable[s.UnusableClass]++
+			}
 		}
 		return out
 	}

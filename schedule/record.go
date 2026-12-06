@@ -56,6 +56,12 @@ const (
 	AttrCrashes = "ConsecutiveCrashes"
 	// AttrInProgress is true from a run's start until its outcome is stored.
 	AttrInProgress = "RunInProgress"
+	// AttrRetentionWarning is why the latest run's window could not be shown to stay within the
+	// source archive's retention, or, with AttrRetentionExceeded, why the run was refused.
+	AttrRetentionWarning = "RetentionWarning"
+	// AttrRetentionExceeded is true when the latest run was refused because its window reaches
+	// further back than the source archive's age retention keeps.
+	AttrRetentionExceeded = "RetentionExceeded"
 )
 
 // rowFormat is the current value of AttrFormat.
@@ -104,6 +110,11 @@ type Status struct {
 	// InProgress is set from a run's start until its outcome is stored. Read back set, with no
 	// Resume, it means the daemon stopped during the run.
 	InProgress bool
+	// RetentionWarning is the latest run's retention check, re-made before every run against the
+	// source's current retention: why the window cannot be shown to stay within it, or why it
+	// reaches past it (RetentionExceeded, and the run was refused). Empty when the window is safe.
+	RetentionWarning  string
+	RetentionExceeded bool
 }
 
 // Key is the row key of a schedule: its name folded, since names are matched without case.
@@ -146,6 +157,12 @@ func ad(def Definition, st Status) *classad.ClassAd {
 		a.InsertAttrBool(AttrResume, true)
 	}
 	a.InsertAttrBool(AttrInProgress, st.InProgress)
+	if st.RetentionWarning != "" {
+		a.InsertAttrString(AttrRetentionWarning, st.RetentionWarning)
+	}
+	if st.RetentionExceeded {
+		a.InsertAttrBool(AttrRetentionExceeded, true)
+	}
 	return a
 }
 
@@ -179,6 +196,8 @@ func fromAd(a *classad.ClassAd) (Definition, Status) {
 	st.Crashes, _ = a.EvaluateAttrInt(AttrCrashes)
 	st.Resume, _ = a.EvaluateAttrBool(AttrResume)
 	st.InProgress, _ = a.EvaluateAttrBool(AttrInProgress)
+	st.RetentionWarning, _ = a.EvaluateAttrString(AttrRetentionWarning)
+	st.RetentionExceeded, _ = a.EvaluateAttrBool(AttrRetentionExceeded)
 	return def, st
 }
 

@@ -170,6 +170,8 @@ schedules stay off until the daemon restarts. Neither stops the daemon.
 | `Runs`, `Failures`, `Skips` | Runs started, runs that failed or did not finish, and intervals skipped because a run was still going. Totals since the schedule was created. |
 | `CoveredThrough` | The start of the latest successful run (see below). |
 | `Unusable` | Why the stored row will not be run. Absent on a usable schedule. |
+| `RetentionWarning` | The latest run's retention check (see [Archive retention](#archive-retention)): why its window cannot be shown to stay within the source's retention, or why it reaches past it. Absent when the window is safe. |
+| `RetentionExceeded` | True when the latest run was refused because its window reaches past the source's age retention. Absent otherwise. |
 | `ScheduleFormat` | The row format version. |
 
 Times are Unix seconds and are absent until the event first happens.
@@ -219,8 +221,15 @@ further back than the age retention keeps, the schedule is refused. The
 schedule is accepted with a warning when the window cannot be shown safe: no
 such bound, bounds only on other attributes, or any retention that is not by
 age (a size or segment cap, or a GC floor), which can drop rows inside any
-window. The check runs at `CREATE` only; changing retention later is not
-checked against existing schedules.
+window.
+
+The check runs again before every run, against the archive's retention at that
+moment. If retention has been shortened so that the window now reaches past it,
+the run is refused: `LastError` says why, `RetentionExceeded` is set and
+`htcondordb_schedule_retention_exceeded` is 1. Fix the window (drop and create
+the schedule again) or the retention; the next run that passes clears them. A
+window that can no longer be shown safe still runs, with the reason in
+`RetentionWarning`.
 
 Keep the window shorter than the archive's retention, with room for how late
 rows can arrive.
@@ -240,6 +249,8 @@ On the daemon's `/metrics` endpoint, one series per schedule, labelled
 | `htcondordb_schedule_last_duration_seconds` | Duration of the latest finished run. |
 | `htcondordb_schedule_covered_through_timestamp_seconds` | `CoveredThrough`; 0 if no run has succeeded. |
 | `htcondordb_schedule_lag_seconds` | Now minus `CoveredThrough`, or minus the creation time if no run has succeeded. |
+| `htcondordb_schedule_retention_exceeded` | 1 if the latest run was refused because its window reaches past the source's retention. |
+| `htcondordb_schedule_unusable` | Stored schedules that will not run (`Unusable` set), labelled `reason`: `name`, `interval`, `dialect`, `statement` or `mismatch` (the statement's tables are not the ones the row names). Unlabelled by schedule; every reason is reported, 0 when none. |
 
 Alert on `htcondordb_schedule_lag_seconds` exceeding a few intervals. It
 catches a schedule that keeps failing, keeps being skipped, or stopped running.

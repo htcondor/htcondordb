@@ -72,27 +72,54 @@ func (s *Scheduler) define(req Request, who string, now time.Time) (Definition, 
 //
 // An error here is a property of the row itself and does not change while the row does not:
 // the schedule is unusable until it is dropped.
+//
+// The error is an *UnusableError naming the class of reason.
 func checkStored(def Definition) (*repl.Statement, []string, error) {
 	if !nameRE.MatchString(def.Name) {
-		return nil, nil, fmt.Errorf("%q is not a usable schedule name", def.Name)
+		return nil, nil, unusable(UnusableName, fmt.Errorf("%q is not a usable schedule name", def.Name))
 	}
 	if def.Every < repl.MinScheduleInterval*time.Second || def.Every > repl.MaxScheduleInterval*time.Second {
-		return nil, nil, fmt.Errorf("interval %v is outside %ds..%dd", def.Every,
-			repl.MinScheduleInterval, repl.MaxScheduleInterval/86400)
+		return nil, nil, unusable(UnusableInterval, fmt.Errorf("interval %v is outside %ds..%dd", def.Every,
+			repl.MinScheduleInterval, repl.MaxScheduleInterval/86400))
 	}
 	if _, err := repl.ParseDialect(def.Dialect); err != nil {
-		return nil, nil, err
+		return nil, nil, unusable(UnusableDialect, err)
 	}
 	st, names, err := repl.ScheduledStatement(def.Statement)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, unusable(UnusableStatement, err)
 	}
 	if !strings.EqualFold(st.Table, def.Target) || !strings.EqualFold(st.Source.Table, def.Source) {
-		return nil, nil, fmt.Errorf("the statement writes %s from %s, but the row says %s from %s",
-			st.Table, st.Source.Table, def.Target, def.Source)
+		return nil, nil, unusable(UnusableMismatch, fmt.Errorf("the statement writes %s from %s, but the row says %s from %s",
+			st.Table, st.Source.Table, def.Target, def.Source))
 	}
 	return st, names, nil
 }
+
+// The classes of reason a stored row is unusable, as the metrics label them.
+const (
+	UnusableName      = "name"      // the name is not a usable schedule name
+	UnusableInterval  = "interval"  // the interval is out of range
+	UnusableDialect   = "dialect"   // the dialect is not one the parser knows
+	UnusableStatement = "statement" // the statement does not parse, or is not a schedulable INSERT ... SELECT
+	UnusableMismatch  = "mismatch"  // the statement's target or source is not the one the row names
+)
+
+// UnusableClasses lists every class of UnusableError.
+func UnusableClasses() []string {
+	return []string{UnusableName, UnusableInterval, UnusableDialect, UnusableStatement, UnusableMismatch}
+}
+
+// UnusableError is why a stored row will not be run, with the class of reason.
+type UnusableError struct {
+	Class string
+	Err   error
+}
+
+func (e *UnusableError) Error() string { return e.Err.Error() }
+func (e *UnusableError) Unwrap() error { return e.Err }
+
+func unusable(class string, err error) error { return &UnusableError{Class: class, Err: err} }
 
 // checkTarget refuses a target the run could not write, or should not.
 func (s *Scheduler) checkTarget(target string, names []string) error {

@@ -169,6 +169,43 @@ func TestCloseDoesNotWaitOutAMutableReduce(t *testing.T) {
 	}
 }
 
+// A mutable table whose name differs from an archive's only in case is a mutable table: Close
+// does not wait out a run over it.
+func TestCloseDoesNotWaitOutAReduceOverACaseVariantOfAnArchive(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.cat.CreateArchiveTable("hist", db.ArchiveConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	src, err := f.cat.CreateTable("Hist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, src, "1.0", "alice", 1, 100)
+	f.sched.cfg.Run = LoopbackRunner(f.server(), dbrpc.ServeOptions{})
+	f.mustCreate("held", "1h", `INSERT INTO daily SELECT Day, Owner, COUNT(*) AS Jobs FROM Hist
+		WHERE scheduleTestHold(Owner) GROUP BY Day, Owner`)
+	entered, open := armServerGate(t)
+	f.sched.Tick(t0)
+	select {
+	case <-entered:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the run never reached the server-side reduce")
+	}
+	closed := make(chan struct{})
+	go func() {
+		f.sched.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second): // a guard against hanging, not timing logic
+		open()
+		<-closed
+		t.Fatal("Close waited for a run over the mutable table Hist as though it were the archive hist")
+	}
+	open()
+}
+
 // DROP is not shutdown: a run over a mutable table still finishes on the server, so its target
 // stays held until it has.
 func TestDropHoldsMutableTargetUntilServerFinishes(t *testing.T) {

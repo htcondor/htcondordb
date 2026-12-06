@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"slices"
-	"strings"
 
 	"github.com/PelicanPlatform/classad/dbrpc"
 
@@ -67,7 +66,9 @@ func LoopbackRunner(srv *dbrpc.Server, opts dbrpc.ServeOptions) Runner {
 			if err != nil {
 				return 0, err
 			}
-			if !slices.ContainsFunc(archives, func(a string) bool { return strings.EqualFold(a, st.Source.Table) }) {
+			// Table names are matched exactly, as the catalog matches them: a mutable table whose
+			// name differs from an archive's only in case is not an archive.
+			if !slices.Contains(archives, st.Source.Table) {
 				inflight = sd
 			}
 		}

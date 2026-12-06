@@ -664,6 +664,64 @@ func (f *fixture) putForeignRow(key string, attrs map[string]any) {
 	}
 }
 
+// Retention is checked again before every run, against the source's retention as it is now. A
+// window that has come to reach past it is refused and said so in the row; one that can no longer
+// be shown safe runs with the warning in the row; a fix clears both.
+func TestRetentionIsRecheckedAtEachRun(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	arch, err := f.cat.CreateArchiveTable("history", db.ArchiveConfig{ZoneAttrs: []string{"EnteredHistoryTime"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := arch.SetRetention(collections.Retention{MaxAgeAttr: "EnteredHistoryTime", MaxAge: 30 * 86400}); err != nil {
+		t.Fatal(err)
+	}
+	f.mustCreate("r", "1h", `INSERT INTO daily SELECT time_bucket(EnteredHistoryTime, '1d') AS Day, Owner,
+		COUNT(*) AS Jobs FROM history WHERE EnteredHistoryTime >= time() - 7*86400 GROUP BY Day, Owner`)
+	f.tick(0)
+	if s := f.snap("r"); s.LastError != "" || s.RetentionWarning != "" || s.Failures != 0 {
+		t.Fatalf("a 7d window over 30d retention: LastError=%q RetentionWarning=%q", s.LastError, s.RetentionWarning)
+	}
+
+	// Retention shortened below the window after CREATE.
+	if err := arch.SetRetention(collections.Retention{MaxAgeAttr: "EnteredHistoryTime", MaxAge: 2 * 86400}); err != nil {
+		t.Fatal(err)
+	}
+	runs := f.runs.Load()
+	f.tick(time.Hour)
+	s := f.snap("r")
+	if f.runs.Load() != runs {
+		t.Fatal("a run whose window now reaches past retention was executed")
+	}
+	if !s.RetentionExceeded || s.Failures != 1 || !strings.Contains(s.LastError, "past the 2d history keeps") {
+		t.Fatalf("after retention shrank: exceeded=%v failures=%d LastError=%q", s.RetentionExceeded, s.Failures, s.LastError)
+	}
+	tbl, _ := f.cat.Table(repl.ScheduleTable)
+	row, _ := tbl.LookupClassAd(Key("r"))
+	if ex, _ := row.EvaluateAttrBool(AttrRetentionExceeded); !ex {
+		t.Fatal("the row does not record RetentionExceeded")
+	}
+
+	// A size cap: the window cannot be shown safe, so the run goes ahead with a warning.
+	if err := arch.SetRetention(collections.Retention{MaxBytes: 1 << 30}); err != nil {
+		t.Fatal(err)
+	}
+	f.tick(2 * time.Hour)
+	s = f.snap("r")
+	if s.RetentionExceeded || s.LastError != "" || !strings.Contains(s.RetentionWarning, "by size") {
+		t.Fatalf("under a size cap: exceeded=%v LastError=%q RetentionWarning=%q", s.RetentionExceeded, s.LastError, s.RetentionWarning)
+	}
+
+	if err := arch.SetRetention(collections.Retention{}); err != nil {
+		t.Fatal(err)
+	}
+	f.tick(3 * time.Hour)
+	if s := f.snap("r"); s.RetentionWarning != "" || s.RetentionExceeded {
+		t.Fatalf("with no retention the warning stayed: %q", s.RetentionWarning)
+	}
+}
+
 // A stored row is checked before it is trusted: a statement that is not an INSERT ... SELECT,
 // an interval out of range, or a statement that disagrees with the row's own target is never
 // run. Such a row is listed as unusable, holds its name, and DROP removes it.
@@ -686,10 +744,13 @@ func TestStoredRowIsRecheckedBeforeRunning(t *testing.T) {
 	if n := f.runs.Load(); n != 0 {
 		t.Fatalf("%d runs of rows that fail the checks", n)
 	}
-	for _, name := range []string{"evil", "tight", "liar"} {
+	for name, class := range map[string]string{"evil": UnusableStatement, "tight": UnusableInterval, "liar": UnusableMismatch} {
 		s := f.snap(name)
 		if s.Unusable == "" {
 			t.Errorf("%s is not reported unusable", name)
+		}
+		if s.UnusableClass != class {
+			t.Errorf("%s: unusable class %q, want %q", name, s.UnusableClass, class)
 		}
 	}
 	tbl, _ := f.cat.Table(repl.ScheduleTable)

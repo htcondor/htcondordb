@@ -19,8 +19,11 @@ func gatherValues(t *testing.T, reg *prometheus.Registry) map[string]float64 {
 		for _, m := range mf.GetMetric() {
 			key := mf.GetName()
 			for _, l := range m.GetLabel() {
-				if l.GetName() == "schedule" {
+				switch l.GetName() {
+				case "schedule":
 					key += "{" + l.GetValue() + "}"
+				case "reason":
+					key += "[" + l.GetValue() + "]"
 				}
 			}
 			switch {
@@ -42,8 +45,9 @@ func TestScheduleCollector(t *testing.T) {
 		{Name: "daily", Target: "project_daily", Runs: 5, Failures: 2, Skips: 1,
 			LastDuration: 1500 * time.Millisecond, CoveredThrough: now.Add(-3 * time.Hour),
 			CreatedAt: now.Add(-48 * time.Hour)},
-		{Name: "never", Target: "t2", Runs: 1, Failures: 1, Running: true, CreatedAt: now.Add(-10 * time.Minute)},
-	}}
+		{Name: "never", Target: "t2", Runs: 1, Failures: 1, Running: true, CreatedAt: now.Add(-10 * time.Minute),
+			RetentionExceeded: true},
+	}, Unusable: map[string]int{"statement": 2, "interval": 0}}
 	c := newScheduleCollector(func() ScheduleStats { return stats }, func() time.Time { return now })
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(c)
@@ -62,6 +66,10 @@ func TestScheduleCollector(t *testing.T) {
 		"htcondordb_schedule_covered_through_timestamp_seconds{never}": 0,
 		"htcondordb_schedule_lag_seconds{never}":                       600,
 		"htcondordb_schedule_running{never}":                           1,
+		"htcondordb_schedule_retention_exceeded{daily}":                0,
+		"htcondordb_schedule_retention_exceeded{never}":                1,
+		"htcondordb_schedule_unusable[statement]":                      2,
+		"htcondordb_schedule_unusable[interval]":                       0,
 	}
 	for k, v := range want {
 		if g, ok := got[k]; !ok || g != v {
