@@ -82,6 +82,14 @@ DELETE FROM jobs WHERE JobStatus == 4;
   undefined is skipped, an error propagates, and `MIN`/`MAX` are numeric (a string
   argument yields `error`).
 
+  **Distribution aggregates**: `MEDIAN(x)` (Python's `statistics.median`: the mean of the
+  middle two for an even count), `PERCENTILE(x, p)` (the value ranked `floor(p·n)`, clamped;
+  `p` a number in [0, 1]), `STDDEV(x)` (sample standard deviation), and the bounded-memory
+  `APPROX_MEDIAN(x)` / `APPROX_PERCENTILE(x, p)` (within 1% of the same rank, from a sketch).
+  Values that are not numbers are skipped. The exact forms keep every number until the end
+  and refuse a query past the server's cap rather than answer from a sample. These names are
+  reserved: a site aggregate cannot be registered under one.
+
   An aggregate's argument may be an **expression**, evaluated by the server per row:
   `SUM(RemoteWallClockTime * RequestCpus)`, `COUNT(Memory > 4096 ? 1 : undefined)`. So may
   a `GROUP BY` key (`GROUP BY ProjectName ?: "UNKNOWN"`) and the first argument of

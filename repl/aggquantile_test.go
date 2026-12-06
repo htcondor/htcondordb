@@ -22,7 +22,7 @@ func TestDistributionAggregates(t *testing.T) {
 		t.Errorf("u0 = %v", u0)
 	}
 	// u1 sorted 2048, 16384: median is the mean of the two.
-	if u1[1] != "9216" && u1[1] != "9216.0" {
+	if u1[1] != "9216" { // the mean of the middle two, as the server renders it
 		t.Errorf("u1 median = %v", u1)
 	}
 	if !strings.HasPrefix(u0[4], "4293.8865") { // sample stddev of 512, 1024, 8192

@@ -2316,11 +2316,17 @@ func exprFeatures(st *Statement) []dbrpc.Feature {
 	if computedGroupKey(st) || hasBucketExpr(st) {
 		fs = append(fs, dbrpc.FeatGroupExpr)
 	}
+	argExpr, quantile := false, false
 	for _, a := range aggCallOrder(st) {
-		if a.ArgExpr {
-			fs = append(fs, dbrpc.FeatAggExpr)
-			break
-		}
+		argExpr = argExpr || a.ArgExpr
+		quantile = quantile || isDistributionAgg(a.Func)
+	}
+	// A distribution aggregate rides the expression frames too, so it needs both.
+	if argExpr || quantile {
+		fs = append(fs, dbrpc.FeatAggExpr)
+	}
+	if quantile {
+		fs = append(fs, dbrpc.FeatQuantiles)
 	}
 	return fs
 }
@@ -2466,7 +2472,8 @@ func bucketPushdownUnsupported(err error) bool {
 // exprPushdownUnsupported reports whether err means the server cannot evaluate a group or
 // argument expression itself, so the caller should reduce client-side over the rows instead.
 func exprPushdownUnsupported(err error) bool {
-	return errors.Is(err, dbrpc.ErrGroupExprUnsupported) || errors.Is(err, dbrpc.ErrAggExprUnsupported)
+	return errors.Is(err, dbrpc.ErrGroupExprUnsupported) || errors.Is(err, dbrpc.ErrAggExprUnsupported) ||
+		errors.Is(err, dbrpc.ErrQuantileUnsupported)
 }
 
 func (e *Executor) execAggregateBucketServer(st *Statement) (*Result, error) {
@@ -2733,10 +2740,10 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 		}
 	case "MEDIAN", "PERCENTILE", "APPROX_MEDIAN", "APPROX_PERCENTILE", "STDDEV":
 		// Client-side, the exact answer stands in for the approximate one.
-		var xs []float64
+		var xs []classad.Value
 		for _, ad := range ads {
-			if f, ok := numValue(argOf(ad)); ok {
-				xs = append(xs, f)
+			if v := argOf(ad); v.IsInteger() || v.IsReal() {
+				xs = append(xs, v)
 			}
 		}
 		return distributionText(strings.ToUpper(it.Func), it.Param, xs)
@@ -2744,36 +2751,44 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 	return ""
 }
 
-// distributionText is the client-side MEDIAN/PERCENTILE/STDDEV over xs, with the server's
-// semantics (db.AggMedian): "" for no number (STDDEV: fewer than two).
-func distributionText(fn string, p float64, xs []float64) string {
-	n := len(xs)
-	if n == 0 || fn == "STDDEV" && n < 2 {
+// isDistributionAgg reports whether fn is MEDIAN, PERCENTILE, their APPROX_ forms or STDDEV.
+func isDistributionAgg(fn string) bool {
+	switch strings.ToUpper(fn) {
+	case "MEDIAN", "PERCENTILE", "APPROX_MEDIAN", "APPROX_PERCENTILE", "STDDEV":
+		return true
+	}
+	return false
+}
+
+// distributionText is the client-side MEDIAN/PERCENTILE/STDDEV over xs (integers and reals),
+// computed and rendered as the server computes and renders them: db.ReduceValues runs the server's
+// own reduction over the values, so an integer stays an integer and a rank is the server's rank.
+// "" for no number (STDDEV: fewer than two), as the other client-side reductions say "no value".
+func distributionText(fn string, p float64, xs []classad.Value) string {
+	// The exact answer stands in for an approximate one, at the rank the sketch answers.
+	switch fn {
+	case "APPROX_MEDIAN":
+		fn, p = "PERCENTILE", 0.5
+	case "APPROX_PERCENTILE":
+		fn = "PERCENTILE"
+	}
+	spec := dbrpc.AggSpec{Func: aggFunc(fn), Arg: "x", Param: p}
+	rows := func(yield func([]classad.Value) bool) {
+		for _, x := range xs {
+			if !yield([]classad.Value{x}) {
+				return
+			}
+		}
+	}
+	out, err := db.AggregateValues(rows, []string{"x"}, nil, []db.AggSpec{spec}, nil, []int{0}, nil)
+	if err != nil || len(out) != 1 {
 		return ""
 	}
-	sort.Float64s(xs)
-	rank := func(p float64) float64 {
-		r := int(math.Floor(p * float64(n)))
-		return xs[min(max(r, 0), n-1)]
+	v := out[0].TypedValues[0]
+	if v.IsUndefined() {
+		return ""
 	}
-	switch fn {
-	case "MEDIAN":
-		if n%2 == 1 {
-			return trimFloat(xs[n/2])
-		}
-		return trimFloat((xs[n/2-1] + xs[n/2]) / 2)
-	case "APPROX_MEDIAN":
-		return trimFloat(rank(0.5))
-	case "STDDEV":
-		var sum, sq float64
-		for _, x := range xs {
-			sum += x
-			sq += x * x
-		}
-		v := (sq - sum*sum/float64(n)) / float64(n-1)
-		return trimFloat(math.Sqrt(math.Max(v, 0)))
-	}
-	return trimFloat(rank(p))
+	return out[0].Values[0]
 }
 
 // numValue extracts a float from an integer/real ClassAd value.
