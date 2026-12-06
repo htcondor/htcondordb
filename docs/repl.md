@@ -573,8 +573,8 @@ accepted and changes nothing; MySQL's natural-language mode is refused.
 
 **What is searched.** `MATCH(a, b)` searches the values of `a` and `b`, evaluated, so an
 attribute holding an expression is searched by what it evaluates to; a list contributes its
-string elements. `MATCH(*)` searches every attribute whose value is a string, as stored
-(expressions are not evaluated), and leaves out the private attributes (`ClaimId`,
+string elements. `MATCH(*)` searches every attribute whose value is a string literal, as stored
+(expressions, including a parenthesized string, are not evaluated), and leaves out the private attributes (`ClaimId`,
 `Capability`, `_condor_priv*`, ...).
 
 ### Text indexes
