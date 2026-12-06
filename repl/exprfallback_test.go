@@ -96,6 +96,10 @@ var exprFallbackQueries = []string{
 	`SELECT time_bucket(QDate + 0, '1d') AS d, COUNT(*) AS n FROM jobs GROUP BY d ORDER BY d`,
 	`SELECT time_bucket(QDate, '1d') AS d, SUM(Cpus * 2) AS s FROM jobs GROUP BY d ORDER BY d`,
 	`SELECT DISTINCT Memory > 4096 FROM jobs`,
+	// MY.X is the row's X client-side too: the projection must fetch what MY.X reads.
+	`SELECT Owner, SUM(MY.Cpus * 2) AS s FROM jobs GROUP BY Owner ORDER BY Owner`,
+	`SELECT time_bucket(MY.QDate + 0, '1d') AS d, COUNT(*) AS n FROM jobs GROUP BY d ORDER BY d`,
+	`SELECT DISTINCT MY.Memory > 4096 FROM jobs`,
 }
 
 // TestExprFallbackMutableAgrees: against an old server, a mutable table's expression aggregates
@@ -119,6 +123,7 @@ func TestExprFallbackArchive(t *testing.T) {
 	served := map[string]bool{
 		`SELECT Memory > 4096 AS big, COUNT(*) AS n FROM jobs GROUP BY big ORDER BY big`: true,
 		`SELECT DISTINCT Memory > 4096 FROM jobs`:                                        true,
+		`SELECT DISTINCT MY.Memory > 4096 FROM jobs`:                                     true,
 	}
 	for _, q := range exprFallbackQueries {
 		h := strings.ReplaceAll(q, "FROM jobs", "FROM history")
