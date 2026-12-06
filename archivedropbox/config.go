@@ -4,11 +4,12 @@
 // it registers via the generic exporter registry with Kind = "dropbox".
 //
 // It targets an append-only ARCHIVE (e.g. the history archive). Records are batched and written
-// as a .tar.gz once every RollJobs records OR every RollInterval, whichever comes first, one
-// file per job -- old-ClassAd text by default, or JSON (condor_history -json's rendering) when
-// the exporter is configured with format "json". Each tarball is written to a temp file, fsync'd, atomically renamed into
-// place, and the containing directory fsync'd; only then does the resume cursor advance -- so a
-// crash never advances past data that is not durably on disk (at-least-once).
+// as a batch once every RollJobs records OR every RollInterval, whichever comes first, one record
+// per job -- the store's exact wire record in a framed batch, old-ClassAd text in a tarball, or
+// JSON (condor_history -json's rendering) when the exporter is configured with format "json". Each
+// batch is written to a temp file, fsync'd, atomically renamed into place, and the containing
+// directory fsync'd; only then does the resume cursor advance -- so a crash never advances past
+// data that is not durably on disk (at-least-once).
 //
 // Backpressure: a consumer drains the directory. If the directory already holds MaxDropboxBytes
 // or more of data, the exporter stops writing (and stops advancing the cursor) until the consumer
@@ -56,8 +57,10 @@ type Config struct {
 	// (gzip.DefaultCompression).
 	CompressionLevel int `json:"compressionLevel,omitempty"`
 
-	// Format is how each record is serialized inside the tarball: FormatClassAd (the default,
-	// old-ClassAd text, one .classad entry per record) or FormatJSON (one .json entry per record).
+	// Format is how each record is serialized inside the batch: FormatWire (the store's wire
+	// record, exact for every value), FormatClassAd (old-ClassAd text, one .classad entry per
+	// record) or FormatJSON (one .json entry per record). Unset, it is FormatWire for
+	// ContainerFrames and FormatClassAd for ContainerTarGz: see DefaultFormatFor.
 	Format RecordFormat `json:"format,omitempty"`
 
 	// Container is how a batch is packaged on disk: ContainerTarGz (the default, one
@@ -104,31 +107,63 @@ func (c ContainerFormat) batchExt() string {
 	return ".tar.gz"
 }
 
-// RecordFormat selects the on-disk serialization of a record inside the tarball.
+// RecordFormat selects the on-disk serialization of a record inside the batch.
 type RecordFormat string
 
 const (
 	// FormatClassAd writes each record as old-ClassAd text ("Attr = value" lines), the format
-	// condor_history prints and classad.Parse reads. Entries are named "<n>-<id>.classad".
+	// condor_history prints and classad.ParseOld reads. Entries are named "<n>-<id>.classad".
+	//
+	// It is not exact. Old-ClassAd text has no escape for a newline or a carriage return in a
+	// string, nor for a string ending in a backslash inside a list, a nested ad or an
+	// expression, so a record holding one is restored with an error rather than its value. Use
+	// it only for a consumer that reads old-ClassAd text.
 	FormatClassAd RecordFormat = "classad"
 	// FormatJSON writes each record as a JSON object, matching `condor_history -json`: ClassAd
 	// expressions that are not literals are rendered as the string "/Expr(<expr>)/". Entries are
 	// named "<n>-<id>.json".
 	FormatJSON RecordFormat = "json"
+	// FormatWire writes each record as the store's self-contained wire record (the inline-names
+	// encoding archives keep on disk): binary, exact for every value, and read by
+	// htcondordb-restore-dropbox. Entries are named "<n>-<id>.wire".
+	FormatWire RecordFormat = "wire"
 )
+
+// DefaultFormatFor is the record format a container gets when none is configured. A framed
+// stream is read by nothing but htcondordb-restore-dropbox, so it gets the exact wire record. A
+// tarball is the container external consumers read, so it keeps the old-ClassAd text they read.
+func DefaultFormatFor(c ContainerFormat) RecordFormat {
+	if c == ContainerFrames {
+		return FormatWire
+	}
+	return FormatClassAd
+}
 
 // entryExt is the tar entry extension for a format.
 func (f RecordFormat) entryExt() string {
-	if f == FormatJSON {
+	switch f {
+	case FormatJSON:
 		return ".json"
+	case FormatWire:
+		return ".wire"
 	}
 	return ".classad"
+}
+
+// lossFormat is the format a loss report is written in. A wire dropbox writes its loss reports as
+// old-ClassAd text: a report holds only numbers and fixed text, and a consumer watching for
+// loss-*.ad, and an operator reading one, need no decoder.
+func (f RecordFormat) lossFormat() RecordFormat {
+	if f == FormatWire {
+		return FormatClassAd
+	}
+	return f
 }
 
 // lossExt is the extension for a loss report dropped beside the tarballs. The ClassAd form keeps
 // the historical ".ad" so an existing consumer's glob still matches.
 func (f RecordFormat) lossExt() string {
-	if f == FormatJSON {
+	if f.lossFormat() == FormatJSON {
 		return ".json"
 	}
 	return ".ad"
@@ -140,7 +175,6 @@ const (
 	DefaultRollInterval     = 10 * time.Minute
 	DefaultMaxDropboxBytes  = ByteSize(2 * 1024 * 1024 * 1024) // 2 GiB
 	DefaultCompressionLevel = 6                                // gzip.DefaultCompression
-	DefaultFormat           = FormatClassAd
 	DefaultContainer        = ContainerTarGz
 )
 
@@ -169,16 +203,16 @@ func (c *Config) Validate() error {
 	if c.CompressionLevel < -1 || c.CompressionLevel > 9 {
 		return fmt.Errorf("archivedropbox: compressionLevel %d out of range (-1..9)", c.CompressionLevel)
 	}
-	if c.Format == "" {
-		c.Format = DefaultFormat
-	}
-	switch c.Format {
-	case FormatClassAd, FormatJSON:
-	default:
-		return fmt.Errorf("archivedropbox: format %q is invalid (want %q or %q)", c.Format, FormatClassAd, FormatJSON)
-	}
 	if c.Container == "" {
 		c.Container = DefaultContainer
+	}
+	if c.Format == "" {
+		c.Format = DefaultFormatFor(c.Container)
+	}
+	switch c.Format {
+	case FormatClassAd, FormatJSON, FormatWire:
+	default:
+		return fmt.Errorf("archivedropbox: format %q is invalid (want %q, %q or %q)", c.Format, FormatWire, FormatClassAd, FormatJSON)
 	}
 	switch c.Container {
 	case ContainerTarGz:

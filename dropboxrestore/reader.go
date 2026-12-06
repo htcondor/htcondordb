@@ -1,10 +1,17 @@
 // Package dropboxrestore reads an archive dropbox back into an archive table.
 //
 // The dropbox exporter (the archivedropbox module) writes an archive's records out as
-// self-contained old-ClassAd text so that no record depends on anything outside itself -- no
-// shared compression dictionary, no interning, no cross-record structure. That is what makes a
-// dropbox the one archive copy a damaged store cannot strand. This package is the other half:
-// turning that pile of batches back into an archive.
+// self-contained records so that no record depends on anything outside itself -- no shared
+// compression dictionary, no interning, no cross-record structure. That is what makes a dropbox
+// the one archive copy a damaged store cannot strand. This package is the other half: turning that
+// pile of batches back into an archive.
+//
+// A record is either the store's inline-names wire record, which is exact for every value, or
+// old-ClassAd text, which every dropbox held before the wire record existed and a tarball dropbox
+// may still hold. Old-ClassAd text cannot delimit every string it was handed, so a record of it is
+// read exactly or refused with an error naming it (see oldad.Parse), never read as a different
+// value. A batch's manifest names its record format; without one, each record is recognized by
+// its first byte.
 //
 // It lives in the main module, not in archivedropbox, because reading the dropbox needs nothing
 // from the exporter -- only its on-disk format -- while writing to the database needs the daemon's
@@ -23,10 +30,13 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/PelicanPlatform/classad/ast"
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/collections/wire"
 
 	"github.com/htcondor/htcondordb/dropboxframe"
 	"github.com/htcondor/htcondordb/dropboxmanifest"
+	"github.com/htcondor/htcondordb/oldad"
 )
 
 // batchPattern matches the exporter's finished batches in either container:
@@ -117,7 +127,7 @@ func List(dir string) (*Listing, error) {
 			det, _ := strconv.ParseInt(m[1], 10, 64)
 			lr := LossReport{Path: filepath.Join(dir, name), Detected: det}
 			if b, err := os.ReadFile(lr.Path); err == nil {
-				lr.Ad, _ = classad.ParseOld(string(b))
+				lr.Ad, _ = oldad.Parse(string(b))
 			}
 			l.Losses = append(l.Losses, lr)
 		}
@@ -181,23 +191,101 @@ func readFramedBatch(b Batch) ([]Record, error) {
 		return nil, err
 	}
 	var out []Record
+	var bad unreadable
+	n := 0
 	res, err := dropboxframe.Read(raw, func(rec []byte) error {
-		ad, perr := classad.ParseOld(string(rec))
+		entry := fmt.Sprintf("frame record %d", n)
+		n++
+		ad, perr := decodeRecord(rec, b)
 		if perr != nil {
-			// One unparseable record does not cost the frame, let alone the batch.
+			// One unreadable record does not cost the frame, let alone the batch.
+			bad.add(entry, perr)
 			return nil
 		}
-		out = append(out, Record{Batch: b, Entry: fmt.Sprintf("frame record %d", len(out)), Ad: ad})
+		out = append(out, Record{Batch: b, Entry: entry, Ad: ad})
 		return nil
 	})
 	if err != nil {
 		return out, fmt.Errorf("%s: %w", filepath.Base(b.Path), err)
 	}
+	var problems []string
 	if len(res.Problems) > 0 {
-		return out, fmt.Errorf("%s: recovered %d records across %d frames; %d frame(s) damaged: %s",
-			filepath.Base(b.Path), res.Records, res.Frames, res.Damaged, strings.Join(res.Problems, "; "))
+		problems = append(problems, fmt.Sprintf("recovered %d records across %d frames; %d frame(s) damaged: %s",
+			res.Records, res.Frames, res.Damaged, strings.Join(res.Problems, "; ")))
+	}
+	if p := bad.String(); p != "" {
+		problems = append(problems, p)
+	}
+	if len(problems) > 0 {
+		return out, fmt.Errorf("%s: %s", filepath.Base(b.Path), strings.Join(problems, "; "))
 	}
 	return out, nil
+}
+
+// decodeRecord reads one record in the format b's manifest names, or, with no manifest or one
+// written before manifests named it, the format its first byte shows.
+func decodeRecord(rec []byte, b Batch) (*classad.ClassAd, error) {
+	format := ""
+	if b.Manifest != nil {
+		format = b.Manifest.RecordFormat
+	}
+	if format == "" {
+		format = sniffFormat(rec)
+	}
+	switch format {
+	case "wire":
+		a, err := wire.DecodeInline(rec)
+		if err != nil {
+			return nil, fmt.Errorf("wire record: %w", err)
+		}
+		return classad.FromAST(a), nil
+	case "classad":
+		return oldad.Parse(string(rec))
+	case "json":
+		return nil, fmt.Errorf("a JSON record, which this tool does not restore")
+	}
+	return nil, fmt.Errorf("record format %q, which this tool does not know", format)
+}
+
+// sniffFormat names a record's format from its first byte. A wire record opens with its magic
+// byte, which no old-ClassAd text does (it opens with an attribute name), and a JSON record with
+// '{'.
+func sniffFormat(rec []byte) string {
+	if len(rec) > 0 && rec[0] == wireMagic {
+		return "wire"
+	}
+	if t := strings.TrimLeft(string(rec[:min(len(rec), 64)]), " \t\r\n"); strings.HasPrefix(t, "{") {
+		return "json"
+	}
+	return "classad"
+}
+
+// wireMagic is the first byte of every wire record.
+var wireMagic = wire.EncodeInline(nil, &ast.ClassAd{})[0]
+
+// unreadable collects the records of one batch that could not be read, so the batch is reported
+// rather than quietly yielding fewer records.
+type unreadable struct {
+	n     int
+	first []string
+}
+
+func (u *unreadable) add(entry string, err error) {
+	u.n++
+	if len(u.first) < 3 {
+		u.first = append(u.first, fmt.Sprintf("%s: %v", entry, err))
+	}
+}
+
+func (u *unreadable) String() string {
+	if u.n == 0 {
+		return ""
+	}
+	more := ""
+	if u.n > len(u.first) {
+		more = fmt.Sprintf("; and %d more", u.n-len(u.first))
+	}
+	return fmt.Sprintf("%d record(s) could not be read: %s%s", u.n, strings.Join(u.first, "; "), more)
 }
 
 // readTarGzBatch decodes the original gzip tarball container.
@@ -214,26 +302,37 @@ func readTarGzBatch(b Batch) ([]Record, error) {
 	defer zr.Close()
 
 	var out []Record
+	var bad unreadable
+	withBad := func(err error) error {
+		if p := bad.String(); p != "" {
+			if err == nil {
+				return fmt.Errorf("%s: %s", filepath.Base(b.Path), p)
+			}
+			return fmt.Errorf("%w; %s", err, p)
+		}
+		return err
+	}
 	tr := tar.NewReader(zr)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
-			return out, nil
+			return out, withBad(nil)
 		}
 		if err != nil {
-			return out, fmt.Errorf("%s: after %d records: %w", filepath.Base(b.Path), len(out), err)
+			return out, withBad(fmt.Errorf("%s: after %d records: %w", filepath.Base(b.Path), len(out), err))
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
 		data, err := io.ReadAll(tr)
 		if err != nil {
-			return out, fmt.Errorf("%s: reading %s: %w", filepath.Base(b.Path), hdr.Name, err)
+			return out, withBad(fmt.Errorf("%s: reading %s: %w", filepath.Base(b.Path), hdr.Name, err))
 		}
-		ad, err := classad.ParseOld(string(data))
+		ad, err := decodeRecord(data, b)
 		if err != nil {
-			// One unparseable record is not a reason to drop the batch: the point of a row-wise
-			// format is that records fail independently.
+			// One unreadable record is not a reason to drop the batch: the point of a row-wise
+			// format is that records fail independently. It is reported with the batch.
+			bad.add(hdr.Name, err)
 			continue
 		}
 		out = append(out, Record{Batch: b, Entry: hdr.Name, Ad: ad})

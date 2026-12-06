@@ -20,7 +20,7 @@ const tmpPrefix = "."
 // record is one job queued for the next tarball.
 type record struct {
 	name    string // in-tarball entry name (unique within the batch, ordered)
-	body    string // the serialized record (old-ClassAd text or JSON, per Config.Format)
+	body    string // the serialized record (wire bytes, old-ClassAd text or JSON, per Config.Format)
 	modUnix int64  // record-time, used as the entry's mod time (0 -> now)
 }
 
@@ -31,7 +31,8 @@ type dropboxWriter struct {
 	dir       string
 	compress  int // gzip level, for ContainerTarGz
 	container ContainerFormat
-	minFrame  int // for ContainerFrames
+	minFrame  int          // for ContainerFrames
+	format    RecordFormat // recorded in each manifest, so a reader need not guess
 
 	// exporter and table are recorded in each batch's manifest so a dropbox is self-describing:
 	// an operator holding only the directory can see what wrote it and where it came from.
@@ -61,6 +62,7 @@ func NewWriter(cfg Config) (Writer, error) {
 		w.container = cfg.Container
 	}
 	w.minFrame = cfg.MinFrameBytes
+	w.format = cfg.Format
 	w.table = cfg.Table
 	return w, nil
 }
@@ -129,6 +131,8 @@ func (w *dropboxWriter) writeBatchManifest(path string, seq uint64, recs []recor
 		Container: string(w.container),
 		Exporter:  w.exporter,
 		Table:     w.table,
+
+		RecordFormat: string(w.format),
 	}
 	_ = dropboxmanifest.Write(path, m, fsyncDir)
 }

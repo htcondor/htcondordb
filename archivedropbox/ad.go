@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/PelicanPlatform/classad/ast"
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/collections/wire"
 )
 
 // recordTimeAttrs are tried in order for a record's timestamp: a completed job's CompletionDate is
@@ -35,10 +37,21 @@ func entryName(index int, key string, ad *classad.ClassAd, format RecordFormat) 
 	return fmt.Sprintf("%06d-%s%s", index, sanitizeName(id), format.entryExt())
 }
 
-// marshalRecord serializes one record for the tarball. Both forms drop private (secret)
+// marshalRecord serializes one record for the batch. Every form drops private (secret)
 // attributes, so switching format changes the rendering and not which attributes are exported.
 func marshalRecord(ad *classad.ClassAd, format RecordFormat) (string, error) {
-	if format == FormatJSON {
+	switch format {
+	case FormatWire:
+		a := ad.Redacted().AST()
+		if a == nil {
+			a = &ast.ClassAd{}
+		}
+		// A value deeper than a reader accepts would be written and then refused on restore.
+		if err := wire.CheckDepth(a); err != nil {
+			return "", fmt.Errorf("archivedropbox: rendering record as a wire record: %w", err)
+		}
+		return string(wire.EncodeInline(nil, a)), nil
+	case FormatJSON:
 		b, err := ad.MarshalJSON()
 		if err != nil {
 			return "", fmt.Errorf("archivedropbox: rendering record as JSON: %w", err)
@@ -72,7 +85,7 @@ func sanitizeName(s string) string {
 }
 
 // buildLossReport renders the data-loss record dropped into the dropbox, in the exporter's own
-// format. start is the record-time of the last record successfully exported before the gap; end is
+// format, or as old-ClassAd text for a wire dropbox (see lossFormat). start is the record-time of the last record successfully exported before the gap; end is
 // the record-time of the oldest record still retained (the first record of the re-sync), i.e. the
 // first record AFTER the gap. The exact number of lost records is unknowable (they were pruned
 // before we saw them), so it is deliberately not reported.
@@ -91,5 +104,5 @@ func buildLossReport(exporter, table string, start, end, detected int64, format 
 		"the watch resume cursor fell out of the archive's retention window; records between the "+
 			"last exported record and the oldest still-retained record were pruned before export. "+
 			"Export resumed from the oldest retained record.")
-	return marshalRecord(ad, format)
+	return marshalRecord(ad, format.lossFormat())
 }

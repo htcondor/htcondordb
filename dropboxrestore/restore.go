@@ -2,6 +2,7 @@ package dropboxrestore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"github.com/PelicanPlatform/classad/classad"
 
 	"github.com/htcondor/htcondordb/dropboxmanifest"
+	"github.com/htcondor/htcondordb/oldad"
 )
 
 // Writer is the subset of historyimport.Writer a restore needs: append a record, and ask whether
@@ -64,10 +66,19 @@ type Result struct {
 	Unverifiable int
 	// Checksums counts batches whose bytes matched their manifest's digest.
 	Checksums int
+	// NotRestored counts records the writer refused because it cannot store them exactly (an
+	// error wrapping oldad.ErrNotExact): the dropbox holds them, but appending them over the
+	// text operation would change a value. NotRestoredExamples names the first few.
+	NotRestored         int
+	NotRestoredExamples []string
 	// DryRun records whether anything was actually written, so the report does not claim a
 	// restore that did not happen.
 	DryRun bool
 }
+
+// maxNotRestoredExamples bounds Result.NotRestoredExamples: a large archive can hold many such
+// records, and the report needs a few to act on, not all of them.
+const maxNotRestoredExamples = 10
 
 // Restore reads every batch in a dropbox, in sequence order, into the destination table.
 //
@@ -139,6 +150,14 @@ func Restore(ctx context.Context, w Writer, opt Options) (Result, error) {
 				}
 			}
 			if err := w.Append(ctx, opt.Table, r.Ad); err != nil {
+				if errors.Is(err, oldad.ErrNotExact) {
+					res.NotRestored++
+					if len(res.NotRestoredExamples) < maxNotRestoredExamples {
+						res.NotRestoredExamples = append(res.NotRestoredExamples,
+							fmt.Sprintf("%s in %s: %v", r.Entry, filepath.Base(b.Path), err))
+					}
+					continue
+				}
 				res.Elapsed = time.Since(started)
 				return res, fmt.Errorf("appending %s from %s: %w", r.Entry, b.Path, err)
 			}
@@ -180,6 +199,13 @@ func (r Result) Report(w io.Writer) {
 	}
 	for _, s := range r.ShortReads {
 		fmt.Fprintf(w, "SHORT READ: %s\n", s)
+	}
+	if r.NotRestored > 0 {
+		_, _ = fmt.Fprintf(w, "NOT RESTORED: %d record(s) hold a value the database's archive append cannot carry exactly; "+
+			"they remain in the dropbox unchanged and were not written\n", r.NotRestored)
+		for _, e := range r.NotRestoredExamples {
+			_, _ = fmt.Fprintf(w, "  %s\n", e)
+		}
 	}
 	fmt.Fprintf(w, "%d batches, %d records read, %d appended, %d already present, in %s\n",
 		r.Batches, r.Records, r.Appended, r.Duplicates, r.Elapsed.Round(time.Millisecond))
