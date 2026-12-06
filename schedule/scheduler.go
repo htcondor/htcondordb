@@ -154,6 +154,13 @@ const MetaTable = "schedule_meta"
 
 const metaKey = "schedules"
 
+// ReplicationOrder is the order a follower must replicate the scheduler's tables in: MetaTable
+// caught up before the schedules table starts. Otherwise a follower promoted between the two
+// would hold schedules rows with no record that the scheduler created them, and refuse them.
+func ReplicationOrder() map[string][]string {
+	return map[string][]string{repl.ScheduleTable: {MetaTable}}
+}
+
 // Adoptable reports why the existing table named schedules is not one this scheduler may take
 // over, or "" when it may: the table does not exist, MetaTable records that the scheduler
 // created it, or it holds no rows. A table someone else created and filled is left to them --
