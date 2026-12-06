@@ -65,7 +65,8 @@ DELETE FROM jobs WHERE JobStatus == 4;
   on.
 - **Indexes as DDL**: `CREATE [VALUE|CATEGORICAL] INDEX ON t (a, b)` /
   `DROP INDEX ON t (a)`. `CREATE INDEX` builds over existing rows immediately and
-  persists.
+  persists. Full-text indexes are `CREATE TEXT INDEX` / `DROP TEXT INDEX`; see
+  [Full-text search](#full-text-search).
 - **`IN` is not supported**, in either the list or the sub-select form: ClassAd spells
   membership as a function, so write `member(x, {a, b})` (and `!member(...)` for `NOT IN`).
   Both forms are refused with that pointer.
@@ -514,6 +515,69 @@ ORDER BY Owner, n;
   and `NTILE` are not supported. A running total is better expressed as a continuous-aggregate
   view or a Grafana transform.
 
+## Full-text search
+
+Text attributes -- `HoldReason`, `Cmd`, `Args`, `LastRemoteHost` -- are searched by word:
+
+```sql
+SELECT ClusterId, HoldReason FROM history
+  WHERE MATCH(HoldReason) AGAINST ('memory limit');
+SELECT ClusterId FROM history WHERE MATCH(Cmd, Args) AGAINST ('"run_42" csv');
+SELECT ClusterId FROM history WHERE MATCH(*) AGAINST ('e2340 -quota');
+```
+
+`MATCH(a) AGAINST ('q')` is the ClassAd call `textMatch(a, "q")`, `MATCH(a, b)` is
+`textMatch({a, b}, "q")`, and `MATCH(*)` is `textMatchAll("q")`. The functions can be written
+directly, and work anywhere an expression does.
+
+**Words.** A word is a run of letters and digits, compared case-insensitively, so
+`/home/alice/run_42.sh` holds `home`, `alice`, `run`, `42` and `sh`. Words longer than 64
+bytes are compared on their first 64.
+
+**Queries.** Every term must match:
+
+| term | matches |
+|---|---|
+| `memory` | the word appears |
+| `mem*` | some word begins with `mem` |
+| `"gone over"` | the words appear together, in that order, in one attribute |
+| `run_42` | same as `"run 42"`: a term that splits into several words is a phrase |
+| `-quota` | the term must not match |
+
+A query with no term that must match (`-quota` alone) matches nothing. `IN BOOLEAN MODE` is
+accepted and changes nothing; MySQL's natural-language mode is refused.
+
+**What is searched.** `MATCH(a, b)` searches the values of `a` and `b`, evaluated, so an
+attribute holding an expression is searched by what it evaluates to; a list contributes its
+string elements. `MATCH(*)` searches every attribute whose value is a string literal, as stored
+(expressions, including a parenthesized string, are not evaluated), and leaves out the private attributes (`ClaimId`,
+`Capability`, `_condor_priv*`, ...).
+
+### Text indexes
+
+Without an index a text search reads every row. An index records which rows hold each word:
+
+```sql
+CREATE TEXT INDEX ON history (HoldReason);   -- one attribute
+CREATE TEXT INDEX ON history (Cmd, Args);    -- several, searched together
+CREATE TEXT INDEX ON history (*);            -- every string attribute, for MATCH(*)
+DROP TEXT INDEX ON history (Cmd, Args);
+```
+
+`FULLTEXT` is accepted for `TEXT`. In the shell, `.addindex [table] text <attr>[, ...]` and
+`.dropindex [table] text <attr>[, ...]` do the same.
+
+- `MATCH(a, b)` uses the indexes that between them hold `a` and `b`: an index on `(Cmd, Args)`
+  also serves `MATCH(Cmd)`, and indexes on `(HoldReason)` and `(Cmd, Args)` together serve
+  `MATCH(HoldReason, Cmd)`.
+- `MATCH(*)` uses only the `(*)` index.
+- An index narrows the rows read; every row it returns is checked against the query, so
+  results are the same with or without one. A phrase, a `-term` and a row whose attribute is
+  an expression are all decided by that check.
+- An attribute encrypted at rest is not indexed: rows carrying one are always checked.
+- Adding an index to a large archive builds it over the newest data first; older segments are
+  read in full until maintenance (or `.reindex`) reaches them.
+
 ## MATCH — matchmaking between two tables
 
 `MATCH` is HTCondor bilateral matchmaking, not a join: a request (e.g. a job) and
@@ -665,8 +729,8 @@ query planner — and manage them:
 .slow reset [table]   clear the aggregation window (needs ADMINISTRATOR or DAEMON)
 .explain <expr>       how the planner would run a ClassAd constraint
 
-.addindex value|categorical <attr>[, ...]   create an index (needs ADMINISTRATOR or DAEMON)
-.dropindex <attr>[, ...]                     drop an index
+.addindex value|categorical|text <attr>[, ...]  create an index (needs ADMINISTRATOR or DAEMON)
+.dropindex [text] <attr>[, ...]                 drop an index
 .reindex                                     rebuild indexes (an archive: every segment)
 .addhot <attr>[, ...]                        pin hot attributes
 .refreshhot [<sampleMax> <topN>]             recompute the hot set from sampling

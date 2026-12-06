@@ -173,7 +173,8 @@ type Statement struct {
 	// acts on.
 	Table string
 
-	// IndexKind is "value" or "categorical" for CREATE INDEX.
+	// IndexKind is "value", "categorical" or "text" for CREATE INDEX. A text index's Columns
+	// are the attributes searched together, or the single "*" for every string attribute.
 	IndexKind string
 
 	// InMemory is set by CREATE TABLE <name> MEMORY: create the table as RAM-only
@@ -778,7 +779,7 @@ func (p *parser) parseWatch() (*Statement, error) {
 }
 
 // parseCreate parses CREATE TABLE <name> or
-// CREATE [VALUE|CATEGORICAL] INDEX ON <table> (<attr>, ...).
+// CREATE [VALUE|CATEGORICAL|TEXT|FULLTEXT] INDEX ON <table> (<attr>, ... | *).
 func (p *parser) parseCreate() (*Statement, error) {
 	if p.takeKeyword("SCHEDULE") {
 		return p.parseCreateSchedule()
@@ -847,13 +848,23 @@ func (p *parser) parseCreate() (*Statement, error) {
 	}
 	// Optional index kind before INDEX; default value.
 	kind := "value"
-	if p.takeKeyword("VALUE") {
+	switch {
+	case p.takeKeyword("VALUE"):
 		kind = "value"
-	} else if p.takeKeyword("CATEGORICAL") {
+	case p.takeKeyword("CATEGORICAL"):
 		kind = "categorical"
+	case p.takeKeyword("TEXT"), p.takeKeyword("FULLTEXT"):
+		kind = "text"
 	}
 	if err := p.expectKeyword("INDEX"); err != nil {
-		return nil, fmt.Errorf("expected TABLE or [VALUE|CATEGORICAL] INDEX after CREATE")
+		return nil, fmt.Errorf("expected TABLE or [VALUE|CATEGORICAL|TEXT] INDEX after CREATE")
+	}
+	if kind == "text" {
+		table, cols, err := p.parseTextIndexTarget()
+		if err != nil {
+			return nil, err
+		}
+		return &Statement{Kind: StmtCreateIndex, Table: table, IndexKind: kind, Columns: cols}, nil
 	}
 	table, cols, err := p.parseIndexTarget()
 	if err != nil {
@@ -987,6 +998,16 @@ func (p *parser) parseDrop() (*Statement, error) {
 		}
 		return &Statement{Kind: StmtDropTable, Table: name}, nil
 	}
+	if p.takeKeyword("TEXT") || p.takeKeyword("FULLTEXT") {
+		if err := p.expectKeyword("INDEX"); err != nil {
+			return nil, fmt.Errorf("expected INDEX after DROP TEXT")
+		}
+		table, cols, err := p.parseTextIndexTarget()
+		if err != nil {
+			return nil, err
+		}
+		return &Statement{Kind: StmtDropIndex, Table: table, IndexKind: "text", Columns: cols}, nil
+	}
 	if err := p.expectKeyword("INDEX"); err != nil {
 		return nil, fmt.Errorf("expected TABLE or INDEX after DROP")
 	}
@@ -1007,6 +1028,31 @@ func (p *parser) parseIndexTarget() (table string, cols []string, err error) {
 	}
 	if err = p.expectPunct("("); err != nil {
 		return "", nil, err
+	}
+	if cols, err = p.parseIdentList(); err != nil {
+		return "", nil, err
+	}
+	return table, cols, nil
+}
+
+// parseTextIndexTarget parses "ON <table> (<attr>, ...)" or "ON <table> (*)", the target of a
+// text index: the attributes searched together, or every string attribute.
+func (p *parser) parseTextIndexTarget() (table string, cols []string, err error) {
+	if err = p.expectKeyword("ON"); err != nil {
+		return "", nil, err
+	}
+	if table, err = p.parseIdent(); err != nil {
+		return "", nil, err
+	}
+	if err = p.expectPunct("("); err != nil {
+		return "", nil, err
+	}
+	if t := p.peek(); t.kind == tOp && t.text == "*" {
+		p.pos++
+		if err = p.expectPunct(")"); err != nil {
+			return "", nil, err
+		}
+		return table, []string{"*"}, nil
 	}
 	if cols, err = p.parseIdentList(); err != nil {
 		return "", nil, err

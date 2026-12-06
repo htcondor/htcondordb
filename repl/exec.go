@@ -870,8 +870,11 @@ func renderViewSelect(sel *Statement) string {
 
 func (e *Executor) execCreateIndex(st *Statement) (*Result, error) {
 	action := "index.add.value"
-	if st.IndexKind == "categorical" {
+	switch st.IndexKind {
+	case "categorical":
 		action = "index.add.categorical"
+	case "text":
+		action = "index.add.text"
 	}
 	msg, err := e.c.AdminTable(e.opCtx(), st.Table, action, st.Columns...)
 	if err != nil {
@@ -881,7 +884,11 @@ func (e *Executor) execCreateIndex(st *Statement) (*Result, error) {
 }
 
 func (e *Executor) execDropIndex(st *Statement) (*Result, error) {
-	msg, err := e.c.AdminTable(e.opCtx(), st.Table, "index.drop", st.Columns...)
+	action := "index.drop"
+	if st.IndexKind == "text" {
+		action = "index.drop.text"
+	}
+	msg, err := e.c.AdminTable(e.opCtx(), st.Table, action, st.Columns...)
 	if err != nil {
 		return nil, err
 	}
