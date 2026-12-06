@@ -34,3 +34,12 @@ func runScheduleShapes(t *testing.T, stmts []string) {
 		}
 	}
 }
+
+// TestScheduleDistributionShapes: a schedule over MEDIAN and PERCENTILE, alone and over an
+// expression argument, runs and writes its rows.
+func TestScheduleDistributionShapes(t *testing.T) {
+	runScheduleShapes(t, []string{
+		`INSERT INTO daily SELECT time_bucket(Day * 86400 + 0, '1d') AS Day, Owner, COUNT(*) AS Jobs, MEDIAN(RemoteWallClockTime) AS WallSec FROM jobs GROUP BY Day, Owner`,
+		`INSERT INTO daily SELECT Day, Owner, PERCENTILE(RemoteWallClockTime / 1, 0.5) AS Jobs, STDDEV(RemoteWallClockTime * 1.0) AS Sd FROM jobs GROUP BY Day, Owner`,
+	})
+}
