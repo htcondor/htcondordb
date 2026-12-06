@@ -9,6 +9,8 @@ import (
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/dbrpc"
+
+	"github.com/htcondor/htcondordb/oldad"
 )
 
 // ScheddNameAttr is stamped on every imported record with the discovered schedd's
@@ -102,6 +104,11 @@ type Stats struct {
 	// archive can hold. They are passed over (the cursor advances past them) because the
 	// refusal is permanent: retrying would stop the schedd's import at that record for good.
 	SkippedTooDeep int
+	// SkippedNotExact counts records not appended because the writer cannot carry a value in
+	// them exactly (an error wrapping oldad.ErrNotExact): a string holding a newline, sent over
+	// the text append operation, would be stored with a ';' spliced in. Like SkippedTooDeep the
+	// refusal is permanent, so they are passed over.
+	SkippedNotExact int
 }
 
 func (im *Importer) now() time.Time {
@@ -146,7 +153,7 @@ func (im *Importer) RunLoop(ctx context.Context, j Job) error {
 		} else {
 			im.log().Info("historyimport: cycle complete",
 				"job", j.Name, "schedds", st.Schedds, "failures", st.Failures, "imported", st.Imported,
-				"skipped_too_deep", st.SkippedTooDeep)
+				"skipped_too_deep", st.SkippedTooDeep, "skipped_not_exact", st.SkippedNotExact)
 		}
 		if im.OnCycle != nil {
 			im.OnCycle(st, err)
@@ -172,14 +179,16 @@ func (im *Importer) RunJob(ctx context.Context, j Job) (Stats, error) {
 		if err := ctx.Err(); err != nil {
 			return st, err
 		}
-		var n, skipped int
+		var n int
+		var skipped skips
 		if j.Source == SourceEpoch {
 			n, skipped, err = im.importEpochSchedd(ctx, j, sd)
 		} else {
 			n, skipped, err = im.importSchedd(ctx, j, sd)
 		}
 		st.Imported += n
-		st.SkippedTooDeep += skipped
+		st.SkippedTooDeep += skipped.tooDeep
+		st.SkippedNotExact += skipped.notExact
 		if errors.Is(err, dbrpc.ErrTableReadOnly) {
 			// Every schedd would fail the same way: stop the cycle rather than
 			// querying the rest of the pool for records that cannot be stored.
@@ -207,7 +216,7 @@ func (im *Importer) RunJob(ctx context.Context, j Job) (Stats, error) {
 // advanced to the newest record seen and persisted only after the batch lands, so
 // a crash re-imports at most the un-persisted tail (at-least-once), which the
 // recovery dedup then absorbs.
-func (im *Importer) importSchedd(ctx context.Context, j Job, sd ScheddRef) (imported, skipped int, err error) {
+func (im *Importer) importSchedd(ctx context.Context, j Job, sd ScheddRef) (imported int, skipped skips, err error) {
 	since, hasCursor := im.Cur.Get(j.Name, sd.Name)
 	dedup := !hasCursor
 
@@ -231,8 +240,7 @@ func (im *Importer) importSchedd(ctx context.Context, j Job, sd ScheddRef) (impo
 		}
 		stamp(ad, sd.Name, historyEventTime, im.now())
 		if aerr := im.W.Append(ctx, j.Table, ad); aerr != nil {
-			if im.skipTooDeep(j, sd, id, aerr) {
-				skipped++
+			if im.skipRefused(j, sd, id, aerr, &skipped) {
 				return nil
 			}
 			return fmt.Errorf("append: %w", aerr)
@@ -255,19 +263,35 @@ func (im *Importer) importSchedd(ctx context.Context, j Job, sd ScheddRef) (impo
 	return imported, skipped, nil
 }
 
-// skipTooDeep reports whether an Append error is the archive refusing a record because a value
-// in it nests deeper than it can hold, logging the skip when so. That refusal is permanent -- the
-// same record is refused on every retry -- so the importer must pass over it: returning it as a
-// cycle error would leave the cursor short of the record, and every later cycle would stop on it
-// again, ending that schedd's import for good. Both writers report it the same way
-// (dbrpc.ErrTooDeep is db.ErrTooDeep).
-func (im *Importer) skipTooDeep(j Job, sd ScheddRef, record string, err error) bool {
-	if !errors.Is(err, dbrpc.ErrTooDeep) {
-		return false
+// skips counts the records one schedd's import passed over, by reason.
+type skips struct {
+	tooDeep  int
+	notExact int
+}
+
+// skipRefused reports whether an Append error is a permanent refusal of the record, counting and
+// logging the skip when so. Two refusals are permanent -- the same record is refused on every
+// retry -- so the importer must pass over them: returning one as a cycle error would leave the
+// cursor short of the record, and every later cycle would stop on it again, ending that schedd's
+// import for good.
+//
+//   - The archive refuses a value nested deeper than it can hold. Both writers report it the same
+//     way (dbrpc.ErrTooDeep is db.ErrTooDeep).
+//   - DBWriter refuses a record its text append operation cannot carry exactly (oldad.ErrNotExact).
+func (im *Importer) skipRefused(j Job, sd ScheddRef, record string, err error, s *skips) bool {
+	switch {
+	case errors.Is(err, dbrpc.ErrTooDeep):
+		s.tooDeep++
+		im.log().Warn("historyimport: skipping record with a value that nests too deeply to store",
+			"job", j.Name, "schedd", sd.Name, "record", record, "err", err)
+		return true
+	case errors.Is(err, oldad.ErrNotExact):
+		s.notExact++
+		im.log().Warn("historyimport: skipping record with a value the archive append cannot carry exactly",
+			"job", j.Name, "schedd", sd.Name, "record", record, "err", err)
+		return true
 	}
-	im.log().Warn("historyimport: skipping record with a value that nests too deeply to store",
-		"job", j.Name, "schedd", sd.Name, "record", record, "err", err)
-	return true
+	return false
 }
 
 // historyEventTime is a completed job's entry into history: the schedd writes a job to

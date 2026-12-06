@@ -249,7 +249,10 @@ type ImporterStatus struct {
 	// SkippedTooDeepTotal is the cumulative count of records the runner passed over because a
 	// value in them nests deeper than the archive can hold.
 	SkippedTooDeepTotal uint64
-	LastErr             string
+	// SkippedNotExactTotal is the cumulative count of records the runner passed over because the
+	// archive append it writes through cannot carry a value in them exactly.
+	SkippedNotExactTotal uint64
+	LastErr              string
 }
 
 // AddAttrs augments a daemon-produced base ad with the HTCondorDB-specific attributes: the
@@ -416,6 +419,7 @@ func AddAttrs(ad *classad.ClassAd, in Input) {
 		ad.InsertAttr(p+"Failures", int64(im.Failures))
 		ad.InsertAttr(p+"ImportedTotal", int64(im.ImportedTotal))
 		ad.InsertAttr(p+"SkippedTooDeepTotal", int64(im.SkippedTooDeepTotal))
+		ad.InsertAttr(p+"SkippedNotExactTotal", int64(im.SkippedNotExactTotal))
 		if !im.LastBeat.IsZero() {
 			ad.InsertAttr(p+"LastBeatTime", im.LastBeat.Unix())
 			secs := int64(in.Now.Sub(im.LastBeat).Seconds())

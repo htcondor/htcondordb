@@ -273,6 +273,17 @@ and attribute and counted in the collector ad's `<Source>TooDeep` and in
 its cursor past it, counted in `ImportJob_<name>_SkippedTooDeepTotal` and
 `htcondordb_import_job_skipped_too_deep_total{import_job}`.
 
+### Values a history-import job cannot send
+
+A history-import job writes each record through the database's archive append,
+which carries the record as old-ClassAd text. That text cannot hold a string
+containing a newline, a carriage return or `/*`, or a string ending in a
+backslash, at the top level or inside a list, a nested ad or an expression. The
+job skips such a record rather than store a changed value, logs it with its key,
+moves its cursor past it, and counts it in `ImportJob_<name>_SkippedNotExactTotal`
+and `htcondordb_import_job_skipped_not_exact_total{import_job}`. Schedd sync writes
+in process and stores these values exactly.
+
 ## Job resource metrics
 
 `HTCONDORDB_JOB_METRICS = true` turns on a resource-usage time series for running jobs:
