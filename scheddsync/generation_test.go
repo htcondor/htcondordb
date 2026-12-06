@@ -2,6 +2,7 @@ package scheddsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -464,5 +465,238 @@ func TestJobSyncCopyFromAnotherQueueIsNotRead(t *testing.T) {
 	}
 	if got := s.Status().Metrics.UnsampledBytes; got != int64(len(tail)) {
 		t.Fatalf("UnsampledBytes = %d, want %d", got, len(tail))
+	}
+}
+
+// update and state are the i-th starter update and the compacted state holding its counters.
+func update(i int64) string {
+	return starterUpdate(base+300*i, float64(570*i), float64(30*i), 1024+i, 1048576*i)
+}
+
+func stateAt(i int64) string {
+	return compactedRunningJob(base+300*i, float64(570*i), float64(30*i), 1024+i, 1048576*i)
+}
+
+// Commits the schedd writes to the new log after compacting and before the tailer's next poll are
+// read through the sampled path, not folded into the reconcile.
+func TestJobSyncCommitsAfterCompactionAreSampled(t *testing.T) {
+	pinClock(t, base-1)
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "job_queue.log")
+	writeFile(t, logPath, "107 1 CreationTimestamp 1700000000\n"+submitted+spawned(1))
+	s, arch := newSampledSync(t, logPath, JobMetricsConfig{})
+	ctx := context.Background()
+	for _, extra := range []string{"", update(1)} {
+		appendFile(t, logPath, extra)
+		if err := s.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := len(samples(t, arch))
+	compactLog(t, logPath, 1, true, stateAt(1))
+	appendFile(t, logPath, update(2)+terminalCommit())
+	if err := s.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(samples(t, arch)); got != before+2 || !hasTerminal(t, s) {
+		t.Fatalf("samples %d -> %d (terminal %v); want the update and the terminal commit sampled",
+			before, got, hasTerminal(t, s))
+	}
+	if st := s.Status(); st.Reconciles != 1 || st.Metrics.UnsampledBytes != 0 {
+		t.Fatalf("reconciles=%d unsampled=%d, want 1/0", st.Reconciles, st.Metrics.UnsampledBytes)
+	}
+}
+
+// Two compactions between polls: every update is sampled exactly once -- from the replaced log's
+// saved copy, the middle generation's saved copy, and the new log.
+func TestJobSyncTwoCompactionsBetweenPolls(t *testing.T) {
+	pinClock(t, base-1)
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "job_queue.log")
+	writeFile(t, logPath, "107 1 CreationTimestamp 1700000000\n"+submitted+spawned(1))
+	s, arch := newSampledSync(t, logPath, JobMetricsConfig{})
+	ctx := context.Background()
+	for _, extra := range []string{"", update(1)} {
+		appendFile(t, logPath, extra)
+		if err := s.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := len(samples(t, arch))
+	appendFile(t, logPath, update(2))
+	compactLog(t, logPath, 1, true, stateAt(2))
+	appendFile(t, logPath, update(3))
+	compactLog(t, logPath, 2, true, stateAt(3))
+	appendFile(t, logPath, update(4))
+	for range 2 {
+		if err := s.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(samples(t, arch)); got != before+3 {
+		t.Fatalf("%d new samples, want 3 (updates 2, 3 and 4)", got-before)
+	}
+}
+
+// Down across more compactions than are read back: the ones read are sampled, the rest counted.
+func TestJobSyncRestoreAcrossManyCompactions(t *testing.T) {
+	pinClock(t, base-1)
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "job_queue.log")
+	store := &FileStore{Path: filepath.Join(dir, "jobs.pos")}
+	writeFile(t, logPath, "107 1 CreationTimestamp 1700000000\n"+submitted+spawned(1))
+	ctx := context.Background()
+	arch, cleanup := newMetricsArchive(t)
+	t.Cleanup(cleanup)
+	d := persistentDB(t)
+	first := NewJobSync(d, JobSyncConfig{Filename: logPath, Store: store, Metrics: JobMetricsConfig{Archive: arch}})
+	for _, extra := range []string{"", update(1)} {
+		appendFile(t, logPath, extra)
+		if err := first.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first.releaseGeneration()
+	before := len(samples(t, arch))
+	const n = maxMiddleGenerations + 4
+	for g := int64(1); g <= n; g++ {
+		appendFile(t, logPath, update(g+1))
+		compactLog(t, logPath, g, true, stateAt(g+1))
+	}
+	second := NewJobSync(d, JobSyncConfig{Filename: logPath, Store: store, Metrics: JobMetricsConfig{Archive: arch}})
+	if err := second.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sampled, unknown := int64(len(samples(t, arch))-before), second.Status().Metrics.UnsampledUnknown
+	if sampled+unknown != n || unknown == 0 {
+		t.Fatalf("sampled %d + counted %d, want %d generations' updates with some counted", sampled, unknown, n)
+	}
+}
+
+// A crash after the saved copies were read and before the reconcile finished, with the position
+// checkpoint throttled: the restart reads the replaced log again from the older position, and the
+// samples already taken are not written twice.
+func TestJobSyncRestartAfterDrainDoesNotDuplicate(t *testing.T) {
+	pinClock(t, base-1)
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "job_queue.log")
+	store := &FileStore{Path: filepath.Join(dir, "jobs.pos")}
+	mark := &FileStore{Path: filepath.Join(dir, "metrics.mark")}
+	writeFile(t, logPath, "107 1 CreationTimestamp 1700000000\n"+submitted+spawned(1))
+	ctx := context.Background()
+	arch, cleanup := newMetricsArchive(t)
+	t.Cleanup(cleanup)
+	d := persistentDB(t)
+	cfg := JobSyncConfig{Filename: logPath, Store: store, Metrics: JobMetricsConfig{Archive: arch, Store: mark}}
+	first := NewJobSync(d, cfg)
+	for _, extra := range []string{"", update(1)} {
+		appendFile(t, logPath, extra)
+		if err := first.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first.saveInterval = time.Hour // the steady-path checkpoint is throttled from here on
+	first.lastSaveAt = time.Now()
+	appendFile(t, logPath, update(2))
+	compactLog(t, logPath, 1, true, stateAt(2))
+	appendFile(t, logPath, update(3))
+	compactLog(t, logPath, 2, true, stateAt(3))
+	hs, hts, hok := readLogSequence(logPath, first.seqBuf)
+	first.drainReplaced(ctx, logHead{seq: hs, ts: hts, ok: hok}) // then the process dies
+	first.releaseGeneration()
+	drained := len(samples(t, arch))
+
+	second := NewJobSync(d, cfg)
+	if err := second.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(samples(t, arch)); got != drained {
+		t.Fatalf("the restart wrote %d samples again", got-drained)
+	}
+}
+
+// A clean shutdown during a reconcile saves no position in the half-read new log: the restart
+// runs the reconcile again, and its sweep removes the job that left the queue in the compaction.
+func TestJobSyncShutdownDuringReconcileRunsItAgain(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "job_queue.log")
+	store := &FileStore{Path: filepath.Join(dir, "jobs.pos")}
+	two := "105\n101 1.0 Job Machine\n103 1.0 JobStatus 1\n106\n105\n101 2.0 Job Machine\n103 2.0 JobStatus 1\n106\n"
+	writeFile(t, logPath, "107 1 CreationTimestamp 1700000000\n"+two)
+	d := persistentDB(t)
+	first := NewJobSync(d, JobSyncConfig{Filename: logPath, Store: store})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for range 2 {
+		if err := first.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := "101 1.0 Job Machine\n103 1.0 JobStatus 2\n" // job 2.0 has left the queue
+	for _, k := range []string{"3.0", "4.0", "5.0", "6.0"} {
+		state += "101 " + k + " Job Machine\n103 " + k + " JobStatus 1\n"
+	}
+	compactLog(t, logPath, 1, false, state)
+	applied := 0
+	reconcileApplyHook = func(err error) error {
+		if applied++; applied == 3 {
+			cancel() // the shutdown arrives mid-reconcile
+		}
+		return err
+	}
+	t.Cleanup(func() { reconcileApplyHook = nil })
+	if err := first.Poll(ctx); err == nil {
+		t.Fatal("the cancelled reconcile reported success")
+	}
+	reconcileApplyHook = nil
+	first.checkpoint() // as Run does on shutdown
+	first.abort()
+	first.releaseGeneration()
+
+	second := NewJobSync(d, JobSyncConfig{Filename: logPath, Store: store})
+	for range 2 {
+		if err := second.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := second.target.LookupClassAd("2.0"); ok {
+		t.Fatalf("job 2.0 left the queue in the compaction and is still mirrored (reconciles=%d)",
+			second.Status().Reconciles)
+	}
+}
+
+// An unfinished reconcile is run again by the next poll in the same process too, rather than the
+// tailer carrying on from the reconcile's partial position.
+func TestJobSyncFailedReconcileIsRunAgain(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "job_queue.log")
+	writeFile(t, logPath, "107 1 CreationTimestamp 1700000000\n"+
+		"105\n101 1.0 Job Machine\n106\n105\n101 2.0 Job Machine\n106\n")
+	s := NewJobSync(persistentDB(t), JobSyncConfig{Filename: logPath})
+	ctx := context.Background()
+	if err := s.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	compactLog(t, logPath, 1, false, "101 1.0 Job Machine\n101 3.0 Job Machine\n101 4.0 Job Machine\n")
+	applied := 0
+	reconcileApplyHook = func(err error) error {
+		if applied++; applied == 2 {
+			return errors.New("injected failure")
+		}
+		return err
+	}
+	t.Cleanup(func() { reconcileApplyHook = nil })
+	if err := s.Poll(ctx); err == nil {
+		t.Fatal("the failing reconcile reported success")
+	}
+	reconcileApplyHook = nil
+	if err := s.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.target.LookupClassAd("2.0"); ok {
+		t.Fatal("job 2.0 is still mirrored after the reconcile was retried")
+	}
+	if _, ok := s.target.LookupClassAd("4.0"); !ok {
+		t.Fatal("job 4.0 is missing after the reconcile was retried")
 	}
 }

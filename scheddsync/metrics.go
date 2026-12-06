@@ -1379,12 +1379,21 @@ func copyAttr(dst, src *classad.ClassAd, name string) {
 type logPos struct {
 	Seq    int64 `json:"seq"`
 	Offset int64 `json:"offset"`
+	// TS is the queue creation timestamp of the log's op-107 header, which every generation of
+	// one queue carries unchanged; 0 when unknown.
+	TS int64 `json:"ts,omitempty"`
 }
 
-// after reports whether p is strictly past mark, i.e. not already flushed. A different generation
-// is never comparable -- a compaction resets offsets -- so it counts as new.
+// after reports whether p is strictly past mark, i.e. not already flushed. Within a generation it
+// compares offsets. Across generations of one queue (both timestamps known and equal) a later
+// generation is past an earlier one, so re-reading an older generation after a crash -- a saved
+// copy drained again -- is recognised as flushed. Otherwise a different generation is never
+// comparable (a queue recreated from scratch restarts its sequence), so it counts as new.
 func (p logPos) after(mark logPos) bool {
 	if p.Seq != mark.Seq {
+		if p.TS != 0 && p.TS == mark.TS {
+			return p.Seq > mark.Seq
+		}
 		return true
 	}
 	return p.Offset > mark.Offset

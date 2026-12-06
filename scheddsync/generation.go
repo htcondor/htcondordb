@@ -155,7 +155,14 @@ func (s *JobSync) drainReplaced(ctx context.Context, head logHead) {
 		s.drainCurrent(ctx, head)
 		s.accounted = accountedGen{ok: true, seq: s.curSeq, id: s.curID}
 	}
-	if !s.haveSeq || !head.ok || head.seq <= s.curSeq+1 {
+	if s.haveSeq && !head.ok {
+		// The new log carries no generation, so how many were compacted away cannot be told.
+		s.metrics.mUnsampledUnknown.Add(1)
+		s.log.Warn("scheddsync: the new log has no sequence header; any generations between it and the "+
+			"replaced one are applied without job_metrics samples")
+		return
+	}
+	if !s.haveSeq || head.seq <= s.curSeq+1 {
 		return
 	}
 	// Generations the tailer never saw: each is read from the start, its compacted state with
@@ -169,7 +176,7 @@ func (s *JobSync) drainReplaced(ctx context.Context, head logHead) {
 				"from_seq", g, "to_seq", head.seq-1)
 			break
 		}
-		s.curSeq = g
+		s.curSeq, s.curTS = g, head.ts
 		if end, ok := s.drainSaved(ctx, g, 0, -1, head, true); ok {
 			s.log.Info("scheddsync: read a compacted log generation before rebuilding", "seq", g, "to", end)
 		} else {

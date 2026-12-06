@@ -142,6 +142,16 @@ type JobSync struct {
 	// saved copy's compacted state is applied.
 	accounted accountedGen
 	quiet     bool
+	// curTS is the queue creation timestamp from the op-107 header of the file curSeq names; it
+	// is the same in every generation of one queue. 0 when unknown.
+	curTS int64
+	// reconciling is set from a reconcile's start until its sweep has committed. While it is,
+	// checkpoint saves nothing (a restart re-runs the reconcile rather than resuming from a
+	// partial one), and the next poll starts the reconcile again. reconcileTail is whether that
+	// reconcile applies the new log's compacted state only, leaving its transactions to the
+	// sampled path (see reconcileCompacted).
+	reconciling   bool
+	reconcileTail bool
 	// seqBuf is the scan buffer readLogSequence uses to read the 107 header. It is reused
 	// across polls: the header is re-read on EVERY poll (idle included), and allocating a
 	// fresh 64 KiB buffer each time was the single largest source of garbage in an
@@ -454,6 +464,14 @@ func (s *JobSync) poll(ctx context.Context) error {
 		s.log.Info("scheddsync: job resync requested; rebuilding jobs mirror from the current log")
 		return s.reconcileReload(ctx, "operator resync request")
 	}
+	if s.reconciling {
+		// The last reconcile stopped before its sweep (an error, or a cancelled context). Its
+		// position is not a resume point; run it again.
+		if s.reconcileTail {
+			return s.reconcileCompacted(ctx, "the previous reconcile did not finish")
+		}
+		return s.reconcileReload(ctx, "the previous reconcile did not finish")
+	}
 	// Authoritative rotation signal: the op-107 LogHistoricalSequenceNumber at the head of the
 	// current file. Read it BEFORE the body so it reflects the file we are about to consume; a value
 	// differing from the one we last read means the schedd compacted/rotated the log, so rebuild
@@ -466,7 +484,7 @@ func (s *JobSync) poll(ctx context.Context) error {
 	if s.haveSeq && seqKnown && headSeq != s.curSeq {
 		s.log.Info("scheddsync: log sequence changed; rebuilding", "was", s.curSeq, "now", headSeq)
 		s.drainReplaced(ctx, head)
-		return s.reconcileReload(ctx, "log sequence changed (compaction)")
+		return s.reconcileCompacted(ctx, "log sequence changed (compaction)")
 	}
 	// Secondary signal, for logs with no 107 header (older formats, tests): the path now names a
 	// different inode than the file we last read (a new inode whose size may equal or exceed our
@@ -475,7 +493,7 @@ func (s *JobSync) poll(ctx context.Context) error {
 		if cur, serr := statIdentity(s.parser.GetFilename()); serr == nil && !sameFileIdentity(cur, s.curID) {
 			s.log.Info("scheddsync: log file identity changed; rebuilding")
 			s.drainReplaced(ctx, head)
-			return s.reconcileReload(ctx, "log file identity changed (rotation)")
+			return s.reconcileCompacted(ctx, "log file identity changed (rotation)")
 		}
 	}
 	result, err := s.prober.Probe(s.parser.GetFilename(), s.parser.GetNextOffset())
@@ -511,58 +529,68 @@ func (s *JobSync) poll(ctx context.Context) error {
 		return nil
 	case classadlog.ProbeCompressed:
 		s.drainReplaced(ctx, head)
-		return s.reconcileReload(ctx, "prober reported the log was compacted")
+		return s.reconcileCompacted(ctx, "prober reported the log was compacted")
 	case classadlog.ProbeAddition:
 		// The first read of a log -- a JobSync with no saved position reads it straight away --
 		// has no generation yet; the samples it takes are stamped with curSeq, which must be the
 		// generation of the file being read, not zero (two names for one log position).
 		if !s.haveSeq && seqKnown {
-			s.curSeq = headSeq
+			s.curSeq, s.curTS = headSeq, headTS
 		}
-		aerr := s.readAndApply(ctx, false)
-		if applyErrorHook != nil {
-			aerr = applyErrorHook(aerr)
+		if err := s.applyAppended(ctx); err != nil {
+			return err
 		}
-		if aerr != nil {
-			var conflict *db.ConflictError
-			if errors.As(aerr, &conflict) {
-				return s.handleCommitConflict(ctx, conflict)
-			}
-			var unapplied *db.UnappliedError
-			if !errors.As(aerr, &unapplied) {
-				return aerr
-			}
-			// A write that could not be composed at all. Retrying it cannot succeed -- the key is
-			// present but the record behind it will not come back -- so this must NOT rewind.
-			// Treating it as a conflict is what turned each one into three re-applies and then a
-			// full log replay: 1,239 of them produced 416 reconciles of a 923 MB log that wrote
-			// nothing, and the mirror never caught up. The rest of the batch committed and the
-			// offset advanced, so the pass made progress; record it and carry on.
-			s.mUnapplied.Add(int64(len(unapplied.Keys)))
-			// With the reason per key. A list of dropped keys and nothing else tells an operator
-			// that something was lost but not what to do about it: a missing base, a chain broken
-			// at a dead link and bytes that will not decode are different faults with different
-			// responses, and correlating them by hand against the daemon ad's counters was the
-			// only way to tell.
-			s.log.Warn("scheddsync: writes could not be applied and will not be retried",
-				"keys", formatUnapplied(unapplied), "count", len(unapplied.Keys))
-			// readAndApply publishes status before it returns this error, so the snapshot an
-			// operator reads was taken with the counter at its old value. Republish.
-			s.publishStatus(true)
-		}
-		// A clean pass clears any prior conflict streak.
-		s.conflictOffset, s.conflictRuns = 0, 0
 		// Record the seq of the file we just read. Captured pre-read (headSeq), so a compaction that
 		// landed DURING the read leaves curSeq at the old value and the next poll's seq check fires
 		// -- rather than a post-read re-read that would adopt the new file's seq and mask it.
 		if seqKnown {
-			s.curSeq, s.haveSeq = headSeq, true
+			s.curSeq, s.curTS, s.haveSeq = headSeq, headTS, true
 		}
 		return nil
 	default:
 		// ProbeError / ProbeFatalError / unknown.
 		return errors.New("scheddsync: probe error on " + s.parser.GetFilename())
 	}
+}
+
+// applyAppended reads and applies the log from the tailer's position to its end, through the
+// sampled path, with the error routing every incremental pass gets: a commit conflict rewinds,
+// an unapplied write is recorded and passed.
+func (s *JobSync) applyAppended(ctx context.Context) error {
+	aerr := s.readAndApply(ctx, false)
+	if applyErrorHook != nil {
+		aerr = applyErrorHook(aerr)
+	}
+	if aerr != nil {
+		var conflict *db.ConflictError
+		if errors.As(aerr, &conflict) {
+			return s.handleCommitConflict(ctx, conflict)
+		}
+		var unapplied *db.UnappliedError
+		if !errors.As(aerr, &unapplied) {
+			return aerr
+		}
+		// A write that could not be composed at all. Retrying it cannot succeed -- the key is
+		// present but the record behind it will not come back -- so this must NOT rewind.
+		// Treating it as a conflict is what turned each one into three re-applies and then a
+		// full log replay: 1,239 of them produced 416 reconciles of a 923 MB log that wrote
+		// nothing, and the mirror never caught up. The rest of the batch committed and the
+		// offset advanced, so the pass made progress; record it and carry on.
+		s.mUnapplied.Add(int64(len(unapplied.Keys)))
+		// With the reason per key. A list of dropped keys and nothing else tells an operator
+		// that something was lost but not what to do about it: a missing base, a chain broken
+		// at a dead link and bytes that will not decode are different faults with different
+		// responses, and correlating them by hand against the daemon ad's counters was the
+		// only way to tell.
+		s.log.Warn("scheddsync: writes could not be applied and will not be retried",
+			"keys", formatUnapplied(unapplied), "count", len(unapplied.Keys))
+		// readAndApply publishes status before it returns this error, so the snapshot an
+		// operator reads was taken with the counter at its old value. Republish.
+		s.publishStatus(true)
+	}
+	// A clean pass clears any prior conflict streak.
+	s.conflictOffset, s.conflictRuns = 0, 0
+	return nil
 }
 
 // reconcileApplyHook, when non-nil, replaces the error a reload's apply returned. Test-only, and
@@ -623,6 +651,22 @@ func (s *JobSync) handleCommitConflict(ctx context.Context, conflict *db.Conflic
 	return nil
 }
 
+// reconcileCompacted is the reconcile after the log the tailer was reading was replaced. With
+// sampling on, it applies the new log only up to its first transaction -- the compacted state the
+// schedd wrote -- and leaves the transactions after it to the ordinary read path, so the commits
+// the schedd made after compacting and before this poll are sampled like any others. Without
+// sampling it is a full reconcile.
+func (s *JobSync) reconcileCompacted(ctx context.Context, reason string) error {
+	s.reconcileTail = true
+	if err := s.reconcileReload(ctx, reason); err != nil {
+		return err
+	}
+	if cur, err := statIdentity(s.parser.GetFilename()); err == nil && cur.Size > s.parser.GetNextOffset() {
+		return s.applyAppended(ctx)
+	}
+	return nil
+}
+
 // reconcileReload rebuilds the table from the current log after a rotation/compaction WITHOUT
 // truncating and WITHOUT re-publishing unchanged jobs. It replays the current log (a complete
 // copy of the live jobs) one key at a time -- the schedd writes each job's ops contiguously --
@@ -640,7 +684,15 @@ func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error
 	// offset in the new file means nothing against one from the old. Comparing them would
 	// SUPPRESS real samples rather than duplicates, which is the failure that does not announce
 	// itself. A reload emits no samples of its own, so there is nothing to lose by forgetting it.
-	s.metrics.resetMark()
+	//
+	// Only when the generation is unknown: positions in a known generation are compared by
+	// (queue, generation, offset), so a mark from the replaced generation stays correct, and
+	// keeping it is what stops a restart that re-reads the replaced log from sampling it twice.
+	if !s.haveSeq {
+		s.metrics.resetMark()
+	}
+	stopAtTxn := s.reconcileTail && s.metrics != nil
+	s.reconciling = true
 	// Where the tailer was, so the bytes this replay applies past that point in the same file --
 	// commits the tailer had not reached, which a reload does not sample -- can be counted.
 	preOffset, preID, preHaveID := s.parser.GetNextOffset(), s.curID, s.haveID
@@ -658,7 +710,7 @@ func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error
 	// The sequence number of the file we are about to reload in full, captured before the read so a
 	// compaction landing during the reload leaves curSeq behind and the next poll reconciles again
 	// (converging) rather than adopting a seq for a file it did not fully read.
-	reloadSeq, _, reloadSeqOK := readLogSequence(s.parser.GetFilename(), s.seqBuf)
+	reloadSeq, reloadTS, reloadSeqOK := readLogSequence(s.parser.GetFilename(), s.seqBuf)
 	s.parser.SetNextOffset(0)
 	s.prober.Reset()
 	// Snapshot each table's keys before the reload so the post-reconcile sweep can delete the
@@ -680,6 +732,7 @@ func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error
 	// closeParser finalizes the parser's next offset (Close) so a subsequent checkpoint is
 	// accurate, refreshes the prober baseline, and records the file identity for the next
 	// poll's rotation check. Idempotent; deferred so it also runs on an early error return.
+	stopAt := int64(-1) // where a reconcileTail replay stopped, at the new log's first transaction
 	closed := false
 	closeParser := func() {
 		if closed {
@@ -696,7 +749,10 @@ func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error
 			err = uerr
 		}
 		if reloadSeqOK {
-			s.curSeq, s.haveSeq = reloadSeq, true
+			s.curSeq, s.curTS, s.haveSeq = reloadSeq, reloadTS, true
+		}
+		if stopAt >= 0 {
+			s.parser.SetNextOffset(stopAt)
 		}
 		s.holdGeneration()
 	}
@@ -736,12 +792,19 @@ func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error
 			return ctx.Err()
 		default:
 		}
+		pos := s.parser.CurrentOffset()
 		entry, rerr := s.parser.ReadEntry()
 		if errors.Is(rerr, io.EOF) {
 			break
 		}
 		if rerr != nil {
 			return rerr
+		}
+		if stopAtTxn && entry.OpType == classadlog.OpBeginTransaction {
+			// The compacted state ends here; what follows was committed after the compaction
+			// and is read through the sampled path, from this position, by the next poll.
+			stopAt = pos
+			break
 		}
 		aerr := rec.apply(entry)
 		if reconcileApplyHook != nil {
@@ -810,7 +873,8 @@ func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error
 		}
 	}
 	s.captureLogMeta() // the leading 107 sequence header (offset was reset to 0)
-	s.checkpoint()     // position recorded only after the reconciled table matches the log
+	s.reconciling, s.reconcileTail = false, false
+	s.checkpoint() // position recorded only after the reconciled table matches the log
 	// A reconcile is a full non-incremental replay, forced when the schedd rotated/compacted its
 	// log -- the tailer is "behind" for its whole duration, so log it (with the delta) to explain a
 	// periodic behind that lines up with the schedd's compaction cadence.
@@ -1243,7 +1307,7 @@ func (s *JobSync) restore(ctx context.Context) error {
 				s.persistedOffset = pos.Offset // resume point; a later commit conflict rewinds here
 				s.curID, s.haveID = cur, true
 				if seqKnown {
-					s.curSeq, s.haveSeq = headSeq, true
+					s.curSeq, s.curTS, s.haveSeq = headSeq, headTS, true
 				}
 				return nil
 			}
@@ -1253,7 +1317,7 @@ func (s *JobSync) restore(ctx context.Context) error {
 				// from the schedd's saved copy, so its commits are sampled before the rebuild.
 				s.parser.SetNextOffset(pos.Offset)
 				s.curID, s.haveID = pos.File, true
-				s.curSeq, s.haveSeq = pos.Seq, true
+				s.curSeq, s.curTS, s.haveSeq = pos.Seq, headTS, true
 				s.drainReplaced(ctx, logHead{seq: headSeq, ts: headTS, ok: true})
 			}
 		} else {
@@ -1320,7 +1384,7 @@ func (s *JobSync) migrateJobsTable() error {
 // the middle of an unfinished on-disk transaction would resume past its BeginTransaction --
 // reconcileReload does not use s.txs; it calls checkpoint itself once its sweep commits.
 func (s *JobSync) checkpoint() {
-	if s.store == nil || s.explicit {
+	if s.store == nil || s.explicit || s.reconciling {
 		return
 	}
 	// File is the identity of the fd we actually read (curID, captured by fstat pre-Close), not a
@@ -1887,7 +1951,7 @@ func (s *JobSync) commitAll() error {
 		// CurrentOffset, not GetNextOffset: the latter only folds in the bytes consumed at Close,
 		// so mid-pass it reports where the PASS began and every commit in it would share one
 		// position. This is the byte just past the entry that closed the transaction.
-		s.metrics.flush(samples, logPos{Seq: s.curSeq, Offset: s.parser.CurrentOffset()})
+		s.metrics.flush(samples, logPos{Seq: s.curSeq, Offset: s.parser.CurrentOffset(), TS: s.curTS})
 		s.metrics.commitPending(prevUpdates)
 	}
 	s.txs = map[*db.DB]*db.Txn{}
