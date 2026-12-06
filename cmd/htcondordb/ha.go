@@ -261,7 +261,9 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 		if err != nil {
 			return err
 		}
-		respAd := coord.HandleControl(reqAd)
+		// A write batch is gated as this client's dbrpc writes are (server.Service.ServeOptionsFor):
+		// an identity-owned table admits it only when the client authenticated as an owner.
+		respAd := coord.HandleControlAs(reqAd, svc.Owners().WriteGate(server.PeerOf(c)))
 		resp := message.NewMessageForStream(c.Stream)
 		if err := resp.PutClassAd(hctx, respAd); err != nil {
 			return err

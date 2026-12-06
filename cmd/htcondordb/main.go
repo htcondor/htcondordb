@@ -551,6 +551,17 @@ func run() error {
 			log.Error(logging.DestinationGeneral, "reconfigure: importer manager not reapplied", "err", ierr.Error())
 		}
 	})
+	// Identity-owned tables (HTCONDORDB_TABLE_<NAME>_OWNER): written only by clients authenticated
+	// as one of the named identities, such as an audit collector. Reapplied on reconfigure.
+	identityOwners := func(c *config.Config) error { return applyIdentityOwners(svc.Owners(), c) }
+	if oerr := identityOwners(cfg); oerr != nil {
+		return oerr
+	}
+	d.OnReconfig(func(newCfg *config.Config) {
+		if oerr := ownerRetry.run("table owners", newCfg, identityOwners); oerr != nil {
+			log.Error(logging.DestinationGeneral, "reconfigure: table owners not reapplied", "err", oerr.Error())
+		}
+	})
 	// Sandboxed user functions: load the WebAssembly modules and the ClassAd Script functions an
 	// administrator configured and register them, so an ordinary query can call one. Reapplied on
 	// reconfigure, but only to ADD -- a registration cannot be withdrawn. Off unless
