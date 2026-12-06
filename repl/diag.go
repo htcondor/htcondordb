@@ -431,6 +431,9 @@ func (s *session) showStats(w io.Writer, d *dbrpc.Diagnostics) {
 				"expression-valued attributes read from records until converted\n",
 				back, ss.SealedSegments)
 		}
+		if line := heldSummary(ss); line != "" {
+			_, _ = fmt.Fprintf(w, "  held:     %s\n", line)
+		}
 		if len(ss.HotFields) > 0 {
 			fmt.Fprintf(w, "  hot cols: %s (COUNT(*) WHERE on these takes the columnar fast path)\n",
 				strings.Join(ss.HotFields, ", "))
@@ -446,6 +449,29 @@ func (s *session) showStats(w io.Writer, d *dbrpc.Diagnostics) {
 		fmt.Fprintf(w, "retention:  %s\n", retentionSummary(*d.Retention))
 	}
 	showOpStats(w, d.OpStats)
+}
+
+// heldSummary describes how the converted segments answer "is this cell kept in the record": from
+// the held section in the payload, or from a scan of every remnant that the first reader in each
+// process pays. Every converted segment is one or the other, so both counts zero means the server
+// predates them, and that returns "" rather than a line of zeros.
+func heldSummary(ss db.SchemaScanInfo) string {
+	total := ss.HeldSectionSegments + ss.HeldScanSegments
+	if total == 0 {
+		return ""
+	}
+	s := fmt.Sprintf("%d/%d converted segments carry held bitmaps", ss.HeldSectionSegments, total)
+	if ss.HeldSectionSegments > 0 {
+		s += fmt.Sprintf(" (%s)", humanBytes(ss.HeldSectionBytes))
+	}
+	if ss.HeldScanSegments > 0 {
+		s += fmt.Sprintf("; %d fall back to the remnant scan (built %d so far", ss.HeldScanSegments, ss.HeldScansBuilt)
+		if ss.HeldScansBuilt > 0 {
+			s += fmt.Sprintf(", %s in memory", humanBytes(ss.HeldScanBytes))
+		}
+		s += ")"
+	}
+	return s
 }
 
 // retentionSummary renders an archive's retention bounds for display.
