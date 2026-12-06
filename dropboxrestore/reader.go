@@ -223,7 +223,9 @@ func readFramedBatch(b Batch) ([]Record, error) {
 }
 
 // decodeRecord reads one record in the format b's manifest names, or, with no manifest or one
-// written before manifests named it, the format its first byte shows.
+// written before manifests named it, the format its first byte shows. A manifest that names no
+// format was written before wire records existed, so its batch holds old-ClassAd text or JSON and
+// a record opening with the wire magic byte is read as text (and refused if it is not).
 func decodeRecord(rec []byte, b Batch) (*classad.ClassAd, error) {
 	format := ""
 	if b.Manifest != nil {
@@ -231,6 +233,9 @@ func decodeRecord(rec []byte, b Batch) (*classad.ClassAd, error) {
 	}
 	if format == "" {
 		format = sniffFormat(rec)
+		if format == "wire" && b.Manifest != nil {
+			format = "classad"
+		}
 	}
 	switch format {
 	case "wire":

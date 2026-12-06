@@ -114,7 +114,7 @@ func wireBodies(ads []*classad.ClassAd) [][]byte {
 func TestWireRecordsReadExactly(t *testing.T) {
 	ads := hardad.Ads(1)
 	for _, tc := range []struct{ container, recordFormat string }{
-		{"frames", "wire"}, {"targz", "wire"}, {"frames", "-"}, {"targz", "-"}, {"targz", ""},
+		{"frames", "wire"}, {"targz", "wire"}, {"frames", "-"}, {"targz", "-"},
 	} {
 		t.Run(tc.container+"/"+tc.recordFormat, func(t *testing.T) {
 			dir := t.TempDir()
@@ -130,6 +130,17 @@ func TestWireRecordsReadExactly(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A manifest that names no record format predates wire records, so its batch is not read as wire
+// records even when one opens with the wire magic byte.
+func TestManifestWithoutRecordFormatIsNotReadAsWire(t *testing.T) {
+	dir := t.TempDir()
+	writeRecords(t, dir, 1, "targz", "", wireBodies(hardad.Ads(1)[:1]))
+	got, errs := readAll(t, dir)
+	if len(got) != 0 || !strings.Contains(fmt.Sprint(errs), "1 record(s) could not be read") {
+		t.Errorf("read %d records, errors %v; want the record refused", len(got), errs)
 	}
 }
 
