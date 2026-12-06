@@ -1555,8 +1555,10 @@ func aggregateTierLine(s collections.ScanStats) string {
 			"did not cover this aggregate", s.RecordsVisited, s.RecordsReassembled)
 	case collections.TierVector:
 		return fmt.Sprintf("  answered by: columnar accelerator, expressions vectorized (expression-blocks: "+
-			"%d vectorized, %d record by record; %d exception record(s); %d record(s) in windows without columns)",
-			s.ExprBlocksVector, s.ExprBlocksRecord, s.ExprRecordExceptions, s.ExprRowRecords)
+			"%d vectorized, %d record by record; %d exception record(s); %d record(s) in windows without columns; "+
+			"%d record(s) examined, %d reassembled)",
+			s.ExprBlocksVector, s.ExprBlocksRecord, s.ExprRecordExceptions, s.ExprRowRecords,
+			s.RecordsVisited, s.RecordsReassembled)
 	}
 	// TierUnreported: a server that predates the tier field. Fall back to the inference.
 	if s.SegmentsTotal == 0 && s.RecordsVisited == 0 {
