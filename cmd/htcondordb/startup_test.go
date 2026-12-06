@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/PelicanPlatform/classad/collections"
 )
 
 // TestStartupTimerBreakdown checks the summary names every phase with a duration, since the whole
@@ -152,13 +154,13 @@ func TestRecordTableOpenNilTimer(t *testing.T) {
 // migrated nothing must not be counted, or a normal start would claim an upgrade happened.
 func TestRecordSealMigrationAggregates(t *testing.T) {
 	tm := newStartupTimer(nil)
-	tm.recordSealMigration("empty", 0) // nothing migrated: must not count as a migrated table
+	tm.recordSealMigration("empty", collections.MigrateSealedResult{Complete: true}) // nothing migrated: must not count as a migrated table
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			tm.recordSealMigration(fmt.Sprintf("t%d", i), 10)
+			tm.recordSealMigration(fmt.Sprintf("t%d", i), collections.MigrateSealedResult{Rewritten: 10, Examined: 20, Complete: i%2 == 0})
 		}(i)
 	}
 	wg.Wait()
@@ -169,11 +171,29 @@ func TestRecordSealMigrationAggregates(t *testing.T) {
 	if tm.migSegments != 80 {
 		t.Errorf("migSegments = %d, want 80", tm.migSegments)
 	}
+	if tm.migIncomplete != 4 {
+		t.Errorf("migIncomplete = %d, want 4: an unfinished pass must be counted so the summary does not "+
+			"claim later starts skip it", tm.migIncomplete)
+	}
 	tm.done() // must not panic with a nil logger
+}
+
+// TestRecordSealMigrationIncompleteWithoutRewrites covers a pass that rewrote nothing yet did not finish
+// (a shard skipped for a live delta): it is not a migrated table, but the next start still resumes it,
+// so the summary must not say later starts skip the work.
+func TestRecordSealMigrationIncompleteWithoutRewrites(t *testing.T) {
+	tm := newStartupTimer(nil)
+	tm.recordSealMigration("jobs", collections.MigrateSealedResult{Examined: 12})
+	if tm.migTables != 0 || tm.migSegments != 0 {
+		t.Errorf("migTables, migSegments = %d, %d, want 0, 0", tm.migTables, tm.migSegments)
+	}
+	if tm.migIncomplete != 1 {
+		t.Errorf("migIncomplete = %d, want 1", tm.migIncomplete)
+	}
 }
 
 // TestRecordSealMigrationNilTimer covers the nil receiver: the hook is passed to the catalog unconditionally.
 func TestRecordSealMigrationNilTimer(t *testing.T) {
 	var tm *startupTimer
-	tm.recordSealMigration("jobs", 5)
+	tm.recordSealMigration("jobs", collections.MigrateSealedResult{Rewritten: 5})
 }
