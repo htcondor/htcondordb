@@ -12,8 +12,8 @@ require (
 	github.com/PelicanPlatform/classad v0.49.0
 	github.com/PelicanPlatform/classad/db v0.49.0
 	github.com/PelicanPlatform/classad/dbrpc v0.49.0
-	github.com/htcondor/cedar v0.7.17
-	github.com/htcondor/golang-htcondor v0.26.1
+	github.com/htcondor/cedar v0.7.20
+	github.com/htcondor/golang-htcondor v0.29.2-0.20261206011846-11621bfc81f6
 	github.com/twmb/franz-go v1.22.3
 	github.com/twmb/franz-go/pkg/kadm v1.20.0
 )
@@ -26,7 +26,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dgraph-io/ristretto/v2 v2.4.2 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
-	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
+	github.com/golang-jwt/jwt/v5 v5.4.0 // indirect
 	github.com/hashicorp/go-uuid v1.0.3 // indirect
 	github.com/jcmturner/aescts/v2 v2.0.0 // indirect
 	github.com/jcmturner/dnsutils/v2 v2.0.0 // indirect

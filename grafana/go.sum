@@ -73,8 +73,8 @@ github.com/gogo/googleapis v1.4.1 h1:1Yx4Myt7BxzvUr5ldGSbwYiZG6t9wGBZ+8/fX3Wvtq0
 github.com/gogo/googleapis v1.4.1/go.mod h1:2lpHqI5OcWCtVElxXnPt+s8oJvMpySlOyM6xDCrzib4=
 github.com/gogo/protobuf v1.3.2 h1:Ov1cvc58UF3b5XjBnZv7+opcTcQFZebYjWzi34vdm4Q=
 github.com/gogo/protobuf v1.3.2/go.mod h1:P1XiOD3dCwIKUDQYPy72D8LYyHL2YPYrpS2s69NZV8Q=
-github.com/golang-jwt/jwt/v5 v5.3.1 h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=
-github.com/golang-jwt/jwt/v5 v5.3.1/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
+github.com/golang-jwt/jwt/v5 v5.4.0 h1:jJN4zDEjOuLrf58D7fEGYMrWDiGczMt+IavHmCc8lvM=
+github.com/golang-jwt/jwt/v5 v5.4.0/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
 github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=
 github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
 github.com/google/flatbuffers v25.12.19+incompatible h1:haMV2JRRJCe1998HeW/p0X9UaMTK6SDo0ffLn2+DbLs=
@@ -111,10 +111,10 @@ github.com/hashicorp/go-uuid v1.0.3 h1:2gKiV6YVmrJ1i2CKKa9obLvRieoRGviZFL26PcT/C
 github.com/hashicorp/go-uuid v1.0.3/go.mod h1:6SBZvOh/SIDV7/2o3Jml5SYk/TvGqwFJ/bN7x4byOro=
 github.com/hashicorp/yamux v0.1.2 h1:XtB8kyFOyHXYVFnwT5C3+Bdo8gArse7j2AQ0DA0Uey8=
 github.com/hashicorp/yamux v0.1.2/go.mod h1:C+zze2n6e/7wshOZep2A70/aQU6QBRWJO/G6FT1wIns=
-github.com/htcondor/cedar v0.7.17 h1:erMDgx/cBu297Vfal81vEvviu4mSWIdpq7447oL3PBY=
-github.com/htcondor/cedar v0.7.17/go.mod h1:4vL7aMownWVDg2K4Y2GSOehb1JzasahSA83J08TJTo0=
-github.com/htcondor/golang-htcondor v0.26.1 h1:Uoy4i4G2aEOTmxP+kcRFxpcES3Xfj+uEyGAvU6jl7gA=
-github.com/htcondor/golang-htcondor v0.26.1/go.mod h1:yOsYi3LCrckugYjEuiPQwa4ymEneh4kXsXCk0SPgkMY=
+github.com/htcondor/cedar v0.7.20 h1:7OpP+24q0G/g7dfTb5GpnrWrvmJ72PyRDGf6x3pFL7Y=
+github.com/htcondor/cedar v0.7.20/go.mod h1:OUzqzi4ZRLpN0MYEYAcoWwzns1DcuazM4PnZL0zLAGk=
+github.com/htcondor/golang-htcondor v0.29.2-0.20261206011846-11621bfc81f6 h1:zNfvVDf7ZxuAPT7zhYym8Lvfq7ZfQfhpW05Y6OYVXGk=
+github.com/htcondor/golang-htcondor v0.29.2-0.20261206011846-11621bfc81f6/go.mod h1:2G3uyuauEitNWScL9kJKbCefJaSWPA+4sYCbMvI5S8w=
 github.com/jaegertracing/jaeger-idl v0.14.0 h1:qfeFswJMftWq2CJKvpws5Zlcpfnnmf9+LmDwTYOUMPo=
 github.com/jaegertracing/jaeger-idl v0.14.0/go.mod h1:XGC1/asZXDZTJdN5ZUooZROTlAc6tsbW6sxtF0PNODk=
 github.com/jcmturner/aescts/v2 v2.0.0 h1:9YKLH6ey7H4eDBXW8khjYslgyqG2xZikXP0EQFKrle8=
