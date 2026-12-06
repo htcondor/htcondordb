@@ -171,23 +171,62 @@ var errEmpty = errors.New("empty")
 
 // constraint is the exact probe for id within schedd's rows. Scoping to ScheddName means a record
 // forged by one spoke can never suppress another's.
-func (id recordIdentity) constraint(schedd string) string {
+func (id recordIdentity) constraint(schedd string) string { return id.probeConstraint(schedd, "") }
+
+// probeConstraint is constraint led by the extra conjunct lead (empty for none), with the numeric
+// conjuncts ahead of the string ones.
+//
+// The order does not change what matches -- a conjunction is true only when every conjunct is --
+// but it changes what a non-matching candidate costs. The index narrows a probe to candidates and
+// the store re-verifies each from its columns, conjunct by conjunct, stopping at the first one
+// that is not true. A numeric column is read in place; a string one first decompresses its
+// block's string dictionary. A job_metrics Key or an epoch GlobalJobId posts many records, all but
+// one of which differ from the probe in a number (the sample or epoch time, the run instance), so
+// asking the numbers first turns away the rest without opening a dictionary.
+func (id recordIdentity) probeConstraint(schedd, lead string) string {
 	var b strings.Builder
+	and := func() {
+		if b.Len() > 0 {
+			b.WriteString(" && ")
+		}
+	}
+	if lead != "" {
+		b.WriteString(lead)
+	}
+	for i, p := range id.spec {
+		if !p.integer {
+			continue
+		}
+		and()
+		if v := id.vals[i]; v.set {
+			fmt.Fprintf(&b, "%s == %d", p.attr, v.i)
+		} else {
+			fmt.Fprintf(&b, "%s is undefined", p.attr)
+		}
+	}
+	and()
 	fmt.Fprintf(&b, "%s == %s", ScheddNameAttr, stringLit(schedd))
 	for i, p := range id.spec {
-		v := id.vals[i]
-		switch {
-		case p.integer && v.set:
-			fmt.Fprintf(&b, " && %s == %d", p.attr, v.i)
-		case p.integer:
-			fmt.Fprintf(&b, " && %s is undefined", p.attr)
-		case v.set:
+		if p.integer {
+			continue
+		}
+		if v := id.vals[i]; v.set {
 			fmt.Fprintf(&b, " && %s == %s", p.attr, stringLit(v.s))
-		default:
+		} else {
 			fmt.Fprintf(&b, ` && (%s is undefined || %s == "")`, p.attr, p.attr)
 		}
 	}
 	return b.String()
+}
+
+// pins reports whether the identity fixes attr to a value.
+func (id recordIdentity) pins(attr string) bool {
+	for i, p := range id.spec {
+		if strings.EqualFold(p.attr, attr) && id.vals[i].set {
+			return true
+		}
+	}
+	return false
 }
 
 // digest is a 128-bit hash of the identity, for the in-memory set a large catch-up uses. At a

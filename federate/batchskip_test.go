@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db/replicate"
@@ -181,15 +182,19 @@ func TestBoundaryBatchStillCountsRepeatedIdentities(t *testing.T) {
 	}
 }
 
-// TestFlushDrainsBeforeCommittingTheCursor: the flush interval fires in the middle of a long
+// TestFlushNeverCommitsOverBufferedRecords: the flush interval fires in the middle of a long
 // overlap, and a buffered record is a record that is not in the archive yet. The cursor it would
 // be covered by must not be committed until it is -- otherwise a crash right after the flush loses
-// it, which is exactly what the sink's cursor discipline exists to prevent.
-func TestFlushDrainsBeforeCommittingTheCursor(t *testing.T) {
+// it, which is exactly what the sink's cursor discipline exists to prevent. A flush leaves a young
+// batch buffered and commits only what precedes it; one that has waited catchupDrainAge is drained
+// and then covered.
+func TestFlushNeverCommitsOverBufferedRecords(t *testing.T) {
 	cat := openCatalog(t, t.TempDir())
 	t.Cleanup(func() { _ = cat.Close() })
 	hist := hubArchive(t, cat, TableHistory)
 	s := newHistSink(t, hist, "ap1", &replicate.MemCursorStore{}, NewMetrics())
+	clock := time.Unix(1_700_000_000, 0)
+	s.now = func() time.Time { return clock }
 
 	s.BeginSession()
 	for i := 1; i <= 3; i++ { // new records, buffered: the batch is nowhere near full
@@ -201,8 +206,44 @@ func TestFlushDrainsBeforeCommittingTheCursor(t *testing.T) {
 	if err := s.Flush(); err != nil {
 		t.Fatal(err)
 	}
+	if got := string(s.Cursor()); got != "" {
+		t.Errorf("cursor = %q after a flush of a young batch, want none: it covers records still in the buffer", got)
+	}
+	if s.batchProbes != 0 {
+		t.Errorf("a flush of a young batch probed it %d times, want 0", s.batchProbes)
+	}
+
+	clock = clock.Add(catchupDrainAge)
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	if n := countArchive(t, hist, `true`); n != 3 {
-		t.Errorf("hub holds %d records after the flush, want 3: the cursor moved over records still in the buffer", n)
+		t.Errorf("hub holds %d records after the flush of an aged batch, want 3", n)
+	}
+	if got := string(s.Cursor()); got != "c3" {
+		t.Errorf("cursor = %q, want c3", got)
+	}
+}
+
+// TestEndSessionDrainsTheBatch: a session that ends with records buffered drains and commits them,
+// rather than leaving them for the next session to re-deliver -- a stream that reconnects faster
+// than it fills a batch would otherwise never get past them.
+func TestEndSessionDrainsTheBatch(t *testing.T) {
+	cat := openCatalog(t, t.TempDir())
+	t.Cleanup(func() { _ = cat.Close() })
+	hist := hubArchive(t, cat, TableHistory)
+	s := newHistSink(t, hist, "ap1", &replicate.MemCursorStore{}, NewMetrics())
+
+	s.BeginSession()
+	for i := 1; i <= 3; i++ {
+		apply(t, s, liveChange(upsert("r", histRec(t, i)), "c"+itoa(i)))
+	}
+	if err := s.Flush(); err != nil { // the runner's final flush: the batch is young
+		t.Fatal(err)
+	}
+	s.EndSession()
+	if n := countArchive(t, hist, `true`); n != 3 {
+		t.Errorf("hub holds %d records after the session ended, want 3", n)
 	}
 	if got := string(s.Cursor()); got != "c3" {
 		t.Errorf("cursor = %q, want c3", got)
