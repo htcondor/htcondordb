@@ -135,7 +135,11 @@ func arrowColumn(it SelectItem, byName map[string]arrowtype.Decision) (arrowtype
 		// A mean is not the column's type even when the column is an integer, and
 		// declaring it int64 would truncate every result that is not whole.
 		return realColumn("aggregate-avg", "a mean is a real number whatever it averaged"), nil
-	case it.AggArgExpr || it.BucketExpr:
+	case it.BucketExpr:
+		// A bucket floor is an integer whatever the expression it floors; a time axis needs it
+		// typed as one.
+		return intColumn("time-bucket", "the integer floor of a computed expression's bucket"), nil
+	case it.AggArgExpr:
 		// An aggregate or a bucket over an expression: no measurement of the table types it,
 		// as for any computed expression below. The server refuses one reading a private
 		// attribute for a reader not entitled to it.

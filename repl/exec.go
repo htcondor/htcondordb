@@ -1273,7 +1273,8 @@ func (e *Executor) scanAttrs(st *Statement) []string {
 			analyzable = false // let the whole-ad path parse it and report the error
 			return
 		}
-		for _, a := range q.ReadAttrs() {
+		// RowReadAttrs, not ReadAttrs: MY.X reads the row's X, which must be fetched too.
+		for _, a := range collections.RowReadAttrs(q) {
 			add(a)
 		}
 	}
@@ -1659,7 +1660,7 @@ func (e *Executor) describePlan(st *Statement) []string {
 	}
 	missingFeat, missing := e.missingExprFeature(st)
 	switch {
-	case aggregate && st.AsOf == "" && missing && e.isArchive(st.Table):
+	case aggregate && st.AsOf == "" && missing && e.isArchive(st.Table) && archiveRefusesFallback(st):
 		out = append(out, fmt.Sprintf("  path: refused -- the server did not advertise %q, and evaluating "+
 			"the expressions here would fetch every matching record of the archive", missingFeat))
 	case aggregate && st.AsOf == "" && missing:
@@ -2347,15 +2348,32 @@ func (e *Executor) missingExprFeature(st *Statement) (dbrpc.Feature, bool) {
 	return "", false
 }
 
+// archiveRefusesFallback reports whether a statement asks what no server before expression
+// aggregates answered over an archive -- an expression argument or a time_bucket over an
+// expression -- so a client-side answer would be a new full fetch of the history rather than the
+// projected grouping a computed key and a DISTINCT over one have always had.
+func archiveRefusesFallback(st *Statement) bool {
+	if hasBucketExpr(st) {
+		return true
+	}
+	for _, a := range aggCallOrder(st) {
+		if a.ArgExpr {
+			return true
+		}
+	}
+	return false
+}
+
 // exprFallback answers a grouped statement whose expressions the server cannot evaluate, why
 // saying what it lacks.
 //
-// Over an ARCHIVE it refuses. Evaluating the expressions here means fetching every matching
-// record, which on a history table is the table, and nothing would say so; dbrpc refuses the
-// same question rather than fall back for the same reason. Over a mutable table it fetches the
-// matching rows projected to the attributes the statement reads and reduces them here.
+// Over an ARCHIVE it refuses the shapes archiveRefusesFallback names: evaluating them here means
+// fetching every matching record, which on a history table is the table, and nothing would say
+// so; dbrpc refuses the same question rather than fall back for the same reason. A computed key
+// or a DISTINCT over one is grouped here over projected rows, as before expression aggregates.
+// Over a mutable table everything is reduced here over the projected rows.
 func (e *Executor) exprFallback(st *Statement, groupBy []string, why string) (*Result, error) {
-	if e.isArchive(st.Table) {
+	if e.isArchive(st.Table) && archiveRefusesFallback(st) {
 		return nil, fmt.Errorf("this query evaluates expressions the server cannot (%s); computing "+
 			"them here would fetch every matching record of archive %q, so it is refused -- "+
 			"upgrade the server", why, st.Table)

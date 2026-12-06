@@ -121,6 +121,7 @@
 package repl
 
 import (
+	"github.com/PelicanPlatform/classad/collections/vm"
 	"github.com/PelicanPlatform/classad/db"
 
 	"fmt"
@@ -1434,6 +1435,9 @@ func (p *parser) parseAggCall() (AggCall, error) {
 		if len(lift) > 0 {
 			return AggCall{}, fmt.Errorf("%s(...): an aggregate cannot appear inside another", name)
 		}
+		if _, perr := vm.Parse(expr); perr != nil {
+			return AggCall{}, fmt.Errorf("%s(...): the argument is not a ClassAd expression: %w", name, perr)
+		}
 		arg, argExpr = expr, true
 	}
 	if p.atPunct(",") {
@@ -1638,6 +1642,9 @@ func (p *parser) parseBucketCall() (attr string, secs int64, isExpr bool, err er
 		}
 		if len(lift) > 0 {
 			return "", 0, false, fmt.Errorf("time_bucket(...): an aggregate cannot be bucketed")
+		}
+		if _, perr := vm.Parse(attr); perr != nil {
+			return "", 0, false, fmt.Errorf("time_bucket(...): not a ClassAd expression: %w", perr)
 		}
 		isExpr = true
 	}
