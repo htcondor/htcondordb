@@ -410,3 +410,51 @@ func TestSchedulesRunAtWriteLevel(t *testing.T) {
 		t.Fatal("a run could write a table an in-process writer owns")
 	}
 }
+
+// The metrics adapter counts unusable rows by class, reporting every class so an alert has a
+// series to watch before anything breaks.
+func TestScheduleMetricsCountUnusableRows(t *testing.T) {
+	cat, err := db.OpenCatalog("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	sched := schedule.New(schedule.Config{Catalog: cat,
+		Run: func(context.Context, schedule.Definition, *repl.Statement) (int, error) { return 0, nil }})
+	t.Cleanup(sched.Close)
+	adoptSchedules(sched, server.NewTableOwners())
+	tbl, err := cat.CreateTable(repl.ScheduleTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, stmt := range map[string]string{"a": "DELETE FROM jobs", "b": "UPDATE jobs SET x = 1"} {
+		a := classad.New()
+		a.InsertAttr(schedule.AttrFormat, 1)
+		a.InsertAttrString(schedule.AttrName, key)
+		a.InsertAttr(schedule.AttrEvery, 3600)
+		a.InsertAttrString(schedule.AttrStatement, stmt)
+		tx := tbl.Begin()
+		tx.NewClassAd(key, a)
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meta, err := cat.CreateTable(schedule.MetaTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := meta.Begin()
+	tx.NewClassAd("schedules", classad.New())
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	got := scheduleMetrics(sched)().Unusable
+	if got[schedule.UnusableStatement] != 2 {
+		t.Fatalf("unusable by class: %v, want statement=2", got)
+	}
+	for _, class := range schedule.UnusableClasses() {
+		if _, ok := got[class]; !ok {
+			t.Errorf("class %s is not reported", class)
+		}
+	}
+}

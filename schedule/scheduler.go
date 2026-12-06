@@ -2,10 +2,12 @@ package schedule
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -100,13 +102,15 @@ var ErrClosed = fmt.Errorf("the scheduler is shutting down")
 type entry struct {
 	key string // its row's key
 	// broken is why the stored row will not be run (see checkStored); empty on a usable one.
-	// A broken entry is listed and can be dropped, and holds its name and target.
-	broken  string
-	def     Definition
-	status  Status
-	nextDue time.Time // zero: due now
-	running bool
-	cancel  context.CancelFunc
+	// A broken entry is listed and can be dropped, and holds its name and target. brokenClass
+	// is the class of that reason (UnusableClasses).
+	broken      string
+	brokenClass string
+	def         Definition
+	status      Status
+	nextDue     time.Time // zero: due now
+	running     bool
+	cancel      context.CancelFunc
 	// failStreak counts consecutive failed runs, for the retry backoff.
 	failStreak int
 }
@@ -337,15 +341,33 @@ func (s *Scheduler) startLocked(e *entry, now time.Time) {
 	e.status.LastStart = now
 	e.status.Runs++
 	e.nextDue = now.Add(e.def.Every)
-	if err := s.checkTarget(st.Table, names); err != nil {
+	refuse := func(err error) {
 		e.status.LastFinish = now
 		e.status.LastDuration = 0
 		e.status.Failures++
 		e.status.LastError = err.Error()
 		s.log.Error("schedule run refused", "name", e.def.Name, "err", err.Error())
 		s.persistOrLogLocked(e)
+	}
+	if err := s.checkTarget(st.Table, names); err != nil {
+		refuse(err)
 		return
 	}
+	// Retention is checked again from the source's current configuration: it may have been
+	// shortened since CREATE. A window that now clearly reaches past it is refused, as CREATE
+	// would refuse it; one that cannot be shown safe runs, with the warning kept in the row.
+	warn, err := s.checkRetention(st.Source.Table, st.Source.Where)
+	if err != nil {
+		e.status.RetentionWarning, e.status.RetentionExceeded = err.Error(), true
+		refuse(fmt.Errorf("refused: %w", err))
+		return
+	}
+	warn = strings.TrimPrefix(warn, "warning: ")
+	if warn != "" && warn != e.status.RetentionWarning {
+		s.log.Warn("schedule window cannot be shown to stay within the source's retention",
+			"name", e.def.Name, "warning", warn)
+	}
+	e.status.RetentionWarning, e.status.RetentionExceeded = warn, false
 	e.running = true
 	e.status.InProgress = true
 	s.persistOrLogLocked(e)
@@ -505,6 +527,11 @@ func (s *Scheduler) findLocked(name string) *entry {
 // markBrokenLocked records that e's row will not be run, in memory and in the row.
 func (s *Scheduler) markBrokenLocked(e *entry, err error) {
 	e.broken = err.Error()
+	e.brokenClass = UnusableStatement
+	var ue *UnusableError
+	if errors.As(err, &ue) {
+		e.brokenClass = ue.Class
+	}
 	s.log.Error("schedule is unusable and will not run; DROP SCHEDULE removes it", "name", e.def.Name,
 		"key", e.key, "reason", e.broken)
 	s.persistOrLogLocked(e)
@@ -715,8 +742,10 @@ type Snapshot struct {
 	Definition
 	Status
 	Running bool
-	// Unusable is why the stored row will not be run; empty on a usable schedule.
-	Unusable string
+	// Unusable is why the stored row will not be run; empty on a usable schedule. UnusableClass
+	// is the class of that reason (UnusableClasses).
+	Unusable      string
+	UnusableClass string
 }
 
 // Snapshots reports every schedule this node runs, by name. A node that is not running
@@ -733,7 +762,8 @@ func (s *Scheduler) Snapshots() []Snapshot {
 	out := make([]Snapshot, 0, len(s.entries))
 	for _, key := range s.sortedKeysLocked() {
 		e := s.entries[key]
-		out = append(out, Snapshot{Definition: e.def, Status: e.status, Running: e.running, Unusable: e.broken})
+		out = append(out, Snapshot{Definition: e.def, Status: e.status, Running: e.running,
+			Unusable: e.broken, UnusableClass: e.brokenClass})
 	}
 	return out
 }
