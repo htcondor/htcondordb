@@ -177,9 +177,82 @@ func topNameExact(name string) bool {
 // What that text cannot say unambiguously is refused, not guessed at: a string holding a double
 // quote followed by a newline (it reads as a string ending in a backslash), a string ending in a
 // backslash inside a list, a nested ad or an expression (its closing quote reads as escaped), and
-// an attribute name holding a newline or a quote. A carriage return is carried as it was written
-// only inside a string that also holds a newline.
+// an attribute name holding a newline or a quote.
+//
+// Every reading is checked before it is returned: rendered back with MarshalOldWithPrivate, its
+// attributes' lines must make up text exactly, in some order. A reading that does not reproduce
+// the text it came from is a misreading, and is refused. So is a text this version renders
+// differently from the version that wrote it, which costs a refusal and never a wrong value.
 func Parse(text string) (*classad.ClassAd, error) {
+	ad, err := parse(text)
+	if err != nil {
+		return nil, err
+	}
+	if err := reproduces(ad, text); err != nil {
+		return nil, err
+	}
+	return ad, nil
+}
+
+// reproduces reports whether ad, rendered one attribute per line, is text: each attribute's line
+// once, in any order, separated by newlines (blank lines allowed). It also refuses an attribute
+// name no writer produces -- one holding a quote, a newline or carriage return, or one of the
+// private-use runes parseRecord stands in for bytes with.
+func reproduces(ad *classad.ClassAd, text string) error {
+	attrs := ad.AST().Attributes
+	lines := make([]string, len(attrs))
+	used := make([]bool, len(attrs))
+	for i, a := range attrs {
+		if strings.ContainsAny(a.Name, "\"'\n\r") || hasPrivateUse(a.Name) {
+			return fmt.Errorf("old-ClassAd text: read an attribute name %q no writer produces; the text is ambiguous", a.Name)
+		}
+		one := classad.New()
+		one.Insert(a.Name, a.Value)
+		lines[i] = one.MarshalOldWithPrivate()
+	}
+	for p := 0; p < len(text); {
+		if text[p] == '\n' {
+			p++
+			continue
+		}
+		matched := false
+		for i, l := range lines {
+			if used[i] || !strings.HasPrefix(text[p:], l) {
+				continue
+			}
+			end := p + len(l)
+			if end != len(text) && text[end] != '\n' {
+				continue
+			}
+			used[i], p, matched = true, end, true
+			break
+		}
+		if !matched {
+			line, _, _ := strings.Cut(text[p:], "\n")
+			return fmt.Errorf("old-ClassAd text: the ad read from it does not render back to it, so it may have been misread (at %q)", line)
+		}
+	}
+	for i, u := range used {
+		if !u {
+			return fmt.Errorf("old-ClassAd text: attribute %q read from it is not in it", attrs[i].Name)
+		}
+	}
+	return nil
+}
+
+// hasPrivateUse reports whether s holds a rune from the Unicode private-use area placeholders
+// picks from.
+func hasPrivateUse(s string) bool {
+	for _, r := range s {
+		if r >= 0xE000 && r <= 0xF8FF {
+			return true
+		}
+	}
+	return false
+}
+
+// parse is Parse without the check that the reading reproduces the text.
+func parse(text string) (*classad.ClassAd, error) {
 	records, special, closed := splitRecords(text)
 	if !special {
 		// Nothing ParseOld misreads: the common case, and the cheap one. A text it still refuses

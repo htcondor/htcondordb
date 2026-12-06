@@ -227,3 +227,74 @@ func FuzzParseNeverReadsWrong(f *testing.F) {
 		}
 	})
 }
+
+// valueIn places s in one of the positions old-ClassAd text renders a string in.
+func valueIn(s string, shape int) ast.Expr {
+	switch shape % 5 {
+	case 0:
+		return &ast.StringLiteral{Value: s}
+	case 1:
+		return &ast.ListLiteral{Elements: []ast.Expr{&ast.StringLiteral{Value: s}}}
+	case 2:
+		return &ast.RecordLiteral{ClassAd: &ast.ClassAd{Attributes: []*ast.AttributeAssignment{{Name: "S", Value: &ast.StringLiteral{Value: s}}}}}
+	case 3:
+		return &ast.FunctionCall{Name: "strcat", Args: []ast.Expr{&ast.StringLiteral{Value: s}}}
+	default:
+		return &ast.BinaryOp{Op: "==", Left: ast.NewAttributeReference("X", ast.NoScope), Right: &ast.StringLiteral{Value: s}}
+	}
+}
+
+// A string that ends a line with `\"` is read as ending in a backslash, and the next line, if its
+// quotes balance, is then read as a separate attribute whose name holds what was left. That reading
+// does not render back to the text, so it is refused.
+func TestParseRefusesAQuoteNewlineFollowedByAQuotedAttribute(t *testing.T) {
+	ad := classad.New()
+	ad.InsertAttrString("Arguments", "echo \"hi\"\n")
+	ad.InsertAttrString("Cmd", "say \"x\"")
+	if got, err := Parse(ad.MarshalOldWithPrivate()); err == nil {
+		t.Fatalf("read an ambiguous ad as %s", got.StringWithPrivate())
+	}
+}
+
+// Two hard strings in two attributes of one ad, in every pair of positions, either order: Parse
+// returns the ad or an error. One attribute's string can change how the next line reads, which a
+// single-attribute ad never shows.
+func TestParseTwoAttributesIsExactOrError(t *testing.T) {
+	strs := hardad.Strings[:len(hardad.Strings)-1]
+	for i, a := range strs {
+		for j, b := range strs {
+			for off := 0; off < 5; off++ {
+				ad := classad.New()
+				ad.Insert("A", valueIn(a, i+off))
+				ad.Insert("B", valueIn(b, j+2*off))
+				text := ad.MarshalOldWithPrivate()
+				got, err := Parse(text)
+				if err != nil {
+					continue
+				}
+				if d := hardad.Same(ad, got); d != nil {
+					t.Fatalf("%q / %q:\ntext %q\n%v", a, b, text, d)
+				}
+			}
+		}
+	}
+}
+
+func FuzzParseTwoAttributes(f *testing.F) {
+	for i, a := range hardad.Strings[:8] {
+		f.Add(a, hardad.Strings[len(hardad.Strings)-2-i], uint8(i), uint8(i+1))
+	}
+	f.Fuzz(func(t *testing.T, a, b string, ka, kb uint8) {
+		ad := classad.New()
+		ad.Insert("A", valueIn(a, int(ka)))
+		ad.Insert("B", valueIn(b, int(kb)))
+		text := ad.MarshalOldWithPrivate()
+		got, err := Parse(text)
+		if err != nil {
+			return
+		}
+		if d := hardad.Same(ad, got); d != nil {
+			t.Fatalf("%q / %q:\ntext %q\n%v", a, b, text, d)
+		}
+	})
+}
