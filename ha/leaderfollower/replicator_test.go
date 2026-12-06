@@ -35,7 +35,7 @@ func newCat(t *testing.T) *db.Catalog {
 // timing.
 func TestApplyEventLogic(t *testing.T) {
 	cat := newCat(t)
-	defer cat.Close()
+	defer func() { _ = cat.Close() }()
 	r, err := NewReplicator(ReplicatorConfig{Catalog: cat, Dial: func(context.Context) (*dbrpc.Client, error) { return nil, nil }})
 	if err != nil {
 		t.Fatal(err)
@@ -81,22 +81,28 @@ func TestReplicatorConverges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer leader.Close()
 	ls := dbrpc.NewServer(leader)
-	defer ls.Close()
-
 	commit(t, leader, "1.0", "Owner = \"alice\"\nCpus = 4") // must arrive via full replay
 
-	dial := pipeDialer(ls)
 	fcat := newCat(t)
-	defer fcat.Close()
-	r, err := NewReplicator(ReplicatorConfig{Catalog: fcat, Dial: dial, ReconnectMin: 20 * time.Millisecond})
+	r, err := NewReplicator(ReplicatorConfig{Catalog: fcat, Dial: pipeDialer(ls), ReconnectMin: 20 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = r.Run(ctx) }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = r.Run(ctx)
+	}()
+	// Replication, then the server, then the stores: nothing may write into a closed store.
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		ls.Close()
+		_ = fcat.Close()
+		_ = leader.Close()
+	})
 
 	waitFor(t, 3*time.Second, func() bool { return has(fcat, "ads", "1.0") }, "follower to replay the seeded ad")
 
@@ -111,27 +117,12 @@ func TestReplicatorConverges(t *testing.T) {
 // a table CREATED after the session starts is discovered and replicated too.
 func TestReplicatorMultiTable(t *testing.T) {
 	lcat := newCat(t)
-	defer lcat.Close()
 	jobs, _ := lcat.CreateTable("jobs")
 	machines, _ := lcat.CreateTable("machines")
 	commit(t, jobs, "1.0", "Owner = \"alice\"")
 	commit(t, machines, "slot1", "Cpus = 8")
 
-	ls := dbrpc.NewServerCatalog(lcat)
-	defer ls.Close()
-
-	fcat := newCat(t)
-	defer fcat.Close()
-	r, err := NewReplicator(ReplicatorConfig{
-		Catalog: fcat, Dial: pipeDialer(ls),
-		ReconnectMin: 20 * time.Millisecond, DiscoverInterval: 100 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = r.Run(ctx) }()
+	fcat := follow(t, lcat, ReplicatorConfig{DiscoverInterval: 100 * time.Millisecond}).cat
 
 	waitFor(t, 3*time.Second, func() bool { return has(fcat, "jobs", "1.0") }, "jobs table to replicate")
 	waitFor(t, 3*time.Second, func() bool { return has(fcat, "machines", "slot1") }, "machines table to replicate")

@@ -206,7 +206,8 @@ func HintFor(err error) string {
 	}
 	if errors.Is(err, dbrpc.ErrTableReadOnly) {
 		return "the table is maintained by a writer inside the daemon (schedd sync, replication, or a managed " +
-			"history importer), so every client -- DAEMON included -- may read and watch it but not modify it. " +
+			"history importer), or written only by the identities its HTCONDORDB_TABLE_<NAME>_OWNER setting names, " +
+			"so every other client -- DAEMON included -- may read and watch it but not modify it. " +
 			"Write to another table. Operators: `.truncate`, `.rotate` and `.retention` on it are routed through its " +
 			"owner, and `.resync` rebuilds a schedd-sync table from the schedd's files."
 	}

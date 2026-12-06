@@ -193,8 +193,7 @@ func TestClientWrittenMarkerIsNotTrusted(t *testing.T) {
 	if _, err := f.cat.CreateTable(repl.ScheduleTable); err != nil {
 		t.Fatal(err)
 	}
-	srv := dbrpc.NewServerCatalog(f.cat)
-	defer srv.Close()
+	srv := f.server() // closed before the catalog, at the restart below and at teardown
 	cp, sp := net.Pipe()
 	go func() { _ = srv.ServeConnOpts(dbrpc.NewStreamConn(sp), dbrpc.ServeOptions{}) }() // WRITE
 	cl := dbrpc.NewClient(dbrpc.NewStreamConn(cp))

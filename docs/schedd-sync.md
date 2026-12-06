@@ -100,7 +100,7 @@ and `epoch_history` when their source is configured) belong to it: every client 
 WRITE and DAEMON alike — may query and `WATCH` them, but writes are refused with
 `read-only table "<name>"`. Ownership follows the configuration: disable sync, or
 drop a source, and `condor_reconfig` makes those tables ordinary again. See
-[Authorization](authorization.md#tables-owned-by-an-in-process-writer).
+[Authorization](authorization.md#owned-tables).
 
 Repairing the mirror goes through the sync itself (DAEMON-authorized, over
 `DBSyncControl`; the REPL routes these on its own):

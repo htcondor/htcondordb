@@ -20,7 +20,61 @@ const (
 	ownerReplication   = "replication"    // cedarSyncManager: every HTCONDORDB_REPLICATE_<NAME>_TARGET
 	ownerHistoryImport = "history-import" // importerManager: every managed HTCONDORDB_HISTORY_IMPORT job's TABLE
 	ownerFederation    = "federation"     // federationManager: the federated tables and federation_sources
+	ownerIdentity      = "identity"       // applyIdentityOwners: every HTCONDORDB_TABLE_<NAME>_OWNER
 )
+
+// Identity owners: HTCONDORDB_TABLE_<NAME>_OWNER names the authenticated identities that alone may
+// write table <name> (lower-cased; table names match case-insensitively).
+const (
+	tableOwnerPrefix = "HTCONDORDB_TABLE_"
+	tableOwnerSuffix = "_OWNER"
+)
+
+// tableOwnerKnob is the setting naming table's owning identities.
+func tableOwnerKnob(table string) string {
+	return tableOwnerPrefix + strings.ToUpper(table) + tableOwnerSuffix
+}
+
+// identityOwnerTables returns each table an HTCONDORDB_TABLE_<NAME>_OWNER setting gives to
+// identities, with its entries (comma- or space-separated). An unset or empty setting gives the
+// table to no one. A setting scoped to this daemon (HTCONDORDB.HTCONDORDB_TABLE_..., or under its
+// local name) counts as the plain one does.
+func identityOwnerTables(cfg *config.Config) map[string][]string {
+	out := map[string][]string{}
+	for _, key := range cfg.Keys() {
+		bare := strings.ToUpper(key)
+		if i := strings.LastIndexByte(bare, '.'); i >= 0 {
+			bare = bare[i+1:]
+		}
+		name, ok := strings.CutPrefix(bare, tableOwnerPrefix)
+		if !ok {
+			continue
+		}
+		name, ok = strings.CutSuffix(name, tableOwnerSuffix)
+		if !ok || name == "" {
+			continue
+		}
+		table := strings.ToLower(name)
+		if _, done := out[table]; done {
+			continue
+		}
+		v, _ := cfg.Get(tableOwnerKnob(table))
+		entries := strings.FieldsFunc(v, func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+		})
+		if len(entries) > 0 {
+			out[table] = entries
+		}
+	}
+	return out
+}
+
+// applyIdentityOwners registers the identity-owned tables cfg configures, replacing the previous
+// set. A table another owner holds refuses the whole set (server.ErrTableClaimed) and changes
+// nothing.
+func applyIdentityOwners(owners *server.TableOwners, cfg *config.Config) error {
+	return owners.ClaimIdentities(ownerIdentity, identityOwnerTables(cfg))
+}
 
 // unionTables is a ∪ b, case-insensitively (the registry folds table names).
 func unionTables(a, b []string) []string {
