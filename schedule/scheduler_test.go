@@ -992,59 +992,118 @@ func TestRetentionGuardSeesEveryLimit(t *testing.T) {
 	}
 }
 
-// CoveredThrough's premise: a run sees every archive row appended before it starts -- rows in
-// sealed segments, rows read through the columnar accelerator, and rows appended with
-// AppendDeferred (schedd sync's path) and not yet flushed.
+// CoveredThrough's premise: a run sees every archive row appended before it starts, through
+// each strategy the server answers an archive aggregate with. Each case pins its strategy by
+// asking the archive the same question directly and checking ScanStats.Tier, then checks the
+// scheduled run counted every row: rows sealed before the accelerator was built, rows sealed
+// after, the active segment, and rows appended with AppendDeferred (schedd sync's path) and not
+// yet flushed.
 func TestRunSeesEveryArchiveRowAppendedBeforeStart(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	arch, err := f.cat.CreateArchiveTable("history", db.ArchiveConfig{SegmentSize: 64 << 10,
-		ZoneAttrs: []string{"EnteredHistoryTime"}, ValueAttrs: []string{"EnteredHistoryTime"}})
-	if err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name       string
+		cfg        db.ArchiveConfig
+		accelerate bool
+		where      string // ClassAd constraint, "" for none
+		groups     []db.GroupCol
+		aggs       []db.AggSpec
+		target     string
+		stmt       string
+		tier       collections.AggTier
+	}{
+		{
+			name: "columnar", cfg: db.ArchiveConfig{SegmentSize: 64 << 10, ZoneAttrs: []string{"EnteredHistoryTime"}},
+			accelerate: true, where: "true",
+			groups: []db.GroupCol{{Attr: "Day"}, {Attr: "Owner"}},
+			aggs:   []db.AggSpec{{Func: db.AggCount, Arg: "*"}, {Func: db.AggSum, Arg: "RemoteWallClockTime"}},
+			target: "daily",
+			stmt:   `INSERT INTO daily SELECT Day, Owner, COUNT(*) AS Jobs, SUM(RemoteWallClockTime) AS WallSec FROM history GROUP BY Day, Owner`,
+			tier:   collections.TierColumnar,
+		},
+		{
+			name: "index", cfg: db.ArchiveConfig{SegmentSize: 64 << 10, CategoricalAttrs: []string{"Owner"}},
+			where:  "true",
+			groups: []db.GroupCol{{Attr: "Owner"}},
+			aggs:   []db.AggSpec{{Func: db.AggCount, Arg: "*"}},
+			target: "byowner",
+			stmt:   `INSERT INTO byowner SELECT Owner, COUNT(*) AS Jobs FROM history GROUP BY Owner`,
+			tier:   collections.TierIndex,
+		},
+		{
+			name: "scan", cfg: db.ArchiveConfig{SegmentSize: 64 << 10, ZoneAttrs: []string{"EnteredHistoryTime"}},
+			where:  "EnteredHistoryTime >= time() - 86400",
+			groups: []db.GroupCol{{Attr: "Day"}, {Attr: "Owner"}},
+			aggs:   []db.AggSpec{{Func: db.AggCount, Arg: "*"}, {Func: db.AggSum, Arg: "RemoteWallClockTime"}},
+			target: "daily",
+			stmt: `INSERT INTO daily SELECT Day, Owner, COUNT(*) AS Jobs, SUM(RemoteWallClockTime) AS WallSec FROM history
+				WHERE EnteredHistoryTime >= time() - 86400 GROUP BY Day, Owner`,
+			tier: collections.TierScan,
+		},
 	}
-	n := 0
-	add := func(k int, deferred bool) {
-		for i := 0; i < k; i++ {
-			a := classad.New()
-			a.InsertAttrString("Owner", []string{"alice", "bob", "carol"}[n%3])
-			a.InsertAttr("Day", 1)
-			a.InsertAttr("RemoteWallClockTime", 1)
-			a.InsertAttr("EnteredHistoryTime", time.Now().Unix())
-			a.InsertAttrString("Pad", strings.Repeat("x", 200)) // several sealed segments
-			if deferred {
-				err = arch.AppendDeferred(a)
-			} else {
-				err = arch.Append(a)
-			}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			arch, err := f.cat.CreateArchiveTable("history", c.cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
-			n++
-		}
-	}
-	add(800, false)
-	if !arch.BuildAndEnableSchemaScan(4096, 32) {
-		t.Fatal("the columnar accelerator did not build")
-	}
-	add(150, false)
-	add(37, true) // appended, not flushed
-	f.mustCreate("h", "1h", `INSERT INTO daily SELECT Day, Owner, COUNT(*) AS Jobs, SUM(RemoteWallClockTime) AS WallSec
-		FROM history WHERE EnteredHistoryTime >= time() - 86400 GROUP BY Day, Owner`)
-	f.tick(0)
-	total := int64(0)
-	tbl, _ := f.cat.Table("daily")
-	for _, k := range tbl.Keys() {
-		if a, ok := tbl.LookupClassAd(k); ok && !db.IsSystemKey(k) {
-			j, _ := a.EvaluateAttrInt("Jobs")
-			total += j
-		}
-	}
-	if segs := arch.Stats().Segments; segs < 2 {
-		t.Fatalf("the archive has %d segments; the test needs sealed ones", segs)
-	}
-	if total != int64(n) {
-		t.Fatalf("the run counted %d of the %d rows appended before it started", total, n)
+			if tgt, ok := f.cat.Table(c.target); !ok {
+				tgt, _ = f.cat.CreateTable(c.target)
+				_ = tgt.SetPrimaryKey([]string{"Owner"})
+			}
+			n := 0
+			add := func(k int, deferred bool) {
+				for i := 0; i < k; i++ {
+					a := classad.New()
+					a.InsertAttrString("Owner", []string{"alice", "bob", "carol"}[n%3])
+					a.InsertAttr("Day", int64(1+n%2))
+					a.InsertAttr("RemoteWallClockTime", 1)
+					a.InsertAttr("EnteredHistoryTime", time.Now().Unix())
+					a.InsertAttrString("Pad", strings.Repeat("x", 200)) // several sealed segments
+					if deferred {
+						err = arch.AppendDeferred(a)
+					} else {
+						err = arch.Append(a)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					n++
+				}
+			}
+			add(1200, false)
+			if c.accelerate && !arch.BuildAndEnableSchemaScan(4096, 32) {
+				t.Fatal("the columnar accelerator did not build")
+			}
+			add(300, false)
+			add(37, true) // appended, not flushed
+			if segs := arch.Stats().Segments; segs < 3 {
+				t.Fatalf("the archive has %d segments; the test needs sealed ones", segs)
+			}
+
+			var st collections.ScanStats
+			if _, err := arch.AggregateColsStatsRedacted(c.where, c.groups, c.aggs, &st); err != nil {
+				t.Fatal(err)
+			}
+			if st.Tier != c.tier {
+				t.Fatalf("the question is answered at tier %d, not the %s tier (%d) this case is for", st.Tier,
+					c.name, c.tier)
+			}
+
+			f.mustCreate("h", "1h", c.stmt)
+			f.tick(0)
+			total := int64(0)
+			tbl, _ := f.cat.Table(c.target)
+			for _, k := range tbl.Keys() {
+				if a, ok := tbl.LookupClassAd(k); ok && !db.IsSystemKey(k) {
+					j, _ := a.EvaluateAttrInt("Jobs")
+					total += j
+				}
+			}
+			if total != int64(n) {
+				t.Fatalf("the run counted %d of the %d rows appended before it started (%s tier)", total, n, c.name)
+			}
+		})
 	}
 }
 
