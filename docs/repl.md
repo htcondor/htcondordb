@@ -120,6 +120,10 @@ DELETE FROM jobs WHERE JobStatus == 4;
   collapse duplicate rows. `DISTINCT`, `HAVING`, `QUALIFY`, `ORDER BY`, `LIMIT`,
   `AS OF`, window functions and computed columns are each refused with a message saying
   which it was; writing into the table being read is refused too.
+
+  To have the daemon rerun one on an interval, see
+  [Scheduled roll-ups](schedules.md): `CREATE SCHEDULE <name> EVERY '1h' AS INSERT
+  INTO … SELECT …`, `DROP SCHEDULE <name>`, and `.schedules` to list them.
 - **`DISTINCT`** over explicit columns is `GROUP BY` those columns. Plain columns
   de-duplicate server-side (only the distinct values cross the wire); a computed
   column has no attribute the server can group by, so such a query is grouped
