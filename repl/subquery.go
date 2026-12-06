@@ -474,8 +474,8 @@ func refuseLooseOperand(kw, raw, expr string) error {
 }
 
 // walkStatements calls visit on st and on every statement nested inside it -- an EXPLAIN's
-// inner statement, a view's defining SELECT, the further branches of a set operation, and
-// each subquery predicate's own SELECT. It stops at the first error.
+// inner statement, a view's defining SELECT, an INSERT's SELECT, the further branches of a set
+// operation, and each subquery predicate's own SELECT. It stops at the first error.
 //
 // Nesting is why this exists rather than a check at one call site: a subquery inside a
 // `CREATE MATERIALIZED VIEW ... AS SELECT`, or inside the second branch of a UNION, is as
@@ -494,6 +494,9 @@ func walkStatements(st *Statement, visit func(*Statement) error) error {
 	// for a statement the store arm was about to run. EXPLAIN ANALYZE reaches the inner
 	// statement through Exec, which resolves it there.
 	if err := walkStatements(st.ViewSelect, visit); err != nil {
+		return err
+	}
+	if err := walkStatements(st.Source, visit); err != nil {
 		return err
 	}
 	for i := range st.SetBranches {

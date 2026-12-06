@@ -140,10 +140,12 @@ DELETE FROM jobs WHERE JobStatus == 4;
   It serves the grouped shape only. A plain row copy (`INSERT INTO t2 SELECT a, b FROM
   t1`) is refused rather than served by grouping on every column, which would silently
   collapse duplicate rows. `DISTINCT`, `HAVING`, `QUALIFY`, `ORDER BY`, `LIMIT`,
-  `AS OF` and window functions are each refused with a message saying which it was;
-  writing into the table being read is refused too. A computed column is accepted as a
+  `AS OF`, window functions and `JOIN` are each refused with a message saying which it
+  was; writing into the table being read is refused too. The server reads one source
+  table, so a joined roll-up is not supported. A computed column is accepted as a
   group key (a primary-key column included) and an aggregate may take an expression; the
-  server evaluates both.
+  server evaluates both. A subquery in the `WHERE` is answered before the roll-up is sent,
+  as it is for a `SELECT`.
 
   To have the daemon rerun one on an interval, see
   [Scheduled roll-ups](schedules.md): `CREATE SCHEDULE <name> EVERY '1h' AS INSERT
