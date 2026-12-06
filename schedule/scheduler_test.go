@@ -28,12 +28,15 @@ const rollup = `INSERT INTO daily SELECT Day, Owner, COUNT(*) AS Jobs, SUM(Remot
 // fixture is a catalog with a source table and a keyed summary table, and a scheduler over it
 // whose runs go through a real dbrpc server.
 type fixture struct {
-	t     *testing.T
-	dir   string
-	cat   *db.Catalog
-	sched *Scheduler
-	clock atomic.Int64 // unix seconds Now reports
-	runs  atomic.Int64
+	t   *testing.T
+	dir string
+	// stateDir is the daemon-local directory the trust store keeps its token in; it outlives
+	// a restart, as the database directory does.
+	stateDir string
+	cat      *db.Catalog
+	sched    *Scheduler
+	clock    atomic.Int64 // unix seconds Now reports
+	runs     atomic.Int64
 	// gate, when set, is waited on by every run before it executes.
 	gate   chan struct{}
 	active atomic.Bool
@@ -54,7 +57,7 @@ func (f *fixture) server() *dbrpc.Server {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	f := &fixture{t: t, dir: t.TempDir()}
+	f := &fixture{t: t, dir: t.TempDir(), stateDir: t.TempDir()}
 	f.active.Store(true)
 	f.open()
 	jobs, err := f.cat.CreateTable("jobs")
@@ -100,6 +103,7 @@ func (f *fixture) open() {
 		},
 		Active: f.active.Load,
 		Now:    func() time.Time { return time.Unix(f.clock.Load(), 0) },
+		Trust:  NewTrustStore(f.stateDir),
 	})
 	f.t.Cleanup(f.close)
 }
@@ -630,8 +634,16 @@ func (f *fixture) putRow(key string, attrs map[string]any) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	tok := f.sched.cfg.Trust.Token()
+	if tok == "" {
+		tok = "fixture-token"
+		if err := f.sched.cfg.Trust.Set(tok); err != nil {
+			f.t.Fatal(err)
+		}
+	}
 	a := classad.New()
 	a.InsertAttr(AttrFormat, 1)
+	a.InsertAttrString(AttrToken, tok)
 	tx := meta.Begin()
 	tx.NewClassAd(metaKey, a)
 	if err := tx.Commit(); err != nil {
@@ -1274,6 +1286,101 @@ func TestForgedRowsAreNotAdopted(t *testing.T) {
 	f.tick(0)
 	if n := f.runs.Load(); n != 0 {
 		t.Fatalf("a forged row ran (%d runs)", n)
+	}
+}
+
+// putPreexistingMeta writes a schedule_meta record as a client could have before the daemon
+// claimed the name: in the shape the scheduler writes, a token included.
+func (f *fixture) putPreexistingMeta(tok string) {
+	f.t.Helper()
+	meta, err := f.cat.CreateTable(MetaTable)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	a := classad.New()
+	a.InsertAttr(AttrFormat, 1)
+	a.InsertAttrString("Table", repl.ScheduleTable)
+	a.InsertAttrString("AdoptionToken", tok)
+	tx := meta.Begin()
+	tx.NewClassAd(metaKey, a)
+	if err := tx.Commit(); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// A schedule_meta table that a client created before the daemon owned the name is not taken as
+// the scheduler's record, however it is shaped: only a record whose token the daemon's own trust
+// store holds is. The forged schedules rows beside it never run, before or after a restart.
+func TestPreexistingMetaRecordIsNotTrusted(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.putPreexistingMeta("chosen-by-the-client")
+	f.putForeignRow("forged", map[string]any{AttrFormat: 1, AttrName: "forged", AttrEvery: 3600,
+		AttrStatement: rollup, AttrTarget: "daily", AttrSource: "jobs", AttrCreatedBy: "admin@pool"})
+	if f.sched.Adoptable() == "" {
+		t.Fatal("a schedule_meta record the daemon did not write made the table adoptable")
+	}
+	f.tick(0)
+	f.close()
+	f.open()
+	f.tick(time.Hour)
+	if n := f.runs.Load(); n != 0 {
+		t.Fatalf("a forged row ran (%d runs)", n)
+	}
+	if _, err := f.create("daily_rollup", "1h", rollup); err == nil {
+		t.Fatal("CREATE adopted the table the forged record named")
+	}
+}
+
+// Once the scheduler has taken the name it rewrites the record with a token of its own, and a
+// restart over the same trust store adopts its table.
+func TestOwnRecordIsTrustedAcrossRestart(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.putPreexistingMeta("left-by-someone")
+	f.mustCreate("daily_rollup", "1h", rollup) // the schedules table is absent, so CREATE takes it
+	meta, _ := f.cat.Table(MetaTable)
+	rec, _ := meta.LookupClassAd(metaKey)
+	if tok, _ := rec.EvaluateAttrString(AttrToken); tok == "" || tok == "left-by-someone" {
+		t.Fatalf("the record's token after CREATE is %q; want a fresh one", tok)
+	}
+	f.close()
+	f.open()
+	if reason := f.sched.Adoptable(); reason != "" {
+		t.Fatalf("after a restart the scheduler's own table is not adoptable: %s", reason)
+	}
+	f.tick(0)
+	if n := f.runs.Load(); n != 1 {
+		t.Fatalf("%d runs after the restart, want 1", n)
+	}
+}
+
+// An administrator's restore at start-up vouches for the restored record, giving one written
+// before tokens existed a token, so the restored schedules are adopted.
+func TestRestoredRecordIsVouchedFor(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	meta, err := f.cat.CreateTable(MetaTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := classad.New()
+	a.InsertAttr(AttrFormat, 1) // as an older build wrote it: no token
+	tx := meta.Begin()
+	tx.NewClassAd(metaKey, a)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	f.putForeignRow("daily_rollup", map[string]any{AttrFormat: 1, AttrName: "daily_rollup", AttrEvery: 3600,
+		AttrStatement: rollup, AttrTarget: "daily", AttrSource: "jobs", AttrDialect: "classad"})
+	if f.sched.Adoptable() == "" {
+		t.Fatal("a record with no token was trusted")
+	}
+	if err := VouchRestored(f.cat, f.sched.cfg.Trust); err != nil {
+		t.Fatal(err)
+	}
+	if reason := f.sched.Adoptable(); reason != "" {
+		t.Fatalf("after vouching for the restore: %s", reason)
 	}
 }
 

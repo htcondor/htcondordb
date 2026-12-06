@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	"github.com/htcondor/htcondordb/watchfeed"
@@ -67,6 +68,11 @@ type ReplicatorConfig struct {
 	// meaning depends on another -- a record that says how to read it -- then never reaches
 	// this follower ahead of it. A named table the leader does not have is not waited for.
 	Order map[string][]string
+
+	// OnUpsert, if set, is called after each replicated row is applied, with the row as the
+	// leader sent it. It is how a follower learns that a row came from the leader rather than
+	// from local state (see schedule.TrustStore). An error is logged; replication goes on.
+	OnUpsert func(table, key string, ad *classad.ClassAd) error
 }
 
 // Replicator streams the leader's per-table commits into the local catalog.
@@ -386,6 +392,11 @@ func (r *Replicator) applyEvent(local *db.DB, table string, ev watchfeed.Event) 
 		tx.NewClassAd(ev.Key, ev.Ad)
 		if err := tx.CommitNondurable(); err != nil {
 			return err
+		}
+		if r.cfg.OnUpsert != nil {
+			if err := r.cfg.OnUpsert(table, ev.Key, ev.Ad); err != nil {
+				r.log.Warn("replication: upsert hook failed", "table", table, "key", ev.Key, "err", err.Error())
+			}
 		}
 	case wkDelete:
 		tx := local.Begin()

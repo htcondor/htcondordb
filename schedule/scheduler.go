@@ -42,6 +42,10 @@ type Config struct {
 	// Claim takes ownership of the schedules table, when a table that was not adoptable at
 	// start-up has since been dropped or emptied. Nil: nothing to claim.
 	Claim func() error
+	// Trust holds the token of the MetaTable record this daemon trusts (see TrustStore). Nil
+	// keeps it in memory, which suits an in-memory catalog; a persistent catalog needs a store
+	// under its directory, or every restart would find its own record untrusted.
+	Trust *TrustStore
 }
 
 // Scheduler keeps the schedules and starts their runs.
@@ -121,6 +125,9 @@ func New(cfg Config) *Scheduler {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	if cfg.Trust == nil {
+		cfg.Trust = NewTrustStore("")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Scheduler{cfg: cfg, log: log, ctx: ctx, cancel: cancel, entries: map[string]*entry{},
 		busy: map[string]int{}, settled: map[string]time.Time{}}
@@ -153,7 +160,9 @@ func (s *Scheduler) Disable(reason string) {
 // metaKey). It is a separate table, owned by the daemon from start-up whatever state the
 // schedules table is in, so no session can write the record -- unlike anything inside a
 // schedules table that may have begun life as a client's. It replicates like any other table,
-// so a promoted follower adopts what its leader created.
+// so a promoted follower adopts what its leader created. The record is trusted only when its
+// AttrToken matches the daemon's TrustStore, which covers a MetaTable a client created before
+// the daemon owned the name.
 const MetaTable = "schedule_meta"
 
 const metaKey = "schedules"
@@ -166,16 +175,16 @@ func ReplicationOrder() map[string][]string {
 }
 
 // Adoptable reports why the existing table named schedules is not one this scheduler may take
-// over, or "" when it may: the table does not exist, MetaTable records that the scheduler
-// created it, or it holds no rows. A table someone else created and filled is left to them --
-// its rows are not run, whatever they contain.
+// over, or "" when it may: the table does not exist, MetaTable holds a record of the scheduler
+// creating it that the TrustStore vouches for, or it holds no rows. A table someone else created
+// and filled is left to them -- its rows are not run, whatever they contain.
 func (s *Scheduler) Adoptable() string {
 	tbl, ok := s.cfg.Catalog.Table(repl.ScheduleTable)
 	if !ok {
 		return ""
 	}
 	if meta, ok := s.cfg.Catalog.Table(MetaTable); ok {
-		if _, ok := meta.LookupClassAd(metaKey); ok {
+		if a, ok := meta.LookupClassAd(metaKey); ok && s.cfg.Trust.Trusts(a) {
 			return ""
 		}
 	}
@@ -639,10 +648,21 @@ func (s *Scheduler) tableLocked() (*db.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", MetaTable, err)
 	}
-	if _, ok := meta.LookupClassAd(metaKey); !ok {
+	// The record is (re)written with a fresh token whenever the trust store does not vouch for
+	// the one there: this point is reached only once the schedules table was adoptable, so the
+	// table is now the scheduler's whatever the record said before.
+	if a, ok := meta.LookupClassAd(metaKey); !ok || !s.cfg.Trust.Trusts(a) {
+		tok, err := newToken()
+		if err != nil {
+			return nil, err
+		}
+		if err := s.cfg.Trust.Set(tok); err != nil {
+			return nil, fmt.Errorf("recording the %s token: %w", MetaTable, err)
+		}
 		m := classad.New()
 		m.InsertAttr(AttrFormat, rowFormat)
 		m.InsertAttrString("Table", repl.ScheduleTable)
+		m.InsertAttrString(AttrToken, tok)
 		putTime(m, AttrCreatedAt, s.now())
 		tx := meta.Begin()
 		tx.NewClassAd(metaKey, m)

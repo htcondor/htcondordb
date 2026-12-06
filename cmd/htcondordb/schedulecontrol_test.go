@@ -301,7 +301,7 @@ func TestDaemonSchedulerRunsThroughTheService(t *testing.T) {
 	if err := daily.SetPrimaryKey([]string{"Owner"}); err != nil {
 		t.Fatal(err)
 	}
-	sched := newScheduler(svc, func() bool { return true }, nil)
+	sched := newScheduler(svc, nil, func() bool { return true }, nil)
 	t.Cleanup(sched.Close)
 	if _, err := sched.Create(schedule.Request{Name: "by_owner", EveryText: "1h",
 		Statement: "INSERT INTO daily SELECT Owner, COUNT(*) AS Jobs, COUNT(Secret) AS Secrets FROM jobs GROUP BY Owner"},
@@ -419,7 +419,11 @@ func TestScheduleMetricsCountUnusableRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cat.Close() })
-	sched := schedule.New(schedule.Config{Catalog: cat,
+	trust := schedule.NewTrustStore(t.TempDir())
+	if err := trust.Set("test-token"); err != nil {
+		t.Fatal(err)
+	}
+	sched := schedule.New(schedule.Config{Catalog: cat, Trust: trust,
 		Run: func(context.Context, schedule.Definition, *repl.Statement) (int, error) { return 0, nil }})
 	t.Cleanup(sched.Close)
 	adoptSchedules(sched, server.NewTableOwners())
@@ -443,8 +447,10 @@ func TestScheduleMetricsCountUnusableRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	rec := classad.New()
+	rec.InsertAttrString(schedule.AttrToken, "test-token")
 	tx := meta.Begin()
-	tx.NewClassAd("schedules", classad.New())
+	tx.NewClassAd("schedules", rec)
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}

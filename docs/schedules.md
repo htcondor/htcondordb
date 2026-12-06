@@ -146,7 +146,14 @@ only through `CREATE`/`DROP SCHEDULE` and the scheduler.
 
 The scheduler records that it created the `schedules` table in
 `schedule_meta`, a table the daemon owns from start-up so that no session can
-write it; it replicates to followers with the rest. If a table named
+write it; it replicates to followers with the rest. The record carries a random
+token, and the daemon also keeps that token outside the catalog, in
+`schedule_meta.trust` in the database directory. A record is trusted only when
+the two match. A `schedule_meta` table a client created before the daemon owned
+the name is therefore not taken as the scheduler's, whatever it holds. The
+daemon writes its copy of the token when the scheduler writes the record, when a
+follower receives the record from its leader, and when
+`HTCONDORDB_RESTORE_FILE` restores a snapshot at start-up. If a table named
 `schedules` that the scheduler did not create already exists and holds rows, the daemon leaves
 it to its users and runs none of its rows; `CREATE` and `DROP SCHEDULE` say so.
 Once that table is dropped or emptied, the next `CREATE` takes the name and
@@ -261,6 +268,15 @@ Only the node that runs schedules exports the per-schedule series.
 `CREATE SCHEDULE` and `DROP SCHEDULE` travel over the `DBScheduleControl`
 command, which requires ADMINISTRATOR. DAEMON alone is not enough. Reading the
 `schedules` table follows the ordinary read policy.
+
+### Upgrading from v0.33 or v0.34
+
+Those releases wrote `schedule_meta` without a token. After the upgrade, a
+`schedules` table that holds rows is no longer adopted: schedules are off,
+and `CREATE`/`DROP SCHEDULE` say the table is not the scheduler's. To bring them
+back, note the definitions (`SELECT Name, EveryText, Statement FROM schedules`),
+drop the `schedules` table, and create them again. Restoring a snapshot with
+`HTCONDORDB_RESTORE_FILE` adopts the snapshot's schedules without this step.
 
 ## HA notes
 

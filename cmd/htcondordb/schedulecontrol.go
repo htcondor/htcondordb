@@ -61,7 +61,7 @@ func adoptSchedules(sched *schedule.Scheduler, owners *server.TableOwners) {
 // is no more than an INSERT ... SELECT needs -- no private attributes, no administrative
 // requests. The owner gate applies, so a schedule cannot write a table an in-process writer
 // maintains.
-func newScheduler(svc *server.Service, active func() bool, log *slog.Logger) *schedule.Scheduler {
+func newScheduler(svc *server.Service, trust *schedule.TrustStore, active func() bool, log *slog.Logger) *schedule.Scheduler {
 	opts := scheduleServeOptions(svc)
 	return schedule.New(schedule.Config{
 		Catalog: svc.Catalog(),
@@ -70,6 +70,7 @@ func newScheduler(svc *server.Service, active func() bool, log *slog.Logger) *sc
 		Run:     schedule.LoopbackRunner(svc.RPC(), opts),
 		Active:  active,
 		Logger:  log,
+		Trust:   trust,
 	})
 }
 
