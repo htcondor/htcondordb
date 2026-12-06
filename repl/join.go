@@ -1960,7 +1960,10 @@ func (e *Executor) aggregateJoinRows(st *Statement, rows []*classad.ClassAd) (*R
 	res := &Result{IsSelect: true, Columns: proj.columns()}
 	for _, key := range order {
 		g := groups[key]
-		vals := reduceAggs(st, g.rows)
+		vals, err := reduceAggs(st, g.rows)
+		if err != nil {
+			return nil, err
+		}
 		if !proj.keep(g.vals, vals) {
 			continue
 		}

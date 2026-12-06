@@ -174,3 +174,36 @@ func TestRegisteredAggregateShadowsBuiltin(t *testing.T) {
 		t.Errorf("built-in PERCENTILE: %s", r)
 	}
 }
+
+// TestRegisteredPercentileLeavesApproxBuiltin: with a site aggregate registered as PERCENTILE, the
+// client-side APPROX_PERCENTILE and APPROX_MEDIAN are still the built-in rank, never an empty cell.
+func TestRegisteredPercentileLeavesApproxBuiltin(t *testing.T) {
+	if err := db.RegisterAggregate("percentile", firstValueAgg{}); err != nil {
+		t.Fatal(err)
+	}
+	defer db.UnregisterAggregate("percentile")
+	full, old := exprPairExec(t, dbrpc.FeatQuantiles)
+	const q = `SELECT MEDIAN(Memory) AS m, APPROX_PERCENTILE(Memory, 0.5) AS a, APPROX_MEDIAN(Memory) AS b FROM jobs`
+	rs, err := full.ExecString(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := old.ExecString(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs.Rows[0][0] != rc.Rows[0][0] {
+		t.Errorf("MEDIAN: server %s, client %s", rs.Rows[0][0], rc.Rows[0][0])
+	}
+	for i := 1; i < 3; i++ {
+		var a, b float64
+		fmt.Sscan(rs.Rows[0][i], &a)
+		if _, err := fmt.Sscan(rc.Rows[0][i], &b); err != nil || b < a*0.99 || b > a*1.01 {
+			t.Errorf("column %d: server %q, client %q", i, rs.Rows[0][i], rc.Rows[0][i])
+		}
+	}
+	// The registered PERCENTILE itself is the site aggregate on both paths.
+	if r := runRows(old, `SELECT percentile(Memory) AS p FROM jobs`); r != "p => -5" {
+		t.Errorf("registered percentile client-side: %s", r)
+	}
+}

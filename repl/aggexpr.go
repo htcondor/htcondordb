@@ -370,13 +370,17 @@ func rejectAggExprs(items []SelectItem, what string) error {
 // reduceAggs computes every aggregate the SELECT needs over one group's ads, flattened in
 // the same item order aggSpecs uses -- so a client-side group produces the value vector the
 // projector expects from the server.
-func reduceAggs(st *Statement, ads []*classad.ClassAd) []string {
+func reduceAggs(st *Statement, ads []*classad.ClassAd) ([]string, error) {
 	calls := aggCallOrder(st)
 	vals := make([]string, len(calls))
 	for i, a := range calls {
-		vals[i] = aggregateAds(a, ads)
+		v, err := aggregateAds(a, ads)
+		if err != nil {
+			return nil, err
+		}
+		vals[i] = v
 	}
-	return vals
+	return vals, nil
 }
 
 // validateHaving rejects a HAVING that reads an attribute the group cannot supply. Once rows

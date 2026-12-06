@@ -2451,7 +2451,10 @@ func (e *Executor) aggregateOverAds(st *Statement, groupBy []string, ads []*clas
 	res := &Result{IsSelect: true, Columns: proj.columns()}
 	for _, key := range order {
 		b := buckets[key]
-		vals := reduceAggs(st, b.ads)
+		vals, err := reduceAggs(st, b.ads)
+		if err != nil {
+			return nil, err
+		}
 		if !proj.keep(b.group, vals) {
 			continue
 		}
@@ -2643,7 +2646,10 @@ func (e *Executor) execAggregateBucket(st *Statement) (*Result, error) {
 	res := &Result{IsSelect: true, Columns: proj.columns()}
 	for _, key := range order {
 		g := groups[key]
-		vals := reduceAggs(st, g.ads)
+		vals, err := reduceAggs(st, g.ads)
+		if err != nil {
+			return nil, err
+		}
 		if !proj.keep(g.vals, vals) {
 			continue
 		}
@@ -2696,7 +2702,7 @@ func aggArgEval(arg string) func(*classad.ClassAd) classad.Value {
 	return func(ad *classad.ClassAd) classad.Value { return ex.Eval(ad) }
 }
 
-func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
+func aggregateAds(it AggCall, ads []*classad.ClassAd) (string, error) {
 	// A conditional aggregate sees only its own rows. The client-side paths reduce over ads
 	// rather than projected values, so the filter is applied here -- if it were skipped the
 	// AS OF and time_bucket paths would quietly answer the unfiltered question.
@@ -2712,7 +2718,7 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 	switch strings.ToUpper(it.Func) {
 	case "COUNT":
 		if it.Arg == "*" || it.Arg == "" {
-			return strconv.Itoa(len(ads))
+			return strconv.Itoa(len(ads)), nil
 		}
 		n := 0
 		for _, ad := range ads {
@@ -2720,7 +2726,7 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 				n++
 			}
 		}
-		return strconv.Itoa(n)
+		return strconv.Itoa(n), nil
 	case aggCountDistinct:
 		// Keyed on the rendered value, as the server's reducer and the group tuple both are,
 		// so all three agree on what "the same value" is. Undefined is not a value.
@@ -2730,7 +2736,7 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 				seen[valueDisplay(v)] = struct{}{}
 			}
 		}
-		return strconv.Itoa(len(seen))
+		return strconv.Itoa(len(seen)), nil
 	case "SUM", "AVG", "MIN", "MAX":
 		var sum, min, max float64
 		n := 0
@@ -2749,17 +2755,17 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 			n++
 		}
 		if n == 0 {
-			return "" // no numeric values
+			return "", nil // no numeric values
 		}
 		switch strings.ToUpper(it.Func) {
 		case "SUM":
-			return trimFloat(sum)
+			return trimFloat(sum), nil
 		case "AVG":
-			return trimFloat(sum / float64(n))
+			return trimFloat(sum / float64(n)), nil
 		case "MIN":
-			return trimFloat(min)
+			return trimFloat(min), nil
 		default:
-			return trimFloat(max)
+			return trimFloat(max), nil
 		}
 	case "MEDIAN", "PERCENTILE", "APPROX_MEDIAN", "APPROX_PERCENTILE", "STDDEV":
 		// Client-side, the exact answer stands in for the approximate one.
@@ -2771,12 +2777,12 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 		}
 		return distributionText(strings.ToUpper(it.Func), it.Param, xs)
 	}
-	return ""
+	return "", nil
 }
 
 // userAggText reduces the registered aggregate name over ads client-side with the server's own
 // engine, rendering as the server renders. "" when the reduction fails.
-func userAggText(name string, argOf func(*classad.ClassAd) classad.Value, ads []*classad.ClassAd) string {
+func userAggText(name string, argOf func(*classad.ClassAd) classad.Value, ads []*classad.ClassAd) (string, error) {
 	spec := db.AggSpec{Func: db.AggUser, UserFunc: name, Arg: "x"}
 	rows := func(yield func([]classad.Value) bool) {
 		for _, ad := range ads {
@@ -2786,10 +2792,10 @@ func userAggText(name string, argOf func(*classad.ClassAd) classad.Value, ads []
 		}
 	}
 	out, err := db.AggregateValues(rows, []string{"x"}, nil, []db.AggSpec{spec}, nil, []int{0}, nil)
-	if err != nil || len(out) != 1 {
-		return ""
+	if err != nil {
+		return "", fmt.Errorf("aggregate %s: %w", name, err)
 	}
-	return out[0].Values[0]
+	return out[0].Values[0], nil
 }
 
 // isDistributionAgg reports whether fn is MEDIAN, PERCENTILE, their APPROX_ forms or STDDEV.
@@ -2804,16 +2810,29 @@ func isDistributionAgg(fn string) bool {
 // distributionText is the client-side MEDIAN/PERCENTILE/STDDEV over xs (integers and reals),
 // computed and rendered as the server computes and renders them: db.ReduceValues runs the server's
 // own reduction over the values, so an integer stays an integer and a rank is the server's rank.
-// "" for no number (STDDEV: fewer than two), as the other client-side reductions say "no value".
-func distributionText(fn string, p float64, xs []classad.Value) string {
-	// The exact answer stands in for an approximate one, at the rank the sketch answers.
+// "" for no number (STDDEV: fewer than two), as the other client-side reductions say "no value";
+// a reduction that fails is an error, never an empty cell.
+//
+// The selector is the BUILT-IN's, never aggFunc's: fn reaches here only when no site aggregate of
+// its name is registered, and the approximate forms are answered as the exact PERCENTILE, whose
+// name a registered aggregate may hold.
+func distributionText(fn string, p float64, xs []classad.Value) (string, error) {
+	var f dbrpc.AggFunc
 	switch fn {
-	case "APPROX_MEDIAN":
-		fn, p = "PERCENTILE", 0.5
+	case "MEDIAN":
+		f = dbrpc.AggMedian
+	case "PERCENTILE":
+		f = dbrpc.AggPercentile
+	case "STDDEV":
+		f = dbrpc.AggStddev
+	case "APPROX_MEDIAN": // the exact answer stands in, at the rank the sketch answers
+		f, p = dbrpc.AggPercentile, 0.5
 	case "APPROX_PERCENTILE":
-		fn = "PERCENTILE"
+		f = dbrpc.AggPercentile
+	default:
+		return "", fmt.Errorf("%s is not a distribution aggregate", fn)
 	}
-	spec := dbrpc.AggSpec{Func: aggFunc(fn), Arg: "x", Param: p}
+	spec := dbrpc.AggSpec{Func: f, Arg: "x", Param: p}
 	rows := func(yield func([]classad.Value) bool) {
 		for _, x := range xs {
 			if !yield([]classad.Value{x}) {
@@ -2822,14 +2841,13 @@ func distributionText(fn string, p float64, xs []classad.Value) string {
 		}
 	}
 	out, err := db.AggregateValues(rows, []string{"x"}, nil, []db.AggSpec{spec}, nil, []int{0}, nil)
-	if err != nil || len(out) != 1 {
-		return ""
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", fn, err)
 	}
-	v := out[0].TypedValues[0]
-	if v.IsUndefined() {
-		return ""
+	if out[0].TypedValues[0].IsUndefined() {
+		return "", nil
 	}
-	return out[0].Values[0]
+	return out[0].Values[0], nil
 }
 
 // numValue extracts a float from an integer/real ClassAd value.
