@@ -191,12 +191,31 @@ attribute is carried through unchanged and is unique only within its AP.
   checking record by record rather than growing the set until the daemon dies) and checks in
   memory. A resume's overlap is skipped by batch instead: an archive is append-only and single
   shard, so the overlap arrives in append order and what the hub already holds is a prefix of it.
-  The hub buffers a few MiB of it at a time and probes only the LAST record of each batch -- if it
-  holds that one it holds the whole batch and drops it unprobed -- until a batch's last record is
-  missing. That batch is the boundary: it is checked record by record, and everything after the
-  first miss is new and is appended without a check. An AP whose cursor has not advanced in a day
-  therefore costs the hub hundreds of queries on reconnect instead of hundreds of thousands. Live
-  records are appended without a check. A record with no `GlobalJobId` (or, for epochs, no
+  The hub buffers a few MiB of it at a time (draining a partly filled batch only after 30 seconds,
+  or when the session ends) and probes only the LAST record of each batch -- if it holds that one
+  it holds the whole batch and drops it unprobed -- until a batch's last record is missing. That
+  batch holds the boundary, which is found in strides of 32 and then 4 records the same way, and
+  then record by record; everything after the first miss is new and is appended without a check. A
+  resume checks a record by its identity and its timestamp (`EnteredHistoryTime`, `EpochWriteDate`,
+  `SampleTime`), not by counting the identity: the copies of an identity before the cursor are not
+  re-delivered, so a count would drop a new CHECKPOINT epoch record whose run instance has one
+  before it. Two records with the same identity and the same timestamp ("twins": two COMMON or
+  transfer epoch records of one run instance written in the same second; two `job_metrics`
+  samples from a spoke too old to write `LogOffset` that share a `SampleTime`) are counted: the
+  hub holds the second only if it holds both. The count covers the batch being checked and the
+  last 4,096 records the stream handled in this hub process. It cannot cover a twin handled by an
+  earlier hub process: if the hub stops or crashes with the committed cursor between two twins,
+  the restarted hub finds the first in its archive and drops the second. A record with no
+  timestamp (an epoch record from a spoke too old to write `EpochWriteDate`) is checked by
+  counting its identity, so after a restart any earlier record of the same identity can make the
+  hub drop it. An AP whose cursor has not
+  advanced in a day therefore costs the hub hundreds of queries on reconnect instead of hundreds of
+  thousands. A stream that reconnects after a session that committed the cursor of everything it
+  handled costs none: nothing past that cursor can be in the hub (the first session after a hub
+  restart still probes; so does every session after one that failed). Live records are appended
+  without a check. The hub runs at most two dedup probes at a time across all streams, and one
+  identity-set load on a separate limit, so catch-up waits rather than crowding out queries and a
+  probe never waits behind a load. A record with no `GlobalJobId` (or, for epochs, no
   `RunInstanceID`; for samples, no `Key`, `RunInstanceID` or `SampleTime`) is appended unchecked
   and counted in `missing_identity_total`.
 - **Bounded replay after a hub restart, no gap after a crash.** Writes are batched into one
@@ -350,7 +369,11 @@ staleness). Per-source detail is in `federation_sources`, which a consumer can w
 `resets_total`, `dedup_hits_total`, `missing_identity_total`, `phantom_deletes_total`,
 `undecodable_total`, `below_retention_total`, `too_deep_total` (each by `table` and `schedd`, the
 source AP -- sum by `table` for the whole federation; `too_deep_total` counts archive records
-holding a value nested deeper than the hub can store, skipped), `rejected_spokes_total` (by reason:
+holding a value nested deeper than the hub can store, skipped), the archive dedup probes' cost --
+`dedup_probes_total`, `dedup_probe_seconds_total`, `dedup_probe_wait_seconds_total` (waiting for
+one of the two probe slots), `dedup_probe_segments_total` (segments whose index a probe consulted
+or that it walked) and `dedup_probe_records_total` (records it verified), each by `table`,
+`schedd` and `kind` (`tail`, `record`, `identity_set`) -- `rejected_spokes_total` (by reason:
 `host_mismatch`, `ha_tie`), `retired_total`, `source_staleness_seconds` (by schedd), and `sources`
 (by state). The series are registered on every htcondordb, so a daemon can become a hub on
 reconfig; on one that is not a hub they stay at zero or absent.
