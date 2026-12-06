@@ -200,7 +200,7 @@ func TestScheduleTableIsOwnedByTheDaemon(t *testing.T) {
 	if err := claimScheduleTable(owners); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{repl.ScheduleTable, strings.ToUpper(repl.ScheduleTable)} {
+	for _, name := range []string{repl.ScheduleTable, strings.ToUpper(repl.ScheduleTable), schedule.MetaTable} {
 		if owners.Writable(name, "") {
 			t.Errorf("%s is writable by a remote session", name)
 		}
@@ -374,6 +374,11 @@ func TestScheduleTableConflictDisablesSchedules(t *testing.T) {
 		adoptSchedules(sched, owners)
 		if owners.Owned(repl.ScheduleTable) {
 			t.Error("the daemon claimed a table of someone else's rows")
+		}
+		// The record of which schedules table the scheduler created is owned from start-up
+		// whatever happens, so no client can write it and have its own table adopted.
+		if owners.Writable(schedule.MetaTable, "") {
+			t.Errorf("%s is writable while the schedules table is someone else's", schedule.MetaTable)
 		}
 		if _, err := sched.Drop("x"); err == nil || !strings.Contains(err.Error(), "drop or rename") {
 			t.Fatalf("DROP on a foreign table: %v", err)

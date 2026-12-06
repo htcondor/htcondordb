@@ -144,8 +144,10 @@ It is readable like any other table, so `.schedules` and `SELECT … FROM
 schedules` need only READ. No session can write it, at any level: it changes
 only through `CREATE`/`DROP SCHEDULE` and the scheduler.
 
-The scheduler marks the table it creates. If a table named `schedules` that
-the scheduler did not create already exists and holds rows, the daemon leaves
+The scheduler records that it created the `schedules` table in
+`schedule_meta`, a table the daemon owns from start-up so that no session can
+write it; it replicates to followers with the rest. If a table named
+`schedules` that the scheduler did not create already exists and holds rows, the daemon leaves
 it to its users and runs none of its rows; `CREATE` and `DROP SCHEDULE` say so.
 Once that table is dropped or emptied, the next `CREATE` takes the name and
 carries on, with no restart. If another writer in the daemon holds the name,

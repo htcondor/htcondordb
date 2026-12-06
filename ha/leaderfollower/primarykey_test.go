@@ -23,7 +23,7 @@ func pkIs(cat *db.Catalog, table string, want []string) bool {
 // (or a schedule) into any table, since the server derives each row's key from the declaration.
 func TestReplicatorReplicatesPrimaryKeys(t *testing.T) {
 	lcat := newCat(t)
-	defer lcat.Close()
+	defer func() { _ = lcat.Close() }()
 	daily, _ := lcat.CreateTable("daily")
 	if err := daily.SetPrimaryKey([]string{"Day", "Owner"}); err != nil {
 		t.Fatal(err)
@@ -35,7 +35,7 @@ func TestReplicatorReplicatesPrimaryKeys(t *testing.T) {
 	ls := dbrpc.NewServerCatalog(lcat)
 	defer ls.Close()
 	fcat := newCat(t)
-	defer fcat.Close()
+	defer func() { _ = fcat.Close() }()
 	r, err := NewReplicator(ReplicatorConfig{Catalog: fcat, Dial: pipeDialer(ls),
 		ReconnectMin: 20 * time.Millisecond, DiscoverInterval: 50 * time.Millisecond})
 	if err != nil {
@@ -67,7 +67,7 @@ func TestReplicatorReplicatesPrimaryKeys(t *testing.T) {
 // needs the target's PRIMARY KEY to have replicated.
 func TestPromotedFollowerRunsReplicatedSchedule(t *testing.T) {
 	lcat := newCat(t)
-	defer lcat.Close()
+	defer func() { _ = lcat.Close() }()
 	jobs, _ := lcat.CreateTable("jobs")
 	commit(t, jobs, "1.0", "Owner = \"alice\"")
 	commit(t, jobs, "2.0", "Owner = \"bob\"")
@@ -86,7 +86,7 @@ func TestPromotedFollowerRunsReplicatedSchedule(t *testing.T) {
 	ls := dbrpc.NewServerCatalog(lcat)
 	defer ls.Close()
 	fcat := newCat(t)
-	defer fcat.Close()
+	defer func() { _ = fcat.Close() }()
 	r, err := NewReplicator(ReplicatorConfig{Catalog: fcat, Dial: pipeDialer(ls),
 		ReconnectMin: 20 * time.Millisecond, DiscoverInterval: 50 * time.Millisecond})
 	if err != nil {

@@ -607,11 +607,21 @@ func TestSkipDefersOneIntervalFromNow(t *testing.T) {
 	}
 }
 
-// putRow writes a row into the scheduler's own schedules table (marker included), as
-// replication, a restore or another build could.
+// putRow writes a row into the scheduler's own schedules table (its MetaTable record included),
+// as replication, a restore or another build could.
 func (f *fixture) putRow(key string, attrs map[string]any) {
 	f.t.Helper()
-	f.putForeignRow(markerKey, map[string]any{AttrFormat: 1})
+	meta, err := f.cat.CreateTable(MetaTable)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	a := classad.New()
+	a.InsertAttr(AttrFormat, 1)
+	tx := meta.Begin()
+	tx.NewClassAd(metaKey, a)
+	if err := tx.Commit(); err != nil {
+		f.t.Fatal(err)
+	}
 	f.putForeignRow(key, attrs)
 }
 

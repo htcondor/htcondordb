@@ -27,8 +27,17 @@ const ownerSchedules = "schedules"
 // minute, so a run starts within this much of its due time.
 const scheduleTick = 5 * time.Second
 
+// claimScheduleTable claims the schedules table and the scheduler's meta table.
 func claimScheduleTable(owners *server.TableOwners) error {
-	return owners.Claim(ownerSchedules, []string{repl.ScheduleTable})
+	return owners.Claim(ownerSchedules, []string{repl.ScheduleTable, schedule.MetaTable})
+}
+
+// claimScheduleMeta claims only the meta table: what the daemon holds while a schedules table it
+// did not create is left to its users. The meta table records which schedules table the
+// scheduler created, so it is owned from start-up in every case -- otherwise a client could write
+// that record and have its own table adopted.
+func claimScheduleMeta(owners *server.TableOwners) error {
+	return owners.Claim(ownerSchedules, []string{schedule.MetaTable})
 }
 
 // adoptSchedules takes the schedules table for sched. Neither way it can fail stops the daemon:
@@ -38,10 +47,11 @@ func claimScheduleTable(owners *server.TableOwners) error {
 //     been dropped or emptied (see Scheduler.Adoptable).
 //   - Another writer in this daemon holding the name disables schedules until a restart.
 func adoptSchedules(sched *schedule.Scheduler, owners *server.TableOwners) {
+	claim := claimScheduleTable
 	if sched.Adoptable() != "" {
-		return
+		claim = claimScheduleMeta
 	}
-	if err := claimScheduleTable(owners); err != nil {
+	if err := claim(owners); err != nil {
 		sched.Disable(err.Error() + "; schedules stay off until the daemon restarts")
 	}
 }

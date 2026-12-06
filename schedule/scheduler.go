@@ -145,22 +145,28 @@ func (s *Scheduler) Disable(reason string) {
 	s.log.Warn("schedules are disabled", "reason", reason)
 }
 
-// markerKey is the system-keyed row the scheduler writes into the schedules table when it creates
-// (or adopts an empty) one. System keys are hidden from every client read, so the marker is not
-// something a reader sees in SELECT * FROM schedules; Watch carries it, so a follower has it.
-var markerKey = db.SystemKey("htcondordb-schedules")
+// MetaTable holds the scheduler's own record that it created the schedules table (row
+// metaKey). It is a separate table, owned by the daemon from start-up whatever state the
+// schedules table is in, so no session can write the record -- unlike anything inside a
+// schedules table that may have begun life as a client's. It replicates like any other table,
+// so a promoted follower adopts what its leader created.
+const MetaTable = "schedule_meta"
+
+const metaKey = "schedules"
 
 // Adoptable reports why the existing table named schedules is not one this scheduler may take
-// over, or "" when it may: the table does not exist, carries the scheduler's marker, or holds no
-// rows. A table someone else created and filled is left to them -- its rows are not run, whatever
-// attributes they carry.
+// over, or "" when it may: the table does not exist, MetaTable records that the scheduler
+// created it, or it holds no rows. A table someone else created and filled is left to them --
+// its rows are not run, whatever they contain.
 func (s *Scheduler) Adoptable() string {
 	tbl, ok := s.cfg.Catalog.Table(repl.ScheduleTable)
 	if !ok {
 		return ""
 	}
-	if _, ok := tbl.LookupClassAd(markerKey); ok {
-		return ""
+	if meta, ok := s.cfg.Catalog.Table(MetaTable); ok {
+		if _, ok := meta.LookupClassAd(metaKey); ok {
+			return ""
+		}
 	}
 	for _, key := range tbl.Keys() {
 		if !db.IsSystemKey(key) {
@@ -592,23 +598,28 @@ func (s *Scheduler) dueAfterLoad(e *entry) (time.Time, bool) {
 	return due, false
 }
 
-// tableLocked opens the schedule table, creating it on first use, and makes sure it carries the
-// marker that says the scheduler owns it. It is only reached once the table was adoptable.
+// tableLocked opens the schedule table, creating it on first use, and makes sure MetaTable
+// records that the scheduler owns it. It is only reached once the table was adoptable.
 func (s *Scheduler) tableLocked() (*db.DB, error) {
-	tbl, ok := s.cfg.Catalog.Table(repl.ScheduleTable)
-	if !ok {
-		var err error
-		if tbl, err = s.cfg.Catalog.CreateTable(repl.ScheduleTable); err != nil {
-			return nil, err
-		}
+	meta, err := s.cfg.Catalog.CreateTable(MetaTable)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", MetaTable, err)
 	}
-	if _, ok := tbl.LookupClassAd(markerKey); !ok {
+	if _, ok := meta.LookupClassAd(metaKey); !ok {
 		m := classad.New()
 		m.InsertAttr(AttrFormat, rowFormat)
-		tx := tbl.Begin()
-		tx.NewClassAd(markerKey, m)
+		m.InsertAttrString("Table", repl.ScheduleTable)
+		putTime(m, AttrCreatedAt, s.now())
+		tx := meta.Begin()
+		tx.NewClassAd(metaKey, m)
 		if err := tx.Commit(); err != nil {
-			return nil, fmt.Errorf("marking the %s table: %w", repl.ScheduleTable, err)
+			return nil, fmt.Errorf("recording the %s table in %s: %w", repl.ScheduleTable, MetaTable, err)
+		}
+	}
+	tbl, ok := s.cfg.Catalog.Table(repl.ScheduleTable)
+	if !ok {
+		if tbl, err = s.cfg.Catalog.CreateTable(repl.ScheduleTable); err != nil {
+			return nil, err
 		}
 	}
 	return tbl, nil

@@ -2,6 +2,8 @@ package schedule
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -180,4 +182,49 @@ func TestDropHoldsMutableTargetUntilServerFinishes(t *testing.T) {
 	open()
 	f.sched.Wait()
 	f.mustCreate("again", "1h", rollup)
+}
+
+// Nothing a client can write into a table named schedules makes the scheduler adopt it: the
+// adoption record lives outside that table, in one the daemon owns from start-up. Here a WRITE
+// session writes the very row the scheduler itself once used as its marker (a system key), and
+// rows that look like schedules; neither CREATE's re-check nor a restart adopts them.
+func TestClientWrittenMarkerIsNotTrusted(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.cat.CreateTable(repl.ScheduleTable); err != nil {
+		t.Fatal(err)
+	}
+	srv := dbrpc.NewServerCatalog(f.cat)
+	defer srv.Close()
+	cp, sp := net.Pipe()
+	go func() { _ = srv.ServeConnOpts(dbrpc.NewStreamConn(sp), dbrpc.ServeOptions{}) }() // WRITE
+	cl := dbrpc.NewClient(dbrpc.NewStreamConn(cp))
+	defer func() { _ = cl.Close() }()
+	ctx := context.Background()
+	tx, err := cl.BeginTable(ctx, repl.ScheduleTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.NewClassAd(ctx, db.SystemKey("htcondordb-schedules"), "ScheduleFormat = 1"); err != nil {
+		t.Fatal(err)
+	}
+	row := fmt.Sprintf("ScheduleFormat = 1\nName = \"forged\"\nEvery = 3600\nStatement = %q\nTarget = \"daily\"\nSource = \"jobs\"\nCreatedBy = \"admin@pool\"", rollup)
+	if err := tx.NewClassAd(ctx, "forged", row); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if reason := f.sched.Adoptable(); reason == "" {
+		t.Fatal("a table a client wrote is adoptable")
+	}
+	if _, err := f.create("daily_rollup", "1h", rollup); err == nil {
+		t.Fatal("CREATE's re-check adopted a table a client wrote")
+	}
+	f.close()
+	f.open()
+	f.tick(0)
+	if n := f.runs.Load(); n != 0 {
+		t.Fatalf("after a restart the forged row ran (%d runs)", n)
+	}
 }
