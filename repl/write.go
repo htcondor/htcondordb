@@ -9,6 +9,8 @@ import (
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
+
+	"github.com/htcondor/htcondordb/oldad"
 )
 
 // AdItem is one ad to write, with the storage key it goes under. AdText is new-ClassAd
@@ -151,27 +153,18 @@ func applyAdBatch(ctx context.Context, tx *dbrpc.Tx, batch []dbrpc.AdKV, index [
 // adTextForWire converts one ad from the new-ClassAd text a caller renders to the
 // old-ClassAd text the write op carries, rejecting what the older format cannot hold.
 //
-// Old-ClassAd text is newline-separated and does no escape processing, so a string value
+// Old-ClassAd text is newline-separated and does no escape processing, so a string
 // containing a newline would end the attribute mid-value and one ending in a backslash
-// would swallow the closing quote. Both are refused here, per ad, rather than written and
-// found corrupt on the way back.
+// would swallow the closing quote -- at the top level or inside a list, a nested ad or an
+// expression. Each is refused here, per ad, rather than written and found corrupt on the
+// way back (see oldad.Check).
 func adTextForWire(newFormat string) (string, error) {
 	ad, err := classad.Parse(newFormat)
 	if err != nil {
 		return "", fmt.Errorf("parsing ad: %w", err)
 	}
-	for _, name := range ad.GetAttributes() {
-		v := ad.EvaluateAttr(name)
-		if !v.IsString() {
-			continue
-		}
-		s, _ := v.StringValue()
-		if strings.ContainsAny(s, "\n\r") {
-			return "", fmt.Errorf("attribute %s contains a newline, which old-ClassAd format cannot represent", name)
-		}
-		if strings.HasSuffix(s, `\`) {
-			return "", fmt.Errorf("attribute %s ends in a backslash, which old-ClassAd format cannot represent", name)
-		}
+	if err := oldad.Check(ad, true); err != nil {
+		return "", err
 	}
 	return ad.MarshalOldWithPrivate(), nil
 }
