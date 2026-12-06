@@ -81,3 +81,67 @@ func TestFollowerUpgradedAfterTheRecordArrivedTrustsIt(t *testing.T) {
 		t.Fatalf("the promoted follower does not adopt the replicated schedules: %s", reason)
 	}
 }
+
+// A Replay table is replaced row by row, not cleared: the reconnect is not counted as a resync,
+// rows the leader still has stay in place throughout, and a row the leader deleted while the
+// follower was away is removed once the replay has caught up.
+func TestReplayReplacesInPlace(t *testing.T) {
+	lcat := newCat(t)
+	meta, _ := lcat.CreateTable("meta")
+	commit(t, meta, "keep", "X = 1")
+	commit(t, meta, "gone", "X = 2")
+	ls := dbrpc.NewServerCatalog(lcat)
+	defer ls.Close()
+	cdir := t.TempDir()
+	fcat, err := db.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fcat.Close() }()
+
+	var removedKeep bool
+	session := func(watch bool, until func() bool, what string) uint64 {
+		t.Helper()
+		r, err := NewReplicator(ReplicatorConfig{Catalog: fcat, Dial: pipeDialer(ls), CursorDir: cdir,
+			FlushInterval: 10 * time.Millisecond, ReconnectMin: 20 * time.Millisecond,
+			DiscoverInterval: 50 * time.Millisecond, Replay: []string{"meta"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); _ = r.Run(ctx) }()
+		// Watch the follower's copy for the moment "keep" is absent, as a clear would make it.
+		stopWatch := make(chan struct{})
+		watched := make(chan struct{})
+		go func() {
+			defer close(watched)
+			for {
+				select {
+				case <-stopWatch:
+					return
+				default:
+				}
+				if watch && !has(fcat, "meta", "keep") {
+					removedKeep = true
+				}
+			}
+		}()
+		waitFor(t, 5*time.Second, until, what)
+		close(stopWatch)
+		<-watched
+		cancel()
+		<-done
+		return r.ResetCount()
+	}
+	session(false, func() bool { return has(fcat, "meta", "keep") && has(fcat, "meta", "gone") }, "the first replication")
+	del(t, meta, "gone")
+	resets := session(true, func() bool { return has(fcat, "meta", "keep") && !has(fcat, "meta", "gone") },
+		"the deleted row to be removed by the replay")
+	if resets != 0 {
+		t.Errorf("the replay counted %d resyncs", resets)
+	}
+	if removedKeep {
+		t.Error("a row the leader kept was absent from the follower during the replay")
+	}
+}

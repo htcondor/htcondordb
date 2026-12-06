@@ -76,9 +76,11 @@ type ReplicatorConfig struct {
 	OnUpsert func(table, key string, ad *classad.ClassAd) error
 
 	// Replay lists tables read from the leader from the start in every session, their persisted
-	// cursors ignored: the follower clears its copy and every row passes OnUpsert again. It is
-	// for small tables whose rows OnUpsert must have seen, even when they arrived before the
-	// hook existed (a follower upgraded after the leader).
+	// cursors ignored, so every row passes OnUpsert again. The local copy is not cleared first:
+	// rows are replaced in place, and rows the leader no longer has are deleted once the replay
+	// has caught up, so the table never passes through empty. It is not counted or logged as a
+	// resync. It is for small tables whose rows OnUpsert must have seen, even when they arrived
+	// before the hook existed (a follower upgraded after the leader).
 	Replay []string
 }
 
@@ -358,8 +360,10 @@ func (r *Replicator) watchTable(ctx context.Context, client *dbrpc.Client, table
 		return err
 	}
 	cursor := r.cursorFor(table)
+	// replayed collects the keys a Replay table's catch-up delivers; nil for other tables.
+	var replayed map[string]struct{}
 	if slices.Contains(r.cfg.Replay, table) {
-		cursor = nil
+		cursor, replayed = nil, map[string]struct{}{}
 	}
 	events, stop, wireForm, err := watchfeed.Watch(ctx, client, table, cursor)
 	if err != nil {
@@ -374,6 +378,21 @@ func (r *Replicator) watchTable(ctx context.Context, client *dbrpc.Client, table
 		case ev, ok := <-events:
 			if !ok {
 				return errStreamEnded
+			}
+			if replayed != nil {
+				switch ev.Kind {
+				case wkReset:
+					// The local copy is replaced row by row, not cleared.
+					r.setCursor(table, ev.Cursor)
+					continue
+				case wkUpsert:
+					replayed[ev.Key] = struct{}{}
+				case wkSynced:
+					if err := dropUnreplayed(local, replayed); err != nil {
+						return err
+					}
+					replayed = nil
+				}
 			}
 			if err := r.applyEvent(local, table, ev); err != nil {
 				return err
@@ -419,6 +438,27 @@ func (r *Replicator) applyEvent(local *db.DB, table string, ev watchfeed.Event) 
 	r.applied.Add(1)
 	r.setCursor(table, ev.Cursor)
 	return nil
+}
+
+// dropUnreplayed deletes the local rows a replay did not deliver: rows the leader no longer has.
+func dropUnreplayed(local *db.DB, replayed map[string]struct{}) error {
+	var stale []string
+	for _, k := range local.Keys() {
+		if db.IsSystemKey(k) {
+			continue
+		}
+		if _, ok := replayed[k]; !ok {
+			stale = append(stale, k)
+		}
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	tx := local.Begin()
+	for _, k := range stale {
+		tx.DestroyClassAd(k)
+	}
+	return tx.CommitNondurable()
 }
 
 // clearTable removes every key from a table (for a full resync).

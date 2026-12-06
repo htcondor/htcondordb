@@ -285,8 +285,16 @@ func (s *Scheduler) Adopt(who string) (string, error) {
 	if _, ok := s.cfg.Catalog.Table(repl.ScheduleTable); !ok {
 		return "", fmt.Errorf("there is no %s table to adopt", repl.ScheduleTable)
 	}
-	if class, _ := s.AdoptionState(); class == "" && s.foreign == "" {
+	class, _ := s.AdoptionState()
+	switch {
+	case class == "" && s.foreign == "":
 		return fmt.Sprintf("ADOPT SCHEDULES: the %s table is already this scheduler's", repl.ScheduleTable), nil
+	case class == NotAdoptedForeign:
+		// No record of the scheduler ever writing it, and unclaimed until now: any session could
+		// have written its rows. It is not adopted; dropping or emptying it frees the name.
+		return "", fmt.Errorf("the %s table was not created by a scheduler (%s holds no record of it) and is "+
+			"writable by any session, so it cannot be adopted; drop or rename it, or empty it, and CREATE "+
+			"SCHEDULE takes the name", repl.ScheduleTable, MetaTable)
 	}
 	if s.cfg.Claim != nil {
 		if err := s.cfg.Claim(); err != nil {
@@ -303,15 +311,24 @@ func (s *Scheduler) Adopt(who string) (string, error) {
 	s.foreign = ""
 	s.loaded = false
 	s.loadLocked()
+	// Nothing runs at the moment of adoption: each adopted schedule's next run is one interval
+	// later, so an administrator who adopts in order to inspect or drop rows has that interval to
+	// do it in.
+	now := s.now()
 	unusable := 0
 	for _, e := range s.entries {
 		if e.broken != "" {
 			unusable++
+			continue
+		}
+		if due := now.Add(e.def.Every); e.nextDue.Before(due) {
+			e.nextDue = due
 		}
 	}
 	s.log.Info("schedules adopted", "by", who, "schedules", len(s.entries), "unusable", unusable)
 	return fmt.Sprintf("ADOPT SCHEDULES: %d schedule(s) in %s are now this scheduler's (%d unusable; "+
-		"they keep their definitions and status)", len(s.entries), repl.ScheduleTable, unusable), nil
+		"they keep their definitions and status, and each runs next one interval from now)",
+		len(s.entries), repl.ScheduleTable, unusable), nil
 }
 
 // stampMeta writes the MetaTable record with a fresh token, keeping the creation time of a record
@@ -415,6 +432,9 @@ func (s *Scheduler) Drop(name string) (string, error) {
 		return "", err
 	}
 	if err := s.recheckForeignLocked(); err != nil {
+		if class, _ := s.AdoptionState(); class != "" && class != NotAdoptedForeign {
+			return s.dropHeldLocked(name)
+		}
 		return "", err
 	}
 	e := s.findLocked(name)
@@ -439,6 +459,45 @@ func (s *Scheduler) Drop(name string) (string, error) {
 	}
 	s.log.Info("schedule dropped", "name", e.def.Name)
 	return note, nil
+}
+
+// dropHeldLocked removes a row from a schedules table that is held (recorded in MetaTable, not
+// trusted) without adopting the table, so an administrator can discard rows before ADOPT
+// SCHEDULES, or instead of it. The row is matched by name, as DROP SCHEDULE matches.
+func (s *Scheduler) dropHeldLocked(name string) (string, error) {
+	tbl, ok := s.cfg.Catalog.Table(repl.ScheduleTable)
+	if !ok {
+		return "", fmt.Errorf("no such schedule: %s", name)
+	}
+	key := ""
+	for _, k := range tbl.Keys() {
+		if db.IsSystemKey(k) {
+			continue
+		}
+		a, ok := tbl.LookupClassAd(k)
+		if !ok {
+			continue
+		}
+		n, _ := a.EvaluateAttrString(AttrName)
+		if n == "" {
+			n = k
+		}
+		if equalFold(n, name) {
+			key = k
+			break
+		}
+	}
+	if key == "" {
+		return "", fmt.Errorf("no such schedule: %s", name)
+	}
+	tx := tbl.Begin()
+	tx.DestroyClassAd(key)
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("removing schedule %s: %w", name, err)
+	}
+	s.log.Info("schedule dropped from the held schedules table", "name", name)
+	return fmt.Sprintf("DROP SCHEDULE %s (removed from the %s table, which is still not adopted; "+
+		"it never ran here)", name, repl.ScheduleTable), nil
 }
 
 // Tick starts every schedule due at now.

@@ -154,17 +154,19 @@ the two match. A `schedule_meta` table a client created before the daemon owned
 the name is therefore not taken as the scheduler's, whatever it holds. The
 daemon writes its copy of the token when the scheduler writes the record, when a
 follower receives the record from its leader (a follower re-reads
-`schedule_meta` from the leader each time it connects), when
-`HTCONDORDB_RESTORE_FILE` restores a snapshot that holds `schedule_meta` at
-start-up, and on `ADOPT SCHEDULES`.
+`schedule_meta` from the leader each time it connects, replacing its copy in
+place), when `HTCONDORDB_RESTORE_FILE` restores a snapshot that holds a
+`schedule_meta` record at start-up (restoring the daemon's own snapshot also
+heals a lost trust file), and on `ADOPT SCHEDULES`.
 
 When the existing `schedules` table holds rows and is not the scheduler's, none
 of its rows run, `CREATE` and `DROP SCHEDULE` say why, and
 `htcondordb_schedule_not_adopted{reason}` is 1 for the reason:
 
 - **`foreign`**: `schedule_meta` has no record of it. The daemon leaves the
-  table to its users. Once it is dropped or emptied, the next `CREATE` takes
-  the name and carries on, with no restart.
+  table to its users, and `ADOPT SCHEDULES` refuses it: any session could have
+  written its rows. Once it is dropped or emptied, the next `CREATE` takes the
+  name and carries on, with no restart.
 - **`no_token`**: the record has no token (written by v0.33 or v0.34; see
   [below](#upgrading-from-v033-or-v034)).
 - **`trust_file`**: `schedule_meta.trust` is missing, unreadable or does not hold
@@ -172,10 +174,12 @@ of its rows run, `CREATE` and `DROP SCHEDULE` say why, and
 - **`mismatch`**: the record's token is not the one in `schedule_meta.trust`.
 
 In the last three cases the daemon keeps the table claimed, so no session can
-change its rows. Read them (`SELECT * FROM schedules`); if they are this
-daemon's schedules, `ADOPT SCHEDULES` takes the table as it stands, definitions
-and status, with no restart. It requires ADMINISTRATOR, like `CREATE SCHEDULE`,
-and each row is still checked before it runs.
+change its rows. Read them (`SELECT * FROM schedules`). `DROP SCHEDULE <name>`
+removes a row without adopting the table, so a row you do not want never runs.
+`ADOPT SCHEDULES` takes the table as it stands, definitions and status, with no
+restart; nothing runs at that moment, and each adopted schedule's next run is
+one interval later. Both require ADMINISTRATOR, like `CREATE SCHEDULE`, and
+each row is still checked before it runs.
 
 If another writer in the daemon holds the name, schedules stay off until the
 daemon restarts. None of these stops the daemon.
@@ -300,6 +304,7 @@ the rows, then run `ADOPT SCHEDULES` once on the leader (or standalone daemon):
 
 ```sql
 SELECT Name, EveryText, Target, Statement, CreatedBy FROM schedules;
+DROP SCHEDULE unwanted_rollup;   -- optional: rows you do not want
 ADOPT SCHEDULES;
 ```
 

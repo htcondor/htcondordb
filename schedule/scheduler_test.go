@@ -1360,7 +1360,10 @@ func TestOwnRecordIsTrustedAcrossRestart(t *testing.T) {
 func TestRestoredRecordIsVouchedFor(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	before := MetaRecordText(f.cat) // none: the record below stands for one the restore brought
+	held, err := TakeMetaForRestore(f.cat) // none: the record below stands for one the restore brought
+	if err != nil {
+		t.Fatal(err)
+	}
 	meta, err := f.cat.CreateTable(MetaTable)
 	if err != nil {
 		t.Fatal(err)
@@ -1377,7 +1380,7 @@ func TestRestoredRecordIsVouchedFor(t *testing.T) {
 	if f.sched.Adoptable() == "" {
 		t.Fatal("a record with no token was trusted")
 	}
-	if err := VouchRestored(f.cat, f.sched.cfg.Trust, before); err != nil {
+	if err := VouchRestored(f.cat, f.sched.cfg.Trust, held); err != nil {
 		t.Fatal(err)
 	}
 	if reason := f.sched.Adoptable(); reason != "" {

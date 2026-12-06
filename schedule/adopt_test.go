@@ -68,13 +68,63 @@ func TestAdoptSchedulesAfterUpgrade(t *testing.T) {
 		t.Fatalf("adopted schedule lost its status or is unusable: %+v", s)
 	}
 	f.tick(time.Minute)
+	if n := f.runs.Load(); n != 0 {
+		t.Fatalf("%d runs at adoption; the first run is one interval later", n)
+	}
+	f.tick(time.Hour)
 	if n := f.runs.Load(); n != 1 {
-		t.Fatalf("%d runs after adoption, want 1", n)
+		t.Fatalf("%d runs one interval after adoption, want 1", n)
 	}
 	f.close()
 	f.open()
 	if reason := f.sched.Adoptable(); reason != "" {
 		t.Fatalf("after a restart: %s", reason)
+	}
+}
+
+// A held table's rows can be dropped without adopting the table, and an adopted row does not run
+// at the moment of adoption -- so a row the administrator means to discard never runs.
+func TestHeldRowsCanBeDroppedWithoutRunning(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.putTokenlessMeta()
+	f.putV034Schedule()
+	f.putForeignRow("unwanted", map[string]any{AttrFormat: 1, AttrName: "unwanted", AttrEvery: 3600,
+		AttrStatement: `INSERT INTO daily SELECT Day, Owner, COUNT(*) AS Jobs FROM jobs GROUP BY Day, Owner`,
+		AttrTarget: "daily", AttrSource: "jobs", AttrDialect: "classad"})
+	if _, err := f.sched.Drop("unwanted"); err != nil {
+		t.Fatalf("DROP SCHEDULE on the held table: %v", err)
+	}
+	if class, _ := f.sched.AdoptionState(); class != NotAdoptedNoToken {
+		t.Fatalf("dropping a row adopted the table (class %q)", class)
+	}
+	if _, err := f.sched.Adopt("admin@test"); err != nil {
+		t.Fatal(err)
+	}
+	f.tick(0) // the daemon's ticker fires before the administrator's next command
+	if n := f.runs.Load(); n != 0 {
+		t.Fatalf("%d runs at the moment of adoption", n)
+	}
+	if _, err := f.sched.Drop("daily_rollup"); err != nil {
+		t.Fatal(err)
+	}
+	f.tick(2 * time.Hour)
+	if n := f.runs.Load(); n != 0 {
+		t.Fatalf("dropped rows ran %d time(s)", n)
+	}
+}
+
+// A table with no schedule_meta record was writable by any session until now; it is not adopted.
+func TestForeignTableIsNotAdoptable(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.putV034Schedule() // no schedule_meta record at all
+	if _, err := f.sched.Adopt("admin@test"); err == nil || !strings.Contains(err.Error(), "cannot be adopted") {
+		t.Fatalf("ADOPT SCHEDULES of a foreign table: %v", err)
+	}
+	f.tick(0)
+	if n := f.runs.Load(); n != 0 {
+		t.Fatalf("a foreign table's row ran (%d runs)", n)
 	}
 }
 
@@ -133,9 +183,9 @@ func TestTrustFileProblems(t *testing.T) {
 			if _, err := f.sched.Adopt("admin@test"); err != nil {
 				t.Fatal(err)
 			}
-			f.tick(0)
+			f.tick(time.Hour)
 			if n := f.runs.Load(); n != 1 {
-				t.Fatalf("%d runs after ADOPT SCHEDULES, want 1", n)
+				t.Fatalf("%d runs one interval after ADOPT SCHEDULES, want 1", n)
 			}
 		})
 	}
@@ -187,14 +237,55 @@ func TestVouchRestoredIgnoresRecordNotInSnapshot(t *testing.T) {
 	if err := other.Snapshot(&buf); err != nil {
 		t.Fatal(err)
 	}
-	before := MetaRecordText(f.cat)
+	held, err := TakeMetaForRestore(f.cat)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := f.cat.Restore(&buf); err != nil {
 		t.Fatal(err)
 	}
-	if err := VouchRestored(f.cat, f.sched.cfg.Trust, before); err != nil {
+	if err := VouchRestored(f.cat, f.sched.cfg.Trust, held); err != nil {
 		t.Fatal(err)
 	}
 	if reason := f.sched.Adoptable(); reason == "" {
 		t.Fatal("a schedule_meta record the snapshot did not hold was vouched for")
+	}
+	if !f.sched.HasMetaRecord() {
+		t.Fatal("the record set aside for the restore was not put back")
+	}
+}
+
+// Restoring the daemon's own snapshot heals a lost trust file, though the restored record is the
+// same as the one already there.
+func TestRestoringOwnSnapshotHealsTrustFile(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	// On one line: a statement spanning lines does not survive a catalog snapshot (the restore
+	// cannot parse the row), which is a separate problem.
+	f.mustCreate("daily_rollup", "1h", strings.Join(strings.Fields(rollup), " "))
+	var buf bytes.Buffer
+	if err := f.cat.Snapshot(&buf); err != nil {
+		t.Fatal(err)
+	}
+	f.close()
+	if err := os.Remove(filepath.Join(f.stateDir, trustFile)); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	if class, _ := f.sched.AdoptionState(); class != NotAdoptedTrustFile {
+		t.Fatalf("with the trust file gone: class %q", class)
+	}
+	held, err := TakeMetaForRestore(f.cat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.cat.Restore(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := VouchRestored(f.cat, f.sched.cfg.Trust, held); err != nil {
+		t.Fatal(err)
+	}
+	if reason := f.sched.Adoptable(); reason != "" {
+		t.Fatalf("after restoring the daemon's own snapshot: %s", reason)
 	}
 }

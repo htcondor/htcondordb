@@ -179,35 +179,56 @@ func (t *TrustStore) ObserveReplicated(table, key string, a *classad.ClassAd) er
 	return t.Set(tok)
 }
 
-// MetaRecordText is the MetaTable record as text, or "" when there is none. Take it before a
-// restore and hand it to VouchRestored after.
-func MetaRecordText(cat *db.Catalog) string {
+// TakeMetaForRestore removes the MetaTable record before a restore and returns it (nil when there
+// is none), so that a record present afterwards can only have come from the snapshot. Hand what it
+// returns to VouchRestored after the restore, whether or not the restore happened.
+func TakeMetaForRestore(cat *db.Catalog) (*classad.ClassAd, error) {
 	meta, ok := cat.Table(MetaTable)
 	if !ok {
-		return ""
+		return nil, nil
 	}
 	a, ok := meta.LookupClassAd(metaKey)
 	if !ok {
-		return ""
+		return nil, nil
 	}
-	return a.String()
+	held, err := classad.Parse(a.String()) // a copy: the lookup's ad is not to be kept
+	if err != nil {
+		return nil, fmt.Errorf("setting the %s record aside for the restore: %w", MetaTable, err)
+	}
+	tx := meta.Begin()
+	tx.DestroyClassAd(metaKey)
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("setting the %s record aside for the restore: %w", MetaTable, err)
+	}
+	return held, nil
 }
 
-// VouchRestored trusts the MetaTable record a restore at start-up brought back: the
-// administrator chose that snapshot. before is MetaRecordText from just before the restore; a
-// record the restore did not change was not in the snapshot (a restore leaves the tables it does
-// not hold as they were), and is not vouched for. A restored record with no token is given one.
-func VouchRestored(cat *db.Catalog, t *TrustStore, before string) error {
-	after := MetaRecordText(cat)
-	if after == "" || after == before {
+// VouchRestored finishes a restore at start-up. A MetaTable record present now came from the
+// snapshot the administrator chose, so the daemon trusts it, giving one written before tokens
+// existed a token. Otherwise the record TakeMetaForRestore set aside (held) is put back as it
+// was, trusted or not.
+func VouchRestored(cat *db.Catalog, t *TrustStore, held *classad.ClassAd) error {
+	if meta, ok := cat.Table(MetaTable); ok {
+		if a, ok := meta.LookupClassAd(metaKey); ok {
+			if tok, _ := a.EvaluateAttrString(AttrToken); validToken(tok) {
+				return t.Set(tok)
+			}
+			return stampMeta(meta, t, time.Now())
+		}
+	}
+	if held == nil {
 		return nil
 	}
-	meta, _ := cat.Table(MetaTable)
-	a, _ := meta.LookupClassAd(metaKey)
-	if tok, _ := a.EvaluateAttrString(AttrToken); validToken(tok) {
-		return t.Set(tok)
+	meta, err := cat.CreateTable(MetaTable)
+	if err != nil {
+		return err
 	}
-	return stampMeta(meta, t, time.Now())
+	tx := meta.Begin()
+	tx.NewClassAd(metaKey, held)
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("putting the %s record back after the restore: %w", MetaTable, err)
+	}
+	return nil
 }
 
 func newToken() (string, error) {
