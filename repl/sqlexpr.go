@@ -18,6 +18,9 @@ import (
 //	=   <>                                  ->  ==  !=
 //	AND  OR  NOT                            ->  &&  ||  !
 //	x IS NULL   x IS NOT NULL               ->  x is undefined   x isnt undefined
+//	MATCH(a) AGAINST ('q')                  ->  textMatch(a, "q")
+//	MATCH(a, b) AGAINST ('q')               ->  textMatch({a, b}, "q")
+//	MATCH(*) AGAINST ('q')                  ->  textMatchAll("q")
 //
 // Everything else is copied through byte for byte, so an expression written in ClassAd
 // reaches the engine exactly as typed. All of these forms were previously hard parse errors
@@ -127,6 +130,14 @@ func (p *parser) translateSQL(lift *[]AggCall) (out string, matched bool, err er
 	case p.atPunct("(") && p.peekAheadKeyword(1, "SELECT"):
 		return "", false, fmt.Errorf("a subquery is only supported in a WHERE clause; " +
 			"compute the value with a separate SELECT and write it in")
+
+	// MySQL's full-text predicate. The ClassAd functions it becomes are also callable directly.
+	case p.isKeyword("MATCH") && p.peekAheadPunct(1, "("):
+		s, merr := p.parseMatchAgainst()
+		if merr != nil {
+			return "", false, merr
+		}
+		return s, true, nil
 
 	case p.isKeyword("CASE"):
 		s, cerr := p.parseCaseExpr(lift)
@@ -297,4 +308,56 @@ func classAdString(s string) string {
 	}
 	b.WriteByte('"')
 	return b.String()
+}
+
+// parseMatchAgainst consumes MATCH(cols | *) AGAINST ('query' [IN BOOLEAN MODE]) and returns the
+// full-text test it means: textMatch over the columns, or textMatchAll for *. The query
+// language is the one textMatch reads -- every word required, "a phrase", prefix*, -excluded --
+// which is MySQL's boolean mode with + implied, so IN BOOLEAN MODE is accepted and changes
+// nothing; the relevance-ranked natural-language mode has no counterpart and is refused.
+func (p *parser) parseMatchAgainst() (string, error) {
+	p.pos++ // MATCH
+	if err := p.expectPunct("("); err != nil {
+		return "", err
+	}
+	var cols []string
+	all := false
+	if t := p.peek(); t.kind == tOp && t.text == "*" {
+		p.pos++
+		all = true
+		if err := p.expectPunct(")"); err != nil {
+			return "", fmt.Errorf("MATCH(*): %w", err)
+		}
+	} else {
+		var err error
+		if cols, err = p.parseIdentList(); err != nil {
+			return "", fmt.Errorf("MATCH(...): expected column names or *: %w", err)
+		}
+	}
+	if !p.takeKeyword("AGAINST") {
+		return "", fmt.Errorf("MATCH(...) must be followed by AGAINST ('query')")
+	}
+	if err := p.expectPunct("("); err != nil {
+		return "", err
+	}
+	q := p.peek()
+	if q.kind != tString {
+		return "", fmt.Errorf("AGAINST expects a quoted query string, got %q", q.text)
+	}
+	p.pos++
+	if p.takeKeyword("IN") {
+		if !p.takeKeyword("BOOLEAN") || !p.takeKeyword("MODE") {
+			return "", fmt.Errorf("only IN BOOLEAN MODE is supported: every word of the query is required")
+		}
+	}
+	if err := p.expectPunct(")"); err != nil {
+		return "", err
+	}
+	if all {
+		return "textMatchAll(" + classAdString(q.text) + ")", nil
+	}
+	if len(cols) == 1 {
+		return "textMatch(" + cols[0] + ", " + classAdString(q.text) + ")", nil
+	}
+	return "textMatch({" + strings.Join(cols, ", ") + "}, " + classAdString(q.text) + ")", nil
 }
