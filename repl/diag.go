@@ -318,6 +318,7 @@ func (s *session) showArchiveIndexes(w io.Writer, d *dbrpc.Diagnostics) {
 	fmt.Fprintln(w, "append-only history archive")
 	fmt.Fprintf(w, "categorical (string eq/membership): %s\n", orNone(d.CategoricalIndexes))
 	fmt.Fprintf(w, "value       (numeric + range):      %s\n", orNone(d.ValueIndexes))
+	fmt.Fprintf(w, "text        (words, MATCH AGAINST): %s\n", orNone(textIndexLabels(d.TextIndexes)))
 	fmt.Fprintf(w, "zone-mapped (whole-segment prune):  %s\n", orNone(d.ZoneAttrs))
 	if len(d.ZoneAttrs) > 0 {
 		fmt.Fprintln(w, "  a range query on a zone-mapped attribute skips segments whose [min,max] cannot match")
@@ -597,6 +598,7 @@ func histLine(buckets []int64) string {
 func (s *session) showIndexes(w io.Writer, d *dbrpc.Diagnostics) {
 	fmt.Fprintf(w, "categorical (string eq/membership): %s\n", orNone(d.CategoricalIndexes))
 	fmt.Fprintf(w, "value       (numeric + range):      %s\n", orNone(d.ValueIndexes))
+	fmt.Fprintf(w, "text        (words, MATCH AGAINST): %s\n", orNone(textIndexLabels(d.TextIndexes)))
 	printIndexSizes(w, d.IndexSizes)
 	if len(d.Suggestions) > 0 {
 		fmt.Fprintln(w, "suggested indexes (by observed demand):")
@@ -906,7 +908,7 @@ func (s *session) addIndex(console io.Writer, arg string) {
 	// archive such as `history` can be indexed directly; defaults to the current table.
 	table, toks := s.peelTable(strings.Fields(arg))
 	if len(toks) < 2 {
-		fmt.Fprintln(console, "usage: .addindex [table] value|categorical <attr>[, <attr>...]")
+		fmt.Fprintln(console, "usage: .addindex [table] value|categorical|text <attr>[, <attr>...]  (text * = every string attribute)")
 		return
 	}
 	var action string
@@ -915,23 +917,30 @@ func (s *session) addIndex(console io.Writer, arg string) {
 		action = "index.add.value"
 	case "categorical", "cat", "c":
 		action = "index.add.categorical"
+	case "text", "fulltext", "t":
+		action = "index.add.text"
 	default:
-		fmt.Fprintf(console, "unknown index kind %q (want value or categorical)\n", toks[0])
+		fmt.Fprintf(console, "unknown index kind %q (want value, categorical or text)\n", toks[0])
 		return
 	}
 	attrs := splitAttrs(strings.Join(toks[1:], " "))
 	s.adminTable(console, table, action, attrs...)
 }
 
-// dropIndex removes indexes from a table: `.dropindex [table] <attr>[, <attr>...]`.
+// dropIndex removes indexes from a table: `.dropindex [table] <attr>[, <attr>...]`, or a text
+// index: `.dropindex [table] text <attr>[, <attr>...]` (the attributes it searches together, or *).
 func (s *session) dropIndex(console io.Writer, arg string) {
 	table, toks := s.peelTable(strings.Fields(arg))
+	action := "index.drop"
+	if len(toks) > 1 && strings.EqualFold(toks[0], "text") {
+		action, toks = "index.drop.text", toks[1:]
+	}
 	attrs := splitAttrs(strings.Join(toks, " "))
 	if len(attrs) == 0 {
-		fmt.Fprintln(console, "usage: .dropindex [table] <attr>[, <attr>...]")
+		fmt.Fprintln(console, "usage: .dropindex [table] [text] <attr>[, <attr>...]")
 		return
 	}
-	s.adminTable(console, table, "index.drop", attrs...)
+	s.adminTable(console, table, action, attrs...)
 }
 
 func (s *session) refreshHot(console io.Writer, arg string) {
@@ -1293,4 +1302,13 @@ func promEscape(s string) string {
 	s = strings.ReplaceAll(s, `"`, `\"`)
 	s = strings.ReplaceAll(s, "\n", `\n`)
 	return s
+}
+
+// textIndexLabels renders each text index as the attributes it searches together: "Cmd+Args", "*".
+func textIndexLabels(idx [][]string) []string {
+	out := make([]string, 0, len(idx))
+	for _, l := range idx {
+		out = append(out, strings.Join(l, "+"))
+	}
+	return out
 }
