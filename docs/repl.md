@@ -95,8 +95,8 @@ DELETE FROM jobs WHERE JobStatus == 4;
   a `GROUP BY` key (`GROUP BY ProjectName ?: "UNKNOWN"`) and the first argument of
   `time_bucket` (`time_bucket(CompletionDate ?: EnteredCurrentStatus, '1d')`). A `GROUP BY`
   term or `time_bucket` repeated in `GROUP BY` must match the `SELECT` item's text exactly,
-  or name its alias. Outside a join an expression may not name `table.Attr`; read a nested
-  ad's attribute as `Ad["Attr"]`. Against a server too old to evaluate expressions, a
+  or name its alias. Outside a join an expression may not qualify an attribute with the
+  FROM table's name or alias; `Ad.Attr` over any other name is a nested ad's attribute. Against a server too old to evaluate expressions, a
   mutable table's query is reduced client-side over the projected rows, and an archive's is
   refused, naming the missing server feature.
 - **`PRIMARY KEY`**: `CREATE TABLE t PRIMARY KEY (a, b)` declares the attributes whose

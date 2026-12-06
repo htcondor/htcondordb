@@ -9,9 +9,9 @@ go 1.26.0
 toolchain go1.27.0
 
 require (
-	github.com/PelicanPlatform/classad v0.49.1-0.20261206003500-6e1314a57cc3
-	github.com/PelicanPlatform/classad/db v0.49.1-0.20261206003500-6e1314a57cc3
-	github.com/PelicanPlatform/classad/dbrpc v0.49.1-0.20261206003500-6e1314a57cc3
+	github.com/PelicanPlatform/classad v0.49.1-0.20261206012032-6e442fba1fec
+	github.com/PelicanPlatform/classad/db v0.49.1-0.20261206012032-6e442fba1fec
+	github.com/PelicanPlatform/classad/dbrpc v0.49.1-0.20261206012032-6e442fba1fec
 	github.com/htcondor/cedar v0.7.17
 	github.com/htcondor/golang-htcondor v0.26.1
 	github.com/twmb/franz-go v1.22.3
@@ -19,7 +19,7 @@ require (
 )
 
 require (
-	github.com/PelicanPlatform/classad/collections v0.49.1-0.20261206003500-6e1314a57cc3 // indirect
+	github.com/PelicanPlatform/classad/collections v0.49.1-0.20261206012032-6e442fba1fec // indirect
 	github.com/RoaringBitmap/roaring/v2 v2.29.0 // indirect
 	github.com/bbockelm/gosssd v0.0.4 // indirect
 	github.com/bits-and-blooms/bitset v1.24.4 // indirect
