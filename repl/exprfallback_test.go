@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	"github.com/htcondor/htcondordb/arrowtype"
@@ -205,6 +206,17 @@ func TestArrowExpressionAggregates(t *testing.T) {
 		}
 		if _, err := ArrowDecisions(st, table); (err != nil) != wantErr {
 			t.Errorf("%s: err=%v, want an error: %v", q, err, wantErr)
+		}
+	}
+}
+
+// TestVectorTierLine: the vectorized tier reports its provenance and the records it read.
+func TestVectorTierLine(t *testing.T) {
+	line := aggregateTierLine(collections.ScanStats{Tier: collections.TierVector, ExprBlocksVector: 7,
+		ExprBlocksRecord: 2, ExprRecordExceptions: 1, ExprRowRecords: 3, RecordsVisited: 40, RecordsReassembled: 5})
+	for _, want := range []string{"expressions vectorized", "7 vectorized, 2 record by record", "40 record(s) examined, 5 reassembled"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("tier line %q lacks %q", line, want)
 		}
 	}
 }
