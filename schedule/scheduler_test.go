@@ -38,6 +38,18 @@ type fixture struct {
 	gate   chan struct{}
 	active atomic.Bool
 	fail   error
+	// servers are the dbrpc servers a run reaches the catalog through. close shuts them down
+	// before the catalog: Server.Close waits for in-flight requests, and a server-side INSERT
+	// ... SELECT that outlived its run (Close and DROP do not wait for one over a mutable
+	// table) would otherwise commit into a store already closed.
+	servers []*dbrpc.Server
+}
+
+// server is a dbrpc server over the fixture's catalog that close shuts down before the catalog.
+func (f *fixture) server() *dbrpc.Server {
+	srv := dbrpc.NewServerCatalog(f.cat)
+	f.servers = append(f.servers, srv)
+	return srv
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -72,8 +84,7 @@ func (f *fixture) open() {
 	}
 	f.cat = cat
 	f.clock.Store(t0.Unix())
-	srv := dbrpc.NewServerCatalog(cat)
-	loop := LoopbackRunner(srv, dbrpc.ServeOptions{}) // WRITE level, as the daemon runs
+	loop := LoopbackRunner(f.server(), dbrpc.ServeOptions{}) // WRITE level, as the daemon runs
 	f.sched = New(Config{
 		Catalog: cat,
 		Owned:   func(table string) bool { return strings.EqualFold(table, "mirror") },
@@ -98,6 +109,10 @@ func (f *fixture) close() {
 		f.sched.Close()
 		f.sched = nil
 	}
+	for _, srv := range f.servers {
+		srv.Close()
+	}
+	f.servers = nil
 	if f.cat != nil {
 		_ = f.cat.Close()
 		f.cat = nil
