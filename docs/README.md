@@ -8,6 +8,9 @@ quickstart. These pages cover the details:
 - **[REPL reference](repl.md)** — the full SQL-like language: tables, indexes,
   `SELECT`/aggregates, `MATCH` matchmaking, formatting, diagnostics/index tuning,
   and bulk-loading ads.
+- **[Scheduled roll-ups](schedules.md)** — `CREATE SCHEDULE … EVERY '1h' AS
+  INSERT … SELECT`: the daemon keeps a summary table current, with a status
+  table and metrics saying how far it covers.
 - **[Configuration](configuration.md)** — every `HTCONDORDB_*` knob and address
   resolution.
 - **[Authorization & security](authorization.md)** — READ/WRITE/ADMINISTRATOR/DAEMON access

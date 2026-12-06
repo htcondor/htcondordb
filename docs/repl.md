@@ -132,6 +132,10 @@ DELETE FROM jobs WHERE JobStatus == 4;
   writing into the table being read is refused too. A computed column is accepted as a
   group key (a primary-key column included) and an aggregate may take an expression; the
   server evaluates both.
+
+  To have the daemon rerun one on an interval, see
+  [Scheduled roll-ups](schedules.md): `CREATE SCHEDULE <name> EVERY '1h' AS INSERT
+  INTO … SELECT …`, `DROP SCHEDULE <name>`, and `.schedules` to list them.
 - **`DISTINCT`** over explicit columns is `GROUP BY` those columns. Plain columns
   de-duplicate server-side (only the distinct values cross the wire), and so does a
   computed column, which the server evaluates as it does a computed `GROUP BY` key.
