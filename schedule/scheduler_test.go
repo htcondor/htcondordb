@@ -1047,8 +1047,8 @@ func TestRunSeesEveryArchiveRowAppendedBeforeStart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tgt, ok := f.cat.Table(c.target); !ok {
-				tgt, _ = f.cat.CreateTable(c.target)
+			if _, ok := f.cat.Table(c.target); !ok {
+				tgt, _ := f.cat.CreateTable(c.target)
 				_ = tgt.SetPrimaryKey([]string{"Owner"})
 			}
 			n := 0
@@ -1125,8 +1125,8 @@ func (f *fixture) crashDuringRun(name string, offset time.Duration) {
 	}
 	died := row // a decoded copy, not a view of the store
 	close(f.gate)
+	f.close() // waits for the run, so the gate is no longer read
 	f.gate = nil
-	f.close()
 	f.open()
 	tbl, _ = f.cat.Table(repl.ScheduleTable)
 	tx := tbl.Begin()
