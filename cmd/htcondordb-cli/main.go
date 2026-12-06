@@ -259,6 +259,8 @@ func run() error {
 	// every mutable table, so it gets a much longer deadline than a control request.
 	execCfg.Backup = backupControlClient(ctx, cfg, addr, "backup", 30*time.Minute)
 	execCfg.Verify = backupControlClient(ctx, cfg, addr, "verify", 10*time.Minute)
+	// CREATE SCHEDULE / DROP SCHEDULE reach the daemon over DBScheduleControl (ADMINISTRATOR).
+	execCfg.ScheduleControl = scheduleControlClient(ctx, cfg, addr)
 	exec := repl.NewExecutor(dbc, execCfg)
 	// Set before either path runs, so -dialect applies to a one-shot statement and is the
 	// starting dialect of an interactive session (where `.dialect` can still change it).
@@ -926,6 +928,54 @@ func backupControlClient(ctx context.Context, cfg *config.Config, addr string, a
 			return "", fmt.Errorf("%s", msg)
 		}
 		return renderBackupResponse(action, respAd), nil
+	}
+}
+
+// scheduleControlClient dials the daemon's DBScheduleControl command for CREATE SCHEDULE and
+// DROP SCHEDULE and returns the daemon's Note.
+func scheduleControlClient(ctx context.Context, cfg *config.Config, addr string) func(repl.ScheduleRequest) (string, error) {
+	return func(r repl.ScheduleRequest) (string, error) {
+		sec, err := htcondor.GetSecurityConfig(cfg, command.DBScheduleControl, "CLIENT")
+		if err != nil {
+			return "", err
+		}
+		sec.Command = command.DBScheduleControl
+		dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		cl, err := cedarclient.ConnectAndAuthenticate(dctx, addr, sec)
+		if err != nil {
+			return "", fmt.Errorf("connecting to %s: %w", addr, err)
+		}
+		defer func() { _ = cl.Close() }()
+		s := cl.GetStream()
+		req := classad.New()
+		req.InsertAttrString("Action", r.Action)
+		req.InsertAttrString("Name", r.Name)
+		if r.Action == "create" {
+			req.InsertAttrString("Every", r.EveryText)
+			req.InsertAttrString("Statement", r.Statement)
+			req.InsertAttrString("Dialect", r.Dialect)
+		}
+		out := message.NewMessageForStream(s)
+		if err := out.PutClassAd(dctx, req); err != nil {
+			return "", err
+		}
+		if err := out.FinishMessage(dctx); err != nil {
+			return "", err
+		}
+		respAd, err := message.NewMessageFromStream(s).GetClassAd(dctx)
+		if err != nil {
+			return "", err
+		}
+		if ok, _ := respAd.EvaluateAttrBool("Ok"); !ok {
+			msg, _ := respAd.EvaluateAttrString("Error")
+			if msg == "" {
+				msg = r.Action + " schedule failed"
+			}
+			return "", fmt.Errorf("%s", msg)
+		}
+		note, _ := respAd.EvaluateAttrString("Note")
+		return note, nil
 	}
 }
 

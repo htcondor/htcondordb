@@ -438,3 +438,41 @@ func TestOutstandingOrdersBySlowestNotBiggest(t *testing.T) {
 		t.Errorf("estimate_of = %q, want %q", got, want)
 	}
 }
+
+// TestSealMigrationProgressMovesTheBeat: a table's open-time seal migration rewrote segments for five
+// minutes while the beat held segments_remaining still and the rate on its seeded prior, because the
+// pass reported nothing. It now reports as its own phase over the whole table (Dir is the table's
+// directory, not a shard's), and the beat must count it down and learn its rate -- without counting it
+// for an open that never runs it.
+func TestSealMigrationProgressMovesTheBeat(t *testing.T) {
+	tm, dir := timerWithEntries(t, catalogEntry{kind: "table", name: "jobs", segs: 495})
+	table := filepath.Join(dir, "tables", "jobs")
+
+	tm.onOpenProgress(collections.OpenProgress{Dir: filepath.Join(table, "0"), Phase: collections.OpenLoadSidecars,
+		Done: 495, Total: 495, Elapsed: 5 * time.Second})
+	tm.tblMu.Lock()
+	_, before := tm.outstanding()
+	tm.tblMu.Unlock()
+	if before != 0 {
+		t.Errorf("remaining after the last pass, with no migration reported = %d, want 0 (the migration "+
+			"runs only on a store that needs it)", before)
+	}
+
+	for _, done := range []int{100, 300} {
+		tm.onOpenProgress(collections.OpenProgress{Dir: table, Phase: collections.OpenPhase("seal_migrate"),
+			Done: done, Total: 495, Elapsed: time.Duration(done) * 100 * time.Millisecond})
+		tm.tblMu.Lock()
+		open, remaining := tm.outstanding()
+		rate, measured := tm.rateFor("seal_migrate")
+		tm.tblMu.Unlock()
+		if want := 495 - done; remaining != want {
+			t.Errorf("remaining at %d/495 migrated = %d, want %d", done, remaining, want)
+		}
+		if len(open) != 1 || open[0].detail != fmt.Sprintf("seal_migrate %d/495", done) {
+			t.Errorf("outstanding = %+v, want table jobs at seal_migrate %d/495", open, done)
+		}
+		if !measured || math.Abs(rate-10) > 0.01 {
+			t.Errorf("seal_migrate rate = %v measured=%v, want 10 and true", rate, measured)
+		}
+	}
+}

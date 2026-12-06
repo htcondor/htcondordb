@@ -39,8 +39,9 @@ HTCONDORDB_LEADER  = <db1.example.org:9618?sock=htcondordb>
 #HTCONDORDB_CURSOR_FILE = /var/lib/condor/spool/htcondordb/.replica_cursor
 ```
 
-A follower serves reads from its own copy and refuses writes. Send writes to the
-leader:
+A follower serves reads from its own copy and refuses writes. It replicates
+every mutable table's rows, and each table's `PRIMARY KEY` declaration, which
+it re-reads from the leader every few seconds. Send writes to the leader:
 
 ```sh
 # read from the nearest follower
@@ -145,6 +146,9 @@ error.
 Raft state is kept under `<HTCONDORDB_DIR>/raft/`, so a restarted node rejoins
 with its committed log rather than bootstrapping again. Both modes need a
 persistent `HTCONDORDB_DIR`.
+
+[Scheduled roll-ups](schedules.md) run in `standalone` and on the leader in
+`leader-follower`. `consistent` mode refuses them.
 
 See [Configuration](configuration.md) for every knob and
 [Authorization](authorization.md) for the DAEMON-level replication surface.

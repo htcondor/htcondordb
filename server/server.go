@@ -36,6 +36,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	cedarserver "github.com/htcondor/cedar/server"
@@ -214,6 +215,10 @@ type Config struct {
 	//
 	// MAY BE CALLED CONCURRENTLY, like OnTableOpen: tables open in parallel.
 	OnSealMigration func(table string, segments int)
+	// OnSealMigrationResult, when set, is called for each table whose open ran a seal migration, with
+	// its full report: unlike OnSealMigration it also reports a pass that did not finish, which the
+	// next start resumes. MAY BE CALLED CONCURRENTLY, like OnSealMigration.
+	OnSealMigrationResult func(table string, r collections.MigrateSealedResult)
 	// EncryptedAttrs is the default set of attributes encrypted at rest, in addition to
 	// HTCondor private attributes (which are always encrypted when PoolKeys is set).
 	// Adjustable at runtime by a DAEMON via the encrypt.set meta-command.
@@ -318,13 +323,14 @@ func New(cfg Config) (*Service, error) {
 	}
 
 	cat, err := db.OpenCatalogConfig(db.CatalogConfig{
-		Dir:              cfg.Dir,
-		DeltaMax:         cfg.DeltaMax,
-		PoolKeys:         cfg.PoolKeys,
-		EncryptedAttrs:   cfg.EncryptedAttrs,
-		OnOpenStep:       cfg.OnTableOpen,
-		OnSealMigration:  cfg.OnSealMigration,
-		QueryParallelism: cfg.QueryParallelism,
+		Dir:                   cfg.Dir,
+		DeltaMax:              cfg.DeltaMax,
+		PoolKeys:              cfg.PoolKeys,
+		EncryptedAttrs:        cfg.EncryptedAttrs,
+		OnOpenStep:            cfg.OnTableOpen,
+		OnSealMigration:       cfg.OnSealMigration,
+		OnSealMigrationResult: cfg.OnSealMigrationResult,
+		QueryParallelism:      cfg.QueryParallelism,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("server: opening catalog: %w", err)
@@ -491,7 +497,7 @@ func (s *Service) handleSession(ctx context.Context, c *cedarserver.Conn) error 
 			"remote", c.RemoteAddr, "user", peerUser(c), "allow_level", allowed.String(),
 			"level", level.String(), "limits", c.AuthorizationLimits())
 	}
-	opts := s.ServeOptions(level, peerSession(c))
+	opts := s.ServeOptionsFor(level, PeerOf(c))
 	// Names the connection for diagnostics only: it is what a per-query log line and a
 	// slow-query exemplar report as the user who ran the expensive query. Authorization
 	// is already decided by level.
@@ -565,21 +571,27 @@ func (s *Service) queryLogHook(user, remote string) func(dbrpc.QueryLog) {
 	}
 }
 
-// ServeOptions builds the dbrpc options for one client connection: its access level, the
-// daemon-wide read-only override, and the per-table write gate. sessionID is the CEDAR session the
-// connection runs on; it only matters for a session granted to an out-of-process owner
-// (TableOwners.GrantSession).
+// ServeOptions is ServeOptionsFor a peer known only by its CEDAR session (no authenticated
+// identity, so it writes no identity-owned table).
+func (s *Service) ServeOptions(level Level, sessionID string) dbrpc.ServeOptions {
+	return s.ServeOptionsFor(level, Peer{SessionID: sessionID})
+}
+
+// ServeOptionsFor builds the dbrpc options for one client connection from peer: its access
+// level, the daemon-wide read-only override, and the per-table write gate
+// (TableOwners.WriteGate).
 //
 // The gate applies at every level, DAEMON included: a table an in-process writer owns (a schedd
-// mirror, a replica, an importer's archive) changes only through that writer. Operator actions on
-// such a table (truncate, rotate, retention) go through the owner instead, over DBSyncControl.
-func (s *Service) ServeOptions(level Level, sessionID string) dbrpc.ServeOptions {
+// mirror, a replica, an importer's archive) changes only through that writer, and a table owned
+// by identities (HTCONDORDB_TABLE_<NAME>_OWNER) only from a connection authenticated as one of
+// them. Operator actions on a table an in-process writer owns (truncate, rotate, retention) go
+// through the owner instead, over DBSyncControl.
+func (s *Service) ServeOptionsFor(level Level, peer Peer) dbrpc.ServeOptions {
 	opts := serveOptionsFor(level)
 	if s.forceReadOn {
 		opts.ReadOnly = true
 	}
-	owners := s.owners
-	opts.TableWritable = func(table string) bool { return owners.Writable(table, sessionID) }
+	opts.TableWritable = s.owners.WriteGate(peer)
 	return opts
 }
 

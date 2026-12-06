@@ -9,8 +9,8 @@ connection):
 
 - **READ** — read-only, and every returned ad has its private (secret)
   attributes stripped (claim ids, capabilities, transfer keys).
-- **WRITE** — read/write of ads in tables no in-process writer owns (see
-  below). Private attributes are still stripped: a submitter can add and update
+- **WRITE** — read/write of ads in tables that have no owner, or whose owner
+  is the session's identity (see below). Private attributes are still stripped: a submitter can add and update
   jobs without seeing other principals' secrets.
 - **ADMINISTRATOR** — WRITE plus operator maintenance: the administrative table
   actions other than `encrypt.set` and `backup.key` (index/hot/compact/rewrite/
@@ -55,17 +55,20 @@ A session the bounding set lowered logs it at Debug —
 allow_level=DAEMON level=READ limits=[READ]`. The Flight SQL endpoint applies
 the same rule to the SciToken it verifies.
 
-## Tables owned by an in-process writer
+## Owned tables
 
-Some tables are maintained by a writer inside the daemon, and are read-only to
-every client — DAEMON included:
+Some tables have an owner: a writer inside the daemon, or the identities a
+setting names. Every client other than the owner — DAEMON included — may only
+read them:
 
 | Owner | Tables | While |
 |-------|--------|-------|
 | schedd sync | `syncstatus` (the heartbeat); `jobs`, `users`, `jobsets`, `clusters`, `header`, `clusterprivate`, `logmeta` (job_queue.log); `job_metrics` (`HTCONDORDB_JOB_METRICS`); `history`; `epoch_history` | `HTCONDORDB_SYNC_SCHEDD` is on (`syncstatus`), and the source file is configured (the rest) |
 | federation hub | `federation_sources` and each table in `HTCONDORDB_FEDERATE_TABLES` (`jobs`, `history`, `syncstatus`, `epoch_history`) | `HTCONDORDB_FEDERATE_SCHEDD_CONSTRAINT` or `HTCONDORDB_FEDERATE_SPOKES` is set |
 | replication (cedar-sync) | each `HTCONDORDB_REPLICATE_<NAME>_TARGET` | the source is listed in `HTCONDORDB_REPLICATE_SOURCES` |
+| schedules | `schedules` (definitions and status of [scheduled roll-ups](schedules.md)) and `schedule_meta` | always (`schedules` only once the scheduler created or adopted it) |
 | history import | each managed `HTCONDORDB_HISTORY_IMPORT_<NAME>_TABLE` | the job is configured and the daemon runs the importer (not with `HTCONDORDB_MANAGE_HISTORY_IMPORT = false` or no `htcondordb-history-import` binary) |
+| identities | each table `<name>` with a non-empty `HTCONDORDB_TABLE_<NAME>_OWNER` | the setting is non-empty |
 
 Ownership follows configuration: it is re-evaluated on every reconfigure, and a
 table is an ordinary table again once its writer is disabled. Names match
@@ -76,7 +79,7 @@ reconfigure the writer already running keeps the table. A reconfigure that
 moves a table from one writer to another (a hub becoming schedd sync) works in
 one step: the taker is applied after the giver has let go.
 
-Clients may query and `WATCH` an owned table, but every write is refused with
+Other clients may query and `WATCH` an owned table, but every write is refused with
 `read-only table "<name>": … not permitted` (`dbrpc.ErrTableReadOnly`, a
 deterministic error — do not retry): ad writes and commits, `DELETE`,
 `CREATE`/`DROP` of that name, archive appends, convert-to-memory, restore, and
@@ -86,9 +89,39 @@ analyze) still work. The consistent-mode `DBControl` write path applies the same
 rule. The managed history importer writes its own tables over a session minted
 for it; nothing else can.
 
-Operators reach the data-removing actions through the owner, over
-`DBSyncControl`; the REPL does this on its own when the direct action is
-refused:
+### Tables owned by identities
+
+`HTCONDORDB_TABLE_<NAME>_OWNER` gives table `<name>` to the clients that
+authenticate as one of the identities it lists, such as an audit collector
+writing over `dbrpc`. `<NAME>` is the table name upper-cased
+(`HTCONDORDB_TABLE_AUDIT_SOURCES_OWNER` for `audit_sources`); the value is a
+comma- or space-separated list of fully qualified users:
+
+```
+HTCONDORDB_TABLE_AUDIT_OWNER = auditd@pool.example
+HTCONDORDB_TABLE_AUDIT_SOURCES_OWNER = auditd@pool.example
+```
+
+Entries match as the user entries of `ALLOW_WRITE` do: `*` globs, the domain
+case-insensitively, and an optional `/host` part. A session that did not
+authenticate matches no entry, `*` included.
+
+Such a table is owned even before it exists: an owner creates it, as a mutable
+table or an archive, and every other client is refused the name. An owner's
+session still needs the usual level for each request: WRITE for ad writes,
+`DELETE`, archive appends and `CREATE`/`DROP`; ADMINISTRATOR or DAEMON for
+convert-to-memory, restore and the data-removing admin actions. Every other
+session gets the refusals listed above, on `dbrpc` and on the consistent-mode
+`DBControl` path alike. `DBSyncControl` does not act for the identities:
+`truncate`, `rotate` and `retention.set` through it are refused, and `owner`
+names the identities. To take the table back, unset the setting and
+`condor_reconfig`.
+
+### Operator actions on an owned table
+
+Operators reach the data-removing actions on a table an in-process writer owns
+through that writer, over `DBSyncControl`; the REPL does this on its own when
+the direct action is refused:
 
 - `.truncate history` / `.truncate epoch_history` — schedd sync wipes the
   archive and re-reads the history file from the start, in one step.
@@ -116,6 +149,9 @@ refused:
 | `DBControl` | 74003 | WRITE | Consistent-mode control (leader discovery, peer registration, write-batch apply). |
 | `DBSyncControl` | 74004 | DAEMON | Sync control: `resync` a schedd-sync tailer or exporter; `truncate`/`rotate`/`retention.set` an owned table through its owner; `owner` (who owns a table); `retire` a federation hub's source. |
 | `DBSyncStatus` | 74005 | READ | Sync health ad. |
+| `DBUserFuncControl` | 74006 | DAEMON or ADMINISTRATOR | Register, replace, remove and list stored user functions. |
+| `DBBackupControl` | 74007 | DAEMON | Take a snapshot now; verify snapshots. |
+| `DBScheduleControl` | 74008 | ADMINISTRATOR | `CREATE SCHEDULE` / `DROP SCHEDULE` ([scheduled roll-ups](schedules.md)). |
 
 ## Getting WRITE
 

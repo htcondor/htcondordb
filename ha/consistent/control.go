@@ -67,6 +67,13 @@ func BuildApplyRequest(b *Batch) (*classad.ClassAd, error) {
 // never returns an error to the transport layer: failures are encoded in the
 // response (Result=false, ErrorString, or Redirect).
 func (c *Coordinator) HandleControl(req *classad.ClassAd) *classad.ClassAd {
+	return c.HandleControlAs(req, c.cfg.TableWritable)
+}
+
+// HandleControlAs is HandleControl for one client connection: tableWritable, in place of
+// CoordinatorConfig.TableWritable, decides which tables an "apply" batch from that client may
+// write (the connection's dbrpc ServeOptions.TableWritable). Nil admits every table.
+func (c *Coordinator) HandleControlAs(req *classad.ClassAd, tableWritable func(table string) bool) *classad.ClassAd {
 	resp := classad.New()
 	op := attrString(req, AttrControlOp)
 	switch op {
@@ -78,7 +85,7 @@ func (c *Coordinator) HandleControl(req *classad.ClassAd) *classad.ClassAd {
 	case OpRegister:
 		c.handleRegister(req, resp)
 	case OpApply:
-		c.handleApply(req, resp)
+		c.handleApply(req, resp, tableWritable)
 	default:
 		resp.InsertAttrBool(AttrResult, false)
 		resp.InsertAttrString(AttrErrorString, "unknown ControlOp: "+op)
@@ -106,7 +113,7 @@ func (c *Coordinator) handleRegister(req, resp *classad.ClassAd) {
 	resp.InsertAttrBool(AttrResult, true)
 }
 
-func (c *Coordinator) handleApply(req, resp *classad.ClassAd) {
+func (c *Coordinator) handleApply(req, resp *classad.ClassAd, tableWritable func(string) bool) {
 	batchStr := attrString(req, AttrBatch)
 	b, err := DecodeBatch([]byte(batchStr))
 	if err != nil {
@@ -114,10 +121,10 @@ func (c *Coordinator) handleApply(req, resp *classad.ClassAd) {
 		resp.InsertAttrString(AttrErrorString, err.Error())
 		return
 	}
-	if t, ok := c.firstReadOnlyTable(b); ok {
+	if t, ok := c.firstReadOnlyTable(b, tableWritable); ok {
 		resp.InsertAttrBool(AttrResult, false)
-		resp.InsertAttrString(AttrErrorString, fmt.Sprintf("read-only table %q: it is maintained by a writer inside the daemon "+
-			"(schedd sync, replication, or a managed history importer) and clients may not modify it; batch not applied", t))
+		resp.InsertAttrString(AttrErrorString, fmt.Sprintf("read-only table %q: it has an owner (a writer inside the daemon, "+
+			"or the identities HTCONDORDB_TABLE_<NAME>_OWNER names) and this client may not modify it; batch not applied", t))
 		return
 	}
 	err = c.Apply(b)
@@ -132,10 +139,9 @@ func (c *Coordinator) handleApply(req, resp *classad.ClassAd) {
 	resp.InsertAttrBool(AttrResult, true)
 }
 
-// firstReadOnlyTable returns the first table b writes that CoordinatorConfig.TableWritable
-// refuses.
-func (c *Coordinator) firstReadOnlyTable(b *Batch) (string, bool) {
-	if c.cfg.TableWritable == nil {
+// firstReadOnlyTable returns the first table b writes that tableWritable refuses.
+func (c *Coordinator) firstReadOnlyTable(b *Batch, tableWritable func(string) bool) (string, bool) {
+	if tableWritable == nil {
 		return "", false
 	}
 	for _, op := range b.Ops {
@@ -143,7 +149,7 @@ func (c *Coordinator) firstReadOnlyTable(b *Batch) (string, bool) {
 		if t == "" {
 			t = c.cfg.DefaultTable
 		}
-		if !c.cfg.TableWritable(t) {
+		if !tableWritable(t) {
 			return t, true
 		}
 	}
