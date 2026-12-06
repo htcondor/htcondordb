@@ -57,6 +57,10 @@ func checkInsertSelectShape(st, sel *Statement) error {
 		// about: the roll-up's own output would be part of its input, so what it computed
 		// would depend on how far it had got.
 		return fmt.Errorf("INSERT ... SELECT cannot read and write the same table (%s)", st.Table)
+	case len(sel.Joins) > 0:
+		// The opcode carries one source table and a constraint over it. Sending the first
+		// table alone would aggregate over it as though the JOIN were not there.
+		return fmt.Errorf("INSERT ... SELECT reads one table and does not support JOIN")
 	case len(sel.Items) == 0:
 		return fmt.Errorf("INSERT ... SELECT requires a column list")
 	case sel.Distinct:

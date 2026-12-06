@@ -44,6 +44,7 @@ func TestParseCreateScheduleRefusals(t *testing.T) {
 		{`CREATE SCHEDULE s EVERY '1h' AS INSERT INTO t SELECT a, b FROM u`, "needs GROUP BY or an aggregate"},
 		{`CREATE SCHEDULE s EVERY '1h' AS INSERT INTO t SELECT a, COUNT(*) FROM u GROUP BY a`, "not a usable attribute name"},
 		{`CREATE SCHEDULE s EVERY '1h' AS INSERT INTO t SELECT a, COUNT(*) AS n FROM u GROUP BY a ORDER BY a`, "ORDER BY"},
+		{`CREATE SCHEDULE s EVERY '1h' AS INSERT INTO t SELECT a, COUNT(*) AS n FROM u CROSS JOIN v GROUP BY a`, "does not support JOIN"},
 		{`CREATE SCHEDULE s EVERY '30s' AS INSERT INTO t SELECT a, COUNT(*) AS n FROM u GROUP BY a`, "shorter than the minimum"},
 		{`CREATE SCHEDULE s EVERY 'often' AS INSERT INTO t SELECT a, COUNT(*) AS n FROM u GROUP BY a`, "invalid interval"},
 		{`CREATE SCHEDULE s EVERY 3600 AS INSERT INTO t SELECT a, COUNT(*) AS n FROM u GROUP BY a`, "quoted interval"},

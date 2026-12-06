@@ -172,9 +172,6 @@ func ScheduledStatement(text string) (*Statement, []string, error) {
 		// definition would carry the answer of one moment rather than the question.
 		return nil, nil, fmt.Errorf("a scheduled INSERT ... SELECT cannot contain a subquery")
 	}
-	if len(sel.Joins) > 0 {
-		return nil, nil, fmt.Errorf("INSERT ... SELECT reads one table; a JOIN cannot be scheduled")
-	}
 	_, _, names, err := insertSelectColumns(st, sel)
 	if err != nil {
 		return nil, nil, err

@@ -140,8 +140,9 @@ DELETE FROM jobs WHERE JobStatus == 4;
   It serves the grouped shape only. A plain row copy (`INSERT INTO t2 SELECT a, b FROM
   t1`) is refused rather than served by grouping on every column, which would silently
   collapse duplicate rows. `DISTINCT`, `HAVING`, `QUALIFY`, `ORDER BY`, `LIMIT`,
-  `AS OF` and window functions are each refused with a message saying which it was;
-  writing into the table being read is refused too. A computed column is accepted as a
+  `AS OF`, window functions and `JOIN` are each refused with a message saying which it
+  was; writing into the table being read is refused too. The server reads one source
+  table, so a joined roll-up is not supported. A computed column is accepted as a
   group key (a primary-key column included) and an aggregate may take an expression; the
   server evaluates both.
 

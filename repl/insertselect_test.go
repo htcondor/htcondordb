@@ -134,6 +134,20 @@ func TestInsertSelectRefusals(t *testing.T) {
 		name: "duplicate target column",
 		sql:  "INSERT INTO s SELECT Owner, COUNT(*) AS Owner FROM history GROUP BY Owner",
 		want: "one attribute",
+	}, {
+		// The server-side opcode reads one table, so a JOIN would be dropped and the
+		// aggregate taken over the first table alone.
+		name: "join",
+		sql:  "INSERT INTO s SELECT h.Owner, COUNT(*) AS n FROM history h JOIN jobs j ON h.Owner == j.Owner GROUP BY h.Owner",
+		want: "JOIN",
+	}, {
+		name: "cross join",
+		sql:  "INSERT INTO s SELECT Owner, COUNT(*) AS n FROM history CROSS JOIN jobs GROUP BY Owner",
+		want: "JOIN",
+	}, {
+		name: "set operation",
+		sql:  "INSERT INTO s SELECT Owner, COUNT(*) AS n FROM history GROUP BY Owner UNION ALL SELECT Owner, COUNT(*) AS n FROM jobs GROUP BY Owner",
+		want: "UNION",
 	}}
 
 	e, cleanup := newCatalogExec(t)
