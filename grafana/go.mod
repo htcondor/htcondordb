@@ -3,8 +3,8 @@ module github.com/htcondor/htcondordb/grafana
 go 1.27.3
 
 require (
-	github.com/PelicanPlatform/classad v0.49.1-0.20261206003051-9baa3e60d970
-	github.com/PelicanPlatform/classad/dbrpc v0.49.1-0.20261206003051-9baa3e60d970
+	github.com/PelicanPlatform/classad v0.49.1-0.20261206011652-c95f4355344e
+	github.com/PelicanPlatform/classad/dbrpc v0.49.1-0.20261206011652-c95f4355344e
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/grafana/grafana-plugin-sdk-go v0.303.0
 	github.com/htcondor/cedar v0.7.17
@@ -14,8 +14,8 @@ require (
 
 require (
 	github.com/BurntSushi/toml v1.6.0 // indirect
-	github.com/PelicanPlatform/classad/collections v0.49.1-0.20261206003051-9baa3e60d970 // indirect
-	github.com/PelicanPlatform/classad/db v0.49.1-0.20261206003051-9baa3e60d970 // indirect
+	github.com/PelicanPlatform/classad/collections v0.49.1-0.20261206011652-c95f4355344e // indirect
+	github.com/PelicanPlatform/classad/db v0.49.1-0.20261206011652-c95f4355344e // indirect
 	github.com/RoaringBitmap/roaring/v2 v2.29.0 // indirect
 	github.com/bbockelm/gosssd v0.0.4 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
