@@ -251,7 +251,8 @@ command, which requires ADMINISTRATOR. DAEMON alone is not enough. Reading the
 ## HA notes
 
 In `leader-follower` mode the `schedules` table and the roll-up's writes
-replicate to followers like any other table.
+replicate to followers like any other table, and so do the targets' `PRIMARY
+KEY` declarations. A promoted follower runs the schedules as the leader did.
 
 `consistent` mode does not support schedules: `CREATE SCHEDULE` is refused, and
 nothing runs. A server-side `INSERT … SELECT` and the `schedules` table are
