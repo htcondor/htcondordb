@@ -64,6 +64,7 @@ every client — DAEMON included:
 |-------|--------|-------|
 | schedd sync | `syncstatus` (the heartbeat); `jobs`, `users`, `jobsets`, `clusters`, `header`, `clusterprivate`, `logmeta` (job_queue.log); `job_metrics` (`HTCONDORDB_JOB_METRICS`); `history`; `epoch_history` | `HTCONDORDB_SYNC_SCHEDD` is on (`syncstatus`), and the source file is configured (the rest) |
 | federation hub | `federation_sources` and each table in `HTCONDORDB_FEDERATE_TABLES` (`jobs`, `history`, `syncstatus`, `epoch_history`) | `HTCONDORDB_FEDERATE_SCHEDD_CONSTRAINT` or `HTCONDORDB_FEDERATE_SPOKES` is set |
+| audit collector | `audit`, `audit_sources` | `HTCONDORDB_AUDIT_COLLECT` is on |
 | replication (cedar-sync) | each `HTCONDORDB_REPLICATE_<NAME>_TARGET` | the source is listed in `HTCONDORDB_REPLICATE_SOURCES` |
 | schedules | `schedules` (definitions and status of [scheduled roll-ups](schedules.md)) and `schedule_meta` | always (`schedules` only once the scheduler created or adopted it) |
 | history import | each managed `HTCONDORDB_HISTORY_IMPORT_<NAME>_TABLE` | the job is configured and the daemon runs the importer (not with `HTCONDORDB_MANAGE_HISTORY_IMPORT = false` or no `htcondordb-history-import` binary) |
@@ -103,6 +104,7 @@ refused:
   `condor_reconfig` first (and delete its cursor file to fill the table again).
 - `.truncate` of a hub table is refused for the same reason. To remove one
   access point's rows use `.retire <schedd>`.
+- `.truncate audit` is refused: audit rows age out with retention.
 - `.rotate` and `.retention` work on any owned archive. For a schedd-sync
   archive the configured size cap (`HTCONDORDB_*_MAX_BYTES`) is re-applied when
   the daemon restarts or a reconfigure changes it.

@@ -20,6 +20,8 @@ quickstart. These pages cover the details:
   SQL it accepts, and why `WHERE` is ANSI here rather than ClassAd.
 - **[Federation hub](federation.md)** — fan many access points' mirrors into one
   catalog: discovery, sticky membership, per-AP freshness.
+- **[Audit journals](audit.md)** — collect daemons' audit journals over
+  `AUDIT_READ`: the tables, the chain checks, lag and retention.
 - **[High availability](ha.md)** — `standalone`, `leader-follower`, and raft-based
   `consistent` modes.
 - **[Backup and restore](backup-restore.md)** — what snapshots do and do not

@@ -141,6 +141,7 @@ what a function cannot reach — are in
 - [User functions](docs/user-functions.md) — add your own functions and aggregates, as a ClassAd Script file or a sandboxed WebAssembly module.
 - [Authorization & security](docs/authorization.md) — access levels and getting WRITE.
 - [Federation hub](docs/federation.md) — many access points' mirrors in one catalog.
+- [Audit journals](docs/audit.md) — collect daemons' audit trails into an owned table.
 - [High availability](docs/ha.md) — leader-follower and raft-consistent modes.
 - [Design notes](docs/README.md#design-notes) — time-series / continuous-aggregate sketches.
 

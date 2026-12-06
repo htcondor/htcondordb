@@ -139,6 +139,18 @@ there.
 | `HTCONDORDB_FEDERATE_DISCOVER_INTERVAL` | `60` | Seconds between a hub's collector discovery passes. |
 | `HTCONDORDB_FEDERATE_STATE_INTERVAL` | `5` | Seconds between a hub's source-state refreshes (`federation_sources`, ad summary, metrics). |
 | `HTCONDORDB_FEDERATE_TOKEN_FILE` | — | The only IDTOKEN a hub offers its spokes; unset, it uses `SEC_TOKEN_DIRECTORY` like every other connection. |
+| `HTCONDORDB_AUDIT_COLLECT` | `false` | [Collect daemons' audit journals](audit.md) over `AUDIT_READ` into the owned `audit` and `audit_sources` tables. Needs a persistent database. The source must grant this daemon DAEMON. |
+| `HTCONDORDB_AUDIT_SOURCES_CONSTRAINT` | `AuditStreamId =!= undefined` | Daemon ads (any type, from `COLLECTOR_HOST`) whose journals are collected; always ANDed with the default. `false` turns discovery off (static sources only), as does an unset `COLLECTOR_HOST` with this knob unset. |
+| `HTCONDORDB_AUDIT_SOURCES` | — | Static audit sources, by name; each needs `HTCONDORDB_AUDIT_SOURCE_<NAME>_ADDRESS`. Static sources skip host validation. |
+| `HTCONDORDB_AUDIT_SOURCE_<NAME>_ADDRESS` | — | A static source's command address. |
+| `HTCONDORDB_AUDIT_SOURCE_<NAME>_HOST` | the address's host | The `Host` written into the source's rows. |
+| `HTCONDORDB_AUDIT_SOURCE_<NAME>_SUBSYS` | — | The `Subsys` written into the source's rows; unset, rows carry none. |
+| `HTCONDORDB_AUDIT_SOURCE_<NAME>_DAEMON_NAME` | `<NAME>` | The `DaemonName` written into the source's rows. |
+| `HTCONDORDB_AUDIT_DISCOVER_INTERVAL` | `60` | Seconds between audit-source discovery passes. |
+| `HTCONDORDB_AUDIT_STATE_INTERVAL` | `5` | Seconds between rewrites of `audit_sources` and the audit gauges. |
+| `HTCONDORDB_AUDIT_TOKEN_FILE` | — | The only IDTOKEN offered to audit sources; unset, `SEC_TOKEN_DIRECTORY` as for every other connection. |
+| `HTCONDORDB_AUDIT_MAX_BYTES` | `$(HTCONDORDB_ARCHIVE_MAX_BYTES)` | Size cap for the `audit` archive, evicting by `IngestTime` (`0` uncaps it). Accepts a unit suffix. |
+| `HTCONDORDB_AUDIT_MAX_AGE` | — | Age cap for the `audit` archive, measured against `IngestTime`. Seconds or a suffix (`400d`). |
 | `HTCONDORDB_ARCHIVE_ROTATE_INTERVAL` | `3600` | Archive-table retention sweep interval (seconds; `0` disables). |
 | `HTCONDORDB_ARCHIVE_INDEX_MIN_DEMAND` | `100` | Query count at which the maintenance pass adds an index to an archive table on its own. Demand decays with a 7-day half-life, so the default asks for a sustained read pattern rather than one afternoon of ad-hoc queries. An auto-added archive index is never auto-dropped. A negative value turns archive index auto-tune off. |
 | `HTCONDORDB_ARCHIVE_CATEGORICAL_ATTRS` | — | Categorical (string-equality) indexes on the `history` and `epoch_history` archives **in addition to** each table's built-in set (see [Schedd sync](schedd-sync.md#built-in-indexes)). Name grouping dimensions such as `AccountingGroup` or `ProjectName`: an unindexed `GROUP BY` is a full scan. Naming an attribute here that the built-in set indexes as a value index makes it categorical. Applied to an existing archive on the next start or `condor_reconfig`, backfilled in the background. Add-only. |
