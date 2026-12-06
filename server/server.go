@@ -32,6 +32,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	cedarserver "github.com/htcondor/cedar/server"
@@ -203,6 +204,10 @@ type Config struct {
 	//
 	// MAY BE CALLED CONCURRENTLY, like OnTableOpen: tables open in parallel.
 	OnSealMigration func(table string, segments int)
+	// OnSealMigrationResult, when set, is called for each table whose open ran a seal migration, with
+	// its full report: unlike OnSealMigration it also reports a pass that did not finish, which the
+	// next start resumes. MAY BE CALLED CONCURRENTLY, like OnSealMigration.
+	OnSealMigrationResult func(table string, r collections.MigrateSealedResult)
 	// EncryptedAttrs is the default set of attributes encrypted at rest, in addition to
 	// HTCondor private attributes (which are always encrypted when PoolKeys is set).
 	// Adjustable at runtime by a DAEMON via the encrypt.set meta-command.
@@ -307,13 +312,14 @@ func New(cfg Config) (*Service, error) {
 	}
 
 	cat, err := db.OpenCatalogConfig(db.CatalogConfig{
-		Dir:              cfg.Dir,
-		DeltaMax:         cfg.DeltaMax,
-		PoolKeys:         cfg.PoolKeys,
-		EncryptedAttrs:   cfg.EncryptedAttrs,
-		OnOpenStep:       cfg.OnTableOpen,
-		OnSealMigration:  cfg.OnSealMigration,
-		QueryParallelism: cfg.QueryParallelism,
+		Dir:                   cfg.Dir,
+		DeltaMax:              cfg.DeltaMax,
+		PoolKeys:              cfg.PoolKeys,
+		EncryptedAttrs:        cfg.EncryptedAttrs,
+		OnOpenStep:            cfg.OnTableOpen,
+		OnSealMigration:       cfg.OnSealMigration,
+		OnSealMigrationResult: cfg.OnSealMigrationResult,
+		QueryParallelism:      cfg.QueryParallelism,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("server: opening catalog: %w", err)

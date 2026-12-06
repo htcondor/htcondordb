@@ -28,6 +28,7 @@ import (
 	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
+	"github.com/dustin/go-humanize"
 	"github.com/htcondor/cedar/addresses"
 	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
@@ -36,7 +37,6 @@ import (
 	"github.com/htcondor/golang-htcondor/config"
 	"github.com/htcondor/golang-htcondor/daemon"
 	"github.com/htcondor/golang-htcondor/logging"
-	"github.com/dustin/go-humanize"
 
 	"github.com/htcondor/htcondordb/command"
 	"github.com/htcondor/htcondordb/dbad"
@@ -320,9 +320,9 @@ func run() error {
 	defer stopTracing()
 
 	svc, err := server.New(server.Config{
-		OnPhase:         boot.record,
-		OnTableOpen:     boot.recordTableOpen,
-		OnSealMigration: boot.recordSealMigration,
+		OnPhase:               boot.record,
+		OnTableOpen:           boot.recordTableOpen,
+		OnSealMigrationResult: boot.recordSealMigration,
 		// The close timer does not exist yet -- it starts when the close does, which is after
 		// Serve returns. The hooks read it through the pointer so Close can report into a timer
 		// created long after the service was built.
