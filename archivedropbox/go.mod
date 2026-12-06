@@ -12,8 +12,8 @@ require (
 	github.com/PelicanPlatform/classad v0.50.0
 	github.com/PelicanPlatform/classad/db v0.50.0
 	github.com/PelicanPlatform/classad/dbrpc v0.50.0
-	github.com/htcondor/cedar v0.7.17
-	github.com/htcondor/golang-htcondor v0.26.1
+	github.com/htcondor/cedar v0.7.19
+	github.com/htcondor/golang-htcondor v0.27.0
 	github.com/htcondor/htcondordb v0.0.0
 )
 
