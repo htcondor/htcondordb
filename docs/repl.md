@@ -144,7 +144,8 @@ DELETE FROM jobs WHERE JobStatus == 4;
   was; writing into the table being read is refused too. The server reads one source
   table, so a joined roll-up is not supported. A computed column is accepted as a
   group key (a primary-key column included) and an aggregate may take an expression; the
-  server evaluates both.
+  server evaluates both. A subquery in the `WHERE` is answered before the roll-up is sent,
+  as it is for a `SELECT`.
 
   To have the daemon rerun one on an interval, see
   [Scheduled roll-ups](schedules.md): `CREATE SCHEDULE <name> EVERY '1h' AS INSERT

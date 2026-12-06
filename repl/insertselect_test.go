@@ -385,3 +385,39 @@ func TestAlterTableUnknownTable(t *testing.T) {
 		t.Fatal("ALTER on a missing table succeeded, want a refusal")
 	}
 }
+
+// A subquery in the WHERE of an INSERT ... SELECT filters the rows rolled up, as it would for
+// the SELECT alone: membership, its negation, and a comparison with a scalar subquery.
+func TestInsertSelectWhereSubquery(t *testing.T) {
+	cases := []struct {
+		name  string
+		where string
+		want  map[string]int64 // Owner -> n
+	}{
+		{"in", "Owner IN (SELECT Owner FROM jobs)", map[string]int64{"bob": 1}},
+		{"not in", "Owner NOT IN (SELECT Owner FROM jobs)", map[string]int64{"alice": 3}},
+		{"scalar", "RequestCpus >= (SELECT MAX(Cpus) FROM jobs)", map[string]int64{"alice": 2, "bob": 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, cleanup := newCatalogExec(t)
+			defer cleanup()
+			seedHistory(t, e)
+			mustExec(t, e, "CREATE TABLE jobs")
+			mustExec(t, e, "INSERT INTO jobs (Key, Owner, Cpus) VALUES ('9.0', 'bob', 2)")
+			mustExec(t, e, "CREATE TABLE s PRIMARY KEY (Owner)")
+			mustExec(t, e, "INSERT INTO s SELECT Owner, COUNT(*) AS n FROM history WHERE "+tc.where+" GROUP BY Owner")
+			got := map[string]int64{}
+			for _, row := range mustExec(t, e, "SELECT Owner, n FROM s").Rows {
+				var n int64
+				if _, err := fmt.Sscan(row[1], &n); err != nil {
+					t.Fatalf("row %v: %v", row, err)
+				}
+				got[strings.Trim(row[0], `"`)] = n
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Fatalf("rolled up %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
