@@ -392,16 +392,20 @@ func run() error {
 	// directory, outside the catalog (see schedule.TrustStore).
 	scheduleTrust := schedule.NewTrustStore(dbDir)
 	ha.scheduleTrust = scheduleTrust
-	if restoreFile := getStr(cfg, "HTCONDORDB_RESTORE_FILE"); restoreFile != "" {
+	// A restore that the daemon did not live through leaves the schedule_meta record set aside;
+	// put it back before anything reads it.
+	if rerr := scheduleTrust.RecoverSetAside(svc.Catalog()); rerr != nil {
+		return rerr
+	}
+	if restoreFile := getStr(cfg, "HTCONDORDB_RESTORE_FILE"); restoreFile != "" && fileExists(restoreFile) {
 		// The schedule_meta record is set aside first, so a record present after the restore is
 		// the snapshot's: the administrator chose it, so its schedules are this daemon's. Without
 		// one in the snapshot the record set aside is put back.
-		held, herr := schedule.TakeMetaForRestore(svc.Catalog())
-		if herr != nil {
+		if herr := scheduleTrust.SetAsideForRestore(svc.Catalog()); herr != nil {
 			return herr
 		}
 		restored, rerr := svc.RestoreOnStartup(restoreFile)
-		if verr := schedule.VouchRestored(svc.Catalog(), scheduleTrust, held); verr != nil {
+		if verr := scheduleTrust.FinishRestore(svc.Catalog()); verr != nil {
 			log.Warn(logging.DestinationGeneral, "restored schedules are not adopted", "err", verr.Error())
 		}
 		if rerr != nil {

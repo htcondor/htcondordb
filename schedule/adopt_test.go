@@ -91,7 +91,7 @@ func TestHeldRowsCanBeDroppedWithoutRunning(t *testing.T) {
 	f.putV034Schedule()
 	f.putForeignRow("unwanted", map[string]any{AttrFormat: 1, AttrName: "unwanted", AttrEvery: 3600,
 		AttrStatement: `INSERT INTO daily SELECT Day, Owner, COUNT(*) AS Jobs FROM jobs GROUP BY Day, Owner`,
-		AttrTarget: "daily", AttrSource: "jobs", AttrDialect: "classad"})
+		AttrTarget:    "daily", AttrSource: "jobs", AttrDialect: "classad"})
 	if _, err := f.sched.Drop("unwanted"); err != nil {
 		t.Fatalf("DROP SCHEDULE on the held table: %v", err)
 	}
@@ -237,14 +237,13 @@ func TestVouchRestoredIgnoresRecordNotInSnapshot(t *testing.T) {
 	if err := other.Snapshot(&buf); err != nil {
 		t.Fatal(err)
 	}
-	held, err := TakeMetaForRestore(f.cat)
-	if err != nil {
+	if err := f.sched.cfg.Trust.SetAsideForRestore(f.cat); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.cat.Restore(&buf); err != nil {
 		t.Fatal(err)
 	}
-	if err := VouchRestored(f.cat, f.sched.cfg.Trust, held); err != nil {
+	if err := f.sched.cfg.Trust.FinishRestore(f.cat); err != nil {
 		t.Fatal(err)
 	}
 	if reason := f.sched.Adoptable(); reason == "" {
@@ -275,17 +274,55 @@ func TestRestoringOwnSnapshotHealsTrustFile(t *testing.T) {
 	if class, _ := f.sched.AdoptionState(); class != NotAdoptedTrustFile {
 		t.Fatalf("with the trust file gone: class %q", class)
 	}
-	held, err := TakeMetaForRestore(f.cat)
-	if err != nil {
+	if err := f.sched.cfg.Trust.SetAsideForRestore(f.cat); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.cat.Restore(&buf); err != nil {
 		t.Fatal(err)
 	}
-	if err := VouchRestored(f.cat, f.sched.cfg.Trust, held); err != nil {
+	if err := f.sched.cfg.Trust.FinishRestore(f.cat); err != nil {
 		t.Fatal(err)
 	}
 	if reason := f.sched.Adoptable(); reason != "" {
 		t.Fatalf("after restoring the daemon's own snapshot: %s", reason)
+	}
+}
+
+// A daemon that stops during a restore puts the set-aside schedule_meta record back at its next
+// start: its own table stays its own, not foreign.
+func TestRestoreInterruptedPutsRecordBack(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.mustCreate("daily_rollup", "1h", rollup)
+	if err := f.sched.cfg.Trust.SetAsideForRestore(f.cat); err != nil {
+		t.Fatal(err)
+	}
+	f.close() // the daemon stops before the restore finishes
+	f.open()
+	if err := f.sched.cfg.Trust.RecoverSetAside(f.cat); err != nil {
+		t.Fatal(err)
+	}
+	if class, reason := f.sched.AdoptionState(); class != "" {
+		t.Fatalf("after the interrupted restore: %s: %s", class, reason)
+	}
+	if _, err := os.Stat(filepath.Join(f.stateDir, heldFile)); !os.IsNotExist(err) {
+		t.Fatalf("the set-aside copy was left behind: %v", err)
+	}
+}
+
+// DROP SCHEDULE on a held table removes every row of that name.
+func TestDropHeldRemovesEveryRowOfTheName(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.putTokenlessMeta()
+	for _, key := range []string{"a", "b"} {
+		f.putForeignRow(key, map[string]any{AttrFormat: 1, AttrName: "twin", AttrEvery: 3600,
+			AttrStatement: rollup, AttrTarget: "daily", AttrSource: "jobs", AttrDialect: "classad"})
+	}
+	if _, err := f.sched.Drop("twin"); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.rowCount(repl.ScheduleTable); n != 0 {
+		t.Fatalf("%d rows named twin left", n)
 	}
 }

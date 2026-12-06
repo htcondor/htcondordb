@@ -43,6 +43,8 @@ type TrustStore struct {
 	// problem is why the file could not supply a token: missing, unreadable, or not a token.
 	// Empty when it did, or when there is no file.
 	problem string
+	// held is the MetaTable record set aside for a restore (SetAsideForRestore), as text.
+	held string
 }
 
 // NewTrustStore returns a store keeping its token in dir, or in memory when dir is "".
@@ -179,54 +181,126 @@ func (t *TrustStore) ObserveReplicated(table, key string, a *classad.ClassAd) er
 	return t.Set(tok)
 }
 
-// TakeMetaForRestore removes the MetaTable record before a restore and returns it (nil when there
-// is none), so that a record present afterwards can only have come from the snapshot. Hand what it
-// returns to VouchRestored after the restore, whether or not the restore happened.
-func TakeMetaForRestore(cat *db.Catalog) (*classad.ClassAd, error) {
+// heldFile is where SetAsideForRestore keeps the MetaTable record during a restore.
+const heldFile = "schedule_meta.restore-held"
+
+// SetAsideForRestore removes the MetaTable record before a restore at start-up, so that a record
+// present afterwards can only have come from the snapshot. The record is first written durably
+// next to the trust file (kept in memory when the store has no directory), so a daemon that
+// stops during the restore puts it back at its next start (RecoverSetAside). Call FinishRestore
+// after the restore, whether or not it succeeded.
+func (t *TrustStore) SetAsideForRestore(cat *db.Catalog) error {
 	meta, ok := cat.Table(MetaTable)
 	if !ok {
-		return nil, nil
+		return nil
 	}
 	a, ok := meta.LookupClassAd(metaKey)
 	if !ok {
-		return nil, nil
+		return nil
 	}
-	held, err := classad.Parse(a.String()) // a copy: the lookup's ad is not to be kept
-	if err != nil {
-		return nil, fmt.Errorf("setting the %s record aside for the restore: %w", MetaTable, err)
+	text := a.String()
+	if _, err := classad.Parse(text); err != nil {
+		return fmt.Errorf("setting the %s record aside for the restore: %w", MetaTable, err)
 	}
+	if t.path != "" {
+		if err := writeDurably(t.heldPath(), []byte(text)); err != nil {
+			return err
+		}
+	}
+	t.mu.Lock()
+	t.held = text
+	t.mu.Unlock()
 	tx := meta.Begin()
 	tx.DestroyClassAd(metaKey)
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("setting the %s record aside for the restore: %w", MetaTable, err)
+		return fmt.Errorf("setting the %s record aside for the restore: %w", MetaTable, err)
 	}
-	return held, nil
+	return nil
 }
 
-// VouchRestored finishes a restore at start-up. A MetaTable record present now came from the
-// snapshot the administrator chose, so the daemon trusts it, giving one written before tokens
-// existed a token. Otherwise the record TakeMetaForRestore set aside (held) is put back as it
-// was, trusted or not.
-func VouchRestored(cat *db.Catalog, t *TrustStore, held *classad.ClassAd) error {
+// FinishRestore completes a restore at start-up. A MetaTable record present now came from the
+// snapshot the administrator chose, so the daemon trusts it (a record from before tokens existed
+// is given one). Otherwise the record SetAsideForRestore kept is put back as it was.
+func (t *TrustStore) FinishRestore(cat *db.Catalog) error {
 	if meta, ok := cat.Table(MetaTable); ok {
 		if a, ok := meta.LookupClassAd(metaKey); ok {
+			var err error
 			if tok, _ := a.EvaluateAttrString(AttrToken); validToken(tok) {
-				return t.Set(tok)
+				err = t.Set(tok)
+			} else {
+				err = stampMeta(meta, t, time.Now())
 			}
-			return stampMeta(meta, t, time.Now())
+			if err != nil {
+				return err
+			}
+			return t.dropHeld()
 		}
 	}
-	if held == nil {
+	return t.putBackHeld(cat)
+}
+
+// RecoverSetAside puts back a MetaTable record SetAsideForRestore kept, when the daemon stopped
+// before FinishRestore. A record present now is left as it is: it came from the snapshot, and
+// with the restore unconfirmed it is not vouched for (ADOPT SCHEDULES takes the table). Call it at
+// start-up before anything reads MetaTable.
+func (t *TrustStore) RecoverSetAside(cat *db.Catalog) error {
+	if t.path == "" {
 		return nil
+	}
+	b, err := os.ReadFile(t.heldPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", t.heldPath(), err)
+	}
+	t.mu.Lock()
+	t.held = string(b)
+	t.mu.Unlock()
+	if meta, ok := cat.Table(MetaTable); ok {
+		if _, ok := meta.LookupClassAd(metaKey); ok {
+			return t.dropHeld()
+		}
+	}
+	return t.putBackHeld(cat)
+}
+
+func (t *TrustStore) heldPath() string { return filepath.Join(filepath.Dir(t.path), heldFile) }
+
+// putBackHeld writes the kept record back into MetaTable and forgets it.
+func (t *TrustStore) putBackHeld(cat *db.Catalog) error {
+	t.mu.Lock()
+	text := t.held
+	t.mu.Unlock()
+	if text == "" {
+		return nil
+	}
+	a, err := classad.Parse(text)
+	if err != nil {
+		return fmt.Errorf("putting the %s record back after the restore: %w", MetaTable, err)
 	}
 	meta, err := cat.CreateTable(MetaTable)
 	if err != nil {
 		return err
 	}
 	tx := meta.Begin()
-	tx.NewClassAd(metaKey, held)
+	tx.NewClassAd(metaKey, a)
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("putting the %s record back after the restore: %w", MetaTable, err)
+	}
+	return t.dropHeld()
+}
+
+// dropHeld forgets the kept record, file included.
+func (t *TrustStore) dropHeld() error {
+	t.mu.Lock()
+	t.held = ""
+	t.mu.Unlock()
+	if t.path == "" {
+		return nil
+	}
+	if err := os.Remove(t.heldPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return nil
 }

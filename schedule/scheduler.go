@@ -463,13 +463,14 @@ func (s *Scheduler) Drop(name string) (string, error) {
 
 // dropHeldLocked removes a row from a schedules table that is held (recorded in MetaTable, not
 // trusted) without adopting the table, so an administrator can discard rows before ADOPT
-// SCHEDULES, or instead of it. The row is matched by name, as DROP SCHEDULE matches.
+// SCHEDULES, or instead of it. Rows are matched by name, as DROP SCHEDULE matches; a table the
+// scheduler did not keep may hold several rows of one name, and all of them are removed.
 func (s *Scheduler) dropHeldLocked(name string) (string, error) {
 	tbl, ok := s.cfg.Catalog.Table(repl.ScheduleTable)
 	if !ok {
 		return "", fmt.Errorf("no such schedule: %s", name)
 	}
-	key := ""
+	var keys []string
 	for _, k := range tbl.Keys() {
 		if db.IsSystemKey(k) {
 			continue
@@ -483,21 +484,26 @@ func (s *Scheduler) dropHeldLocked(name string) (string, error) {
 			n = k
 		}
 		if equalFold(n, name) {
-			key = k
-			break
+			keys = append(keys, k)
 		}
 	}
-	if key == "" {
+	if len(keys) == 0 {
 		return "", fmt.Errorf("no such schedule: %s", name)
 	}
 	tx := tbl.Begin()
-	tx.DestroyClassAd(key)
+	for _, k := range keys {
+		tx.DestroyClassAd(k)
+	}
 	if err := tx.Commit(); err != nil {
 		return "", fmt.Errorf("removing schedule %s: %w", name, err)
 	}
-	s.log.Info("schedule dropped from the held schedules table", "name", name)
-	return fmt.Sprintf("DROP SCHEDULE %s (removed from the %s table, which is still not adopted; "+
-		"it never ran here)", name, repl.ScheduleTable), nil
+	s.log.Info("schedule dropped from the held schedules table", "name", name, "rows", len(keys))
+	rows := "its row"
+	if len(keys) > 1 {
+		rows = fmt.Sprintf("its %d rows", len(keys))
+	}
+	return fmt.Sprintf("DROP SCHEDULE %s (%s removed from the %s table, which is still not adopted; "+
+		"it never ran here)", name, rows, repl.ScheduleTable), nil
 }
 
 // Tick starts every schedule due at now.

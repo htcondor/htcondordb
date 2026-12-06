@@ -157,7 +157,10 @@ follower receives the record from its leader (a follower re-reads
 `schedule_meta` from the leader each time it connects, replacing its copy in
 place), when `HTCONDORDB_RESTORE_FILE` restores a snapshot that holds a
 `schedule_meta` record at start-up (restoring the daemon's own snapshot also
-heals a lost trust file), and on `ADOPT SCHEDULES`.
+heals a lost trust file), and on `ADOPT SCHEDULES`. During a restore the
+existing record is kept in `schedule_meta.restore-held`, next to the trust
+file; if the daemon stops before the restore finishes, the next start puts it
+back.
 
 When the existing `schedules` table holds rows and is not the scheduler's, none
 of its rows run, `CREATE` and `DROP SCHEDULE` say why, and
@@ -175,7 +178,8 @@ of its rows run, `CREATE` and `DROP SCHEDULE` say why, and
 
 In the last three cases the daemon keeps the table claimed, so no session can
 change its rows. Read them (`SELECT * FROM schedules`). `DROP SCHEDULE <name>`
-removes a row without adopting the table, so a row you do not want never runs.
+removes a row (every row of that name) without adopting the table, so a row you
+do not want never runs.
 `ADOPT SCHEDULES` takes the table as it stands, definitions and status, with no
 restart; nothing runs at that moment, and each adopted schedule's next run is
 one interval later. Both require ADMINISTRATOR, like `CREATE SCHEDULE`, and

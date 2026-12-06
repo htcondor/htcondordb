@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
@@ -202,4 +203,10 @@ func scheduleMetrics(sched *schedule.Scheduler) func() metrics.ScheduleStats {
 		}
 		return out
 	}
+}
+
+// fileExists reports whether path names an existing file.
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
