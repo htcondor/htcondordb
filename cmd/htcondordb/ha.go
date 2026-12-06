@@ -23,6 +23,7 @@ import (
 	"github.com/htcondor/htcondordb/dbpeer"
 	"github.com/htcondor/htcondordb/ha/consistent"
 	"github.com/htcondor/htcondordb/ha/leaderfollower"
+	"github.com/htcondor/htcondordb/schedule"
 	"github.com/htcondor/htcondordb/server"
 )
 
@@ -134,6 +135,9 @@ func (h *haRuntime) startFollower(ctx context.Context, d *daemon.Daemon, cfg *co
 		Dial:      dial,
 		CursorDir: followerCursorFile(cfg),
 		Logger:    d.Slog(),
+		// schedule_meta before schedules, so a promoted follower never holds schedule rows
+		// without the record that the scheduler created their table.
+		Order: schedule.ReplicationOrder(),
 	})
 	if err != nil {
 		return err

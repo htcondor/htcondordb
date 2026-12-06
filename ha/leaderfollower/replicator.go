@@ -61,6 +61,12 @@ type ReplicatorConfig struct {
 
 	// Logger receives replication diagnostics. Defaults to slog.Default().
 	Logger *slog.Logger
+
+	// Order holds tables back: a table listed here starts replicating, in each session, only
+	// after every table it names has caught up (its watch reported synced). A table whose
+	// meaning depends on another -- a record that says how to read it -- then never reaches
+	// this follower ahead of it. A named table the leader does not have is not waited for.
+	Order map[string][]string
 }
 
 // Replicator streams the leader's per-table commits into the local catalog.
@@ -154,20 +160,52 @@ func (r *Replicator) session(parent context.Context) error {
 	var wg sync.WaitGroup
 	errOnce := make(chan error, 1)
 	watching := map[string]bool{}
+	caughtUp := map[string]chan struct{}{} // closed when that table's watch reports synced
+	onLeader := map[string]bool{}          // the latest listing
 	var wmu sync.Mutex
+	syncedCh := func(table string) chan struct{} { // with wmu held
+		ch, ok := caughtUp[table]
+		if !ok {
+			ch = make(chan struct{})
+			caughtUp[table] = ch
+		}
+		return ch
+	}
 
-	spawn := func(table string) {
+	var spawn func(table string)
+	spawn = func(table string) {
 		wmu.Lock()
 		if watching[table] {
 			wmu.Unlock()
 			return
 		}
 		watching[table] = true
+		synced := syncedCh(table)
+		var waitFor []chan struct{}
+		var deps []string
+		for _, d := range r.cfg.Order[table] {
+			if onLeader[d] && d != table {
+				waitFor = append(waitFor, syncedCh(d))
+				deps = append(deps, d)
+			}
+		}
 		wmu.Unlock()
+		for _, d := range deps {
+			spawn(d)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if werr := r.watchTable(ctx, client, table); werr != nil && ctx.Err() == nil {
+			for _, ch := range waitFor {
+				select {
+				case <-ch:
+				case <-ctx.Done():
+					return
+				}
+			}
+			var once sync.Once
+			onSynced := func() { once.Do(func() { close(synced) }) }
+			if werr := r.watchTable(ctx, client, table, onSynced); werr != nil && ctx.Err() == nil {
 				select {
 				case errOnce <- werr:
 				default:
@@ -182,6 +220,14 @@ func (r *Replicator) session(parent context.Context) error {
 		return err
 	}
 	r.log.Info("replication session established", "tables", len(tables))
+	listed := func(ts []string) {
+		wmu.Lock()
+		for _, t := range ts {
+			onLeader[t] = true
+		}
+		wmu.Unlock()
+	}
+	listed(tables)
 	for _, t := range tables {
 		spawn(t)
 	}
@@ -201,6 +247,7 @@ func (r *Replicator) session(parent context.Context) error {
 				wg.Wait()
 				return terr
 			}
+			listed(more)
 			for _, t := range more {
 				spawn(t)
 			}
@@ -290,8 +337,9 @@ func sessionErr(errOnce chan error, parent context.Context) error {
 }
 
 // watchTable streams one table's commits from the leader and applies them to the local
-// table of the same name (created if absent), from that table's persisted cursor.
-func (r *Replicator) watchTable(ctx context.Context, client *dbrpc.Client, table string) error {
+// table of the same name (created if absent), from that table's persisted cursor. onSynced is
+// called when the watch reports its catch-up complete, after every event before it is applied.
+func (r *Replicator) watchTable(ctx context.Context, client *dbrpc.Client, table string, onSynced func()) error {
 	local, err := r.cfg.Catalog.CreateTable(table)
 	if err != nil {
 		return err
@@ -312,6 +360,9 @@ func (r *Replicator) watchTable(ctx context.Context, client *dbrpc.Client, table
 			}
 			if err := r.applyEvent(local, table, ev); err != nil {
 				return err
+			}
+			if ev.Kind == wkSynced {
+				onSynced()
 			}
 		}
 	}
