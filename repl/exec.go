@@ -2326,11 +2326,17 @@ func exprFeatures(st *Statement) []dbrpc.Feature {
 	if computedGroupKey(st) || hasBucketExpr(st) {
 		fs = append(fs, dbrpc.FeatGroupExpr)
 	}
+	argExpr, quantile := false, false
 	for _, a := range aggCallOrder(st) {
-		if a.ArgExpr {
-			fs = append(fs, dbrpc.FeatAggExpr)
-			break
-		}
+		argExpr = argExpr || a.ArgExpr
+		quantile = quantile || isDistributionAgg(a.Func) && aggFunc(strings.ToUpper(a.Func)) != db.AggUser
+	}
+	// A distribution aggregate rides the expression frames too, so it needs both.
+	if argExpr || quantile {
+		fs = append(fs, dbrpc.FeatAggExpr)
+	}
+	if quantile {
+		fs = append(fs, dbrpc.FeatQuantiles)
 	}
 	return fs
 }
@@ -2358,15 +2364,15 @@ func (e *Executor) missingExprFeature(st *Statement) (dbrpc.Feature, bool) {
 }
 
 // archiveRefusesFallback reports whether a statement asks what no server before expression
-// aggregates answered over an archive -- an expression argument or a time_bucket over an
-// expression -- so a client-side answer would be a new full fetch of the history rather than the
+// aggregates answered over an archive -- an expression argument, a time_bucket over an expression,
+// or a built-in distribution aggregate -- so a client-side answer would be a new full fetch of the history rather than the
 // projected grouping a computed key and a DISTINCT over one have always had.
 func archiveRefusesFallback(st *Statement) bool {
 	if hasBucketExpr(st) {
 		return true
 	}
 	for _, a := range aggCallOrder(st) {
-		if a.ArgExpr {
+		if a.ArgExpr || aggFunc(strings.ToUpper(a.Func)) >= db.AggMedian && aggFunc(strings.ToUpper(a.Func)) <= db.AggStddev {
 			return true
 		}
 	}
@@ -2454,7 +2460,10 @@ func (e *Executor) aggregateOverAds(st *Statement, groupBy []string, ads []*clas
 	res := &Result{IsSelect: true, Columns: proj.columns()}
 	for _, key := range order {
 		b := buckets[key]
-		vals := reduceAggs(st, b.ads)
+		vals, err := reduceAggs(st, b.ads)
+		if err != nil {
+			return nil, err
+		}
 		if !proj.keep(b.group, vals) {
 			continue
 		}
@@ -2493,7 +2502,8 @@ func bucketPushdownUnsupported(err error) bool {
 // exprPushdownUnsupported reports whether err means the server cannot evaluate a group or
 // argument expression itself, so the caller should reduce client-side over the rows instead.
 func exprPushdownUnsupported(err error) bool {
-	return errors.Is(err, dbrpc.ErrGroupExprUnsupported) || errors.Is(err, dbrpc.ErrAggExprUnsupported)
+	return errors.Is(err, dbrpc.ErrGroupExprUnsupported) || errors.Is(err, dbrpc.ErrAggExprUnsupported) ||
+		errors.Is(err, dbrpc.ErrQuantileUnsupported)
 }
 
 func (e *Executor) execAggregateBucketServer(st *Statement) (*Result, error) {
@@ -2645,7 +2655,10 @@ func (e *Executor) execAggregateBucket(st *Statement) (*Result, error) {
 	res := &Result{IsSelect: true, Columns: proj.columns()}
 	for _, key := range order {
 		g := groups[key]
-		vals := reduceAggs(st, g.ads)
+		vals, err := reduceAggs(st, g.ads)
+		if err != nil {
+			return nil, err
+		}
 		if !proj.keep(g.vals, vals) {
 			continue
 		}
@@ -2698,7 +2711,7 @@ func aggArgEval(arg string) func(*classad.ClassAd) classad.Value {
 	return func(ad *classad.ClassAd) classad.Value { return ex.Eval(ad) }
 }
 
-func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
+func aggregateAds(it AggCall, ads []*classad.ClassAd) (string, error) {
 	// A conditional aggregate sees only its own rows. The client-side paths reduce over ads
 	// rather than projected values, so the filter is applied here -- if it were skipped the
 	// AS OF and time_bucket paths would quietly answer the unfiltered question.
@@ -2706,10 +2719,15 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 		ads = filterAds(it.Filter, ads)
 	}
 	argOf := aggArgEval(it.Arg)
+	// A registered aggregate is reduced by itself, as the server reduces it -- including one
+	// registered under a distribution aggregate's name, which takes precedence over the built-in.
+	if aggFunc(strings.ToUpper(it.Func)) == db.AggUser {
+		return userAggText(it.Func, argOf, ads)
+	}
 	switch strings.ToUpper(it.Func) {
 	case "COUNT":
 		if it.Arg == "*" || it.Arg == "" {
-			return strconv.Itoa(len(ads))
+			return strconv.Itoa(len(ads)), nil
 		}
 		n := 0
 		for _, ad := range ads {
@@ -2717,7 +2735,7 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 				n++
 			}
 		}
-		return strconv.Itoa(n)
+		return strconv.Itoa(n), nil
 	case aggCountDistinct:
 		// Keyed on the rendered value, as the server's reducer and the group tuple both are,
 		// so all three agree on what "the same value" is. Undefined is not a value.
@@ -2727,7 +2745,7 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 				seen[valueDisplay(v)] = struct{}{}
 			}
 		}
-		return strconv.Itoa(len(seen))
+		return strconv.Itoa(len(seen)), nil
 	case "SUM", "AVG", "MIN", "MAX":
 		var sum, min, max float64
 		n := 0
@@ -2746,20 +2764,99 @@ func aggregateAds(it AggCall, ads []*classad.ClassAd) string {
 			n++
 		}
 		if n == 0 {
-			return "" // no numeric values
+			return "", nil // no numeric values
 		}
 		switch strings.ToUpper(it.Func) {
 		case "SUM":
-			return trimFloat(sum)
+			return trimFloat(sum), nil
 		case "AVG":
-			return trimFloat(sum / float64(n))
+			return trimFloat(sum / float64(n)), nil
 		case "MIN":
-			return trimFloat(min)
+			return trimFloat(min), nil
 		default:
-			return trimFloat(max)
+			return trimFloat(max), nil
+		}
+	case "MEDIAN", "PERCENTILE", "APPROX_MEDIAN", "APPROX_PERCENTILE", "STDDEV":
+		// Client-side, the exact answer stands in for the approximate one.
+		var xs []classad.Value
+		for _, ad := range ads {
+			if v := argOf(ad); v.IsInteger() || v.IsReal() {
+				xs = append(xs, v)
+			}
+		}
+		return distributionText(strings.ToUpper(it.Func), it.Param, xs)
+	}
+	return "", nil
+}
+
+// userAggText reduces the registered aggregate name over ads client-side with the server's own
+// engine, rendering as the server renders. "" when the reduction fails.
+func userAggText(name string, argOf func(*classad.ClassAd) classad.Value, ads []*classad.ClassAd) (string, error) {
+	spec := db.AggSpec{Func: db.AggUser, UserFunc: name, Arg: "x"}
+	rows := func(yield func([]classad.Value) bool) {
+		for _, ad := range ads {
+			if !yield([]classad.Value{argOf(ad)}) {
+				return
+			}
 		}
 	}
-	return ""
+	out, err := db.AggregateValues(rows, []string{"x"}, nil, []db.AggSpec{spec}, nil, []int{0}, nil)
+	if err != nil {
+		return "", fmt.Errorf("aggregate %s: %w", name, err)
+	}
+	return out[0].Values[0], nil
+}
+
+// isDistributionAgg reports whether fn is MEDIAN, PERCENTILE, their APPROX_ forms or STDDEV.
+func isDistributionAgg(fn string) bool {
+	switch strings.ToUpper(fn) {
+	case "MEDIAN", "PERCENTILE", "APPROX_MEDIAN", "APPROX_PERCENTILE", "STDDEV":
+		return true
+	}
+	return false
+}
+
+// distributionText is the client-side MEDIAN/PERCENTILE/STDDEV over xs (integers and reals),
+// computed and rendered as the server computes and renders them: db.ReduceValues runs the server's
+// own reduction over the values, so an integer stays an integer and a rank is the server's rank.
+// "" for no number (STDDEV: fewer than two), as the other client-side reductions say "no value";
+// a reduction that fails is an error, never an empty cell.
+//
+// The selector is the BUILT-IN's, never aggFunc's: fn reaches here only when no site aggregate of
+// its name is registered, and the approximate forms are answered as the exact PERCENTILE, whose
+// name a registered aggregate may hold.
+func distributionText(fn string, p float64, xs []classad.Value) (string, error) {
+	var f dbrpc.AggFunc
+	switch fn {
+	case "MEDIAN":
+		f = dbrpc.AggMedian
+	case "PERCENTILE":
+		f = dbrpc.AggPercentile
+	case "STDDEV":
+		f = dbrpc.AggStddev
+	case "APPROX_MEDIAN": // the exact answer stands in, at the rank the sketch answers
+		f, p = dbrpc.AggPercentile, 0.5
+	case "APPROX_PERCENTILE":
+		f = dbrpc.AggPercentile
+	default:
+		return "", fmt.Errorf("%s is not a distribution aggregate", fn)
+	}
+	spec := dbrpc.AggSpec{Func: f, Arg: "x", Param: p}
+	rows := func(yield func([]classad.Value) bool) {
+		for _, x := range xs {
+			if !yield([]classad.Value{x}) {
+				return
+			}
+		}
+	}
+	out, err := db.AggregateValues(rows, []string{"x"}, nil, []db.AggSpec{spec}, nil, []int{0}, nil)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", fn, err)
+	}
+	if out[0].TypedValues[0].IsUndefined() {
+		return "", nil
+	}
+	return out[0].Values[0], nil
 }
 
 // numValue extracts a float from an integer/real ClassAd value.
@@ -2800,6 +2897,11 @@ func parseAsOf(s string) (time.Time, error) {
 
 // aggFunc maps a SQL aggregate name to the dbrpc function code.
 func aggFunc(name string) dbrpc.AggFunc {
+	// A site aggregate registered under a distribution aggregate's name keeps that name: it was
+	// there before the built-in, and a query naming it means it (see db.RegisterAggregate).
+	if isDistributionAgg(name) && isUserAggName(name) {
+		return db.AggUser
+	}
 	switch name {
 	case "SUM":
 		return dbrpc.AggSum
@@ -2813,6 +2915,16 @@ func aggFunc(name string) dbrpc.AggFunc {
 		return dbrpc.AggCountDistinct
 	case "COUNT":
 		return dbrpc.AggCount
+	case "MEDIAN":
+		return dbrpc.AggMedian
+	case "PERCENTILE":
+		return dbrpc.AggPercentile
+	case "APPROX_MEDIAN":
+		return dbrpc.AggApproxMedian
+	case "APPROX_PERCENTILE":
+		return dbrpc.AggApproxPercentile
+	case "STDDEV":
+		return dbrpc.AggStddev
 	}
 	// A name the site installed. It has to be checked AFTER the built-ins, which may not be
 	// shadowed, and before the fallback below -- an aggregate mapped to the wrong selector is

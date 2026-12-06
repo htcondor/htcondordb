@@ -321,6 +321,8 @@ type SelectItem struct {
 	AggFilter string
 	// AggArgExpr marks a bare aggregate's Col as an argument expression (see AggCall.ArgExpr).
 	AggArgExpr bool
+	// AggParam is a bare PERCENTILE's fraction (see AggCall.Param).
+	AggParam float64
 
 	// Aggs are the aggregate calls lifted out of Expr, in source order. Expr refers to
 	// each as __agg_0, __agg_1, ... so `2 * COUNT(*)` runs one COUNT per group and
@@ -358,7 +360,12 @@ type AggCall struct {
 	// ArgExpr marks Arg as a ClassAd EXPRESSION (`SUM(RemoteWallClockTime * RequestCpus)`)
 	// rather than an attribute name. The server evaluates it per row (db.AggSpec.Expr).
 	ArgExpr bool
+	// Param is the constant second argument of PERCENTILE / APPROX_PERCENTILE: the fraction.
+	Param float64
 }
+
+// aggTakesParam reports whether the aggregate named up takes a constant second argument.
+func aggTakesParam(up string) bool { return up == "PERCENTILE" || up == "APPROX_PERCENTILE" }
 
 // aggPlaceholderPrefix names the attribute an aggregate is bound to when it is lifted out of
 // a SELECT expression. Double-underscored so it cannot collide with an ad's own attributes.
@@ -377,7 +384,7 @@ func (it SelectItem) GroupLevel() bool { return it.Agg != "" || len(it.Aggs) > 0
 // expression over several.
 func (it SelectItem) aggCalls() []AggCall {
 	if it.Agg != "" {
-		return []AggCall{{Func: it.Agg, Arg: it.Col, Filter: it.AggFilter, ArgExpr: it.AggArgExpr}}
+		return []AggCall{{Func: it.Agg, Arg: it.Col, Filter: it.AggFilter, ArgExpr: it.AggArgExpr, Param: it.AggParam}}
 	}
 	return it.Aggs
 }
@@ -404,6 +411,9 @@ func (it SelectItem) Header() string {
 	}
 	if it.Agg != "" {
 		h := it.Agg + "(" + it.Col + ")"
+		if aggTakesParam(it.Agg) && !isUserAggName(it.Agg) {
+			h = it.Agg + "(" + it.Col + ", " + strconv.FormatFloat(it.AggParam, 'g', -1, 64) + ")"
+		}
 		if it.Agg == aggCountDistinct {
 			h = "COUNT(DISTINCT " + it.Col + ")"
 		}
@@ -1298,7 +1308,7 @@ func (p *parser) parseSelectItemInner() (SelectItem, error) {
 			p.pos = save
 			return p.parseSelectExpr()
 		}
-		it := SelectItem{Agg: call.Func, Col: call.Arg, AggFilter: call.Filter, AggArgExpr: call.ArgExpr}
+		it := SelectItem{Agg: call.Func, Col: call.Arg, AggFilter: call.Filter, AggArgExpr: call.ArgExpr, AggParam: call.Param}
 		it.Alias = p.parseOptionalAlias()
 		return it, nil
 	}
@@ -1439,6 +1449,8 @@ func (p *parser) parseAggCall() (AggCall, error) {
 	// per row: `SUM(RemoteWallClockTime * RequestCpus)`, `SUM(2 * Cpus)`, `SUM(-Cpus)`. It is
 	// captured with the same SQL-to-ClassAd translation as a WHERE clause.
 	argExpr := false
+	// A registered aggregate of the same name takes one argument, as every registered one does.
+	takesParam := aggTakesParam(name) && !isUserAggName(name)
 	if arg != "*" && (!name1 || !argEnd()) {
 		p.pos = argStart
 		lift := []AggCall{}
@@ -1454,10 +1466,28 @@ func (p *parser) parseAggCall() (AggCall, error) {
 		}
 		arg, argExpr = expr, true
 	}
-	if p.atPunct(",") {
+	var param float64
+	if takesParam {
+		if err := p.expectPunct(","); err != nil {
+			return AggCall{}, fmt.Errorf("%s(x, p) takes a fraction p as its second argument: %w", name, err)
+		}
+		t := p.peek()
+		if t.kind != tNumber {
+			return AggCall{}, fmt.Errorf("%s(x, p): p must be a number in [0, 1], not %q", name, t.text)
+		}
+		f, err := strconv.ParseFloat(t.text, 64)
+		if err != nil || f < 0 || f > 1 {
+			return AggCall{}, fmt.Errorf("%s(x, p): p must be a number in [0, 1], not %q", name, t.text)
+		}
+		p.pos++
+		param = f
+	} else if p.atPunct(",") {
 		hint := ""
-		if name == "MEDIAN" {
+		switch name {
+		case "MEDIAN":
 			hint = "; for a percentile use PERCENTILE(x, p)"
+		case "APPROX_MEDIAN":
+			hint = "; for a percentile use APPROX_PERCENTILE(x, p)"
 		}
 		fn := name
 		if distinct {
@@ -1477,7 +1507,7 @@ func (p *parser) parseAggCall() (AggCall, error) {
 		}
 		name = aggCountDistinct
 	}
-	call := AggCall{Func: name, Arg: arg, ArgExpr: argExpr}
+	call := AggCall{Func: name, Arg: arg, ArgExpr: argExpr, Param: param}
 	filter, err := p.parseAggFilter(name)
 	if err != nil {
 		return AggCall{}, err
@@ -2026,7 +2056,8 @@ func (p *parser) peekAheadPunct(n int, s string) bool {
 
 func isAggName(up string) bool {
 	switch up {
-	case "COUNT", "SUM", "AVG", "MIN", "MAX":
+	case "COUNT", "SUM", "AVG", "MIN", "MAX",
+		"MEDIAN", "PERCENTILE", "APPROX_MEDIAN", "APPROX_PERCENTILE", "STDDEV":
 		return true
 	}
 	return isUserAggName(up)
