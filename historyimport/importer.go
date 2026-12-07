@@ -298,8 +298,10 @@ func (im *Importer) saveSkipped(j Job, sd ScheddRef, s skips) error {
 //
 //   - The archive refuses a value nested deeper than it can hold. Both writers report it the same
 //     way (dbrpc.ErrTooDeep is db.ErrTooDeep).
-//   - DBWriter refuses a record its text append operation cannot carry exactly (oldad.ErrNotExact).
-//     The record is kept in s for Importer.Skipped: it can be imported once the writer can carry it.
+//   - DBWriter refuses a record the server's archive append cannot carry exactly (oldad.ErrNotExact):
+//     against a server without the wire-form append, any value old-ClassAd text cannot hold; against
+//     any server, a top-level name it cannot write. The record is kept in s for Importer.Skipped, to
+//     be imported once the server can carry it.
 func (im *Importer) skipRefused(j Job, sd ScheddRef, record string, ad *classad.ClassAd, err error, s *skips) bool {
 	switch {
 	case errors.Is(err, dbrpc.ErrTooDeep):

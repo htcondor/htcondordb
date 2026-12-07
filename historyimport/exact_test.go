@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"testing"
 
+	"github.com/PelicanPlatform/classad/ast"
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db"
 
@@ -34,8 +35,8 @@ func archived(t *testing.T, cat *db.Catalog, table string) map[string]*classad.C
 }
 
 // DBWriter, the out-of-process writer, stores a record exactly or refuses it with ErrNotExact --
-// never a different value. Its append operation carries old-ClassAd text, which used to store a
-// string holding a newline with a ';' spliced in.
+// never a different value. Against a server it cannot see advertise the wire-form append it sends
+// old-ClassAd text, which used to store a string holding a newline with a ';' spliced in.
 func TestDBWriterAppendsExactlyOrRefuses(t *testing.T) {
 	cat, err := db.OpenCatalog(t.TempDir())
 	if err != nil {
@@ -81,7 +82,7 @@ func TestDBWriterAppendsExactlyOrRefuses(t *testing.T) {
 
 // A record DBWriter refuses must not stop a schedd's import, any more than a too-deep one: the
 // refusal is permanent, so a cycle error would hold the cursor on it for good. The in-process
-// writer stores the same record exactly.
+// writer, and DBWriter against a server with the wire-form append, store the same record exactly.
 func TestNotExactRecordDoesNotWedgeImporter(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -91,7 +92,8 @@ func TestNotExactRecordDoesNotWedgeImporter(t *testing.T) {
 		storedNewest bool
 	}{
 		{"in-process", func(_ *testing.T, cat *db.Catalog) Writer { return &ArchiveWriter{Cat: cat} }, 3, 0, true},
-		{"dbrpc", rpcWriter, 2, 1, false},
+		{"dbrpc-text", rpcWriter, 2, 1, false},
+		{"dbrpc-wire", rpcWireWriter, 3, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cat, err := db.OpenCatalog(t.TempDir())
@@ -219,5 +221,124 @@ func TestSkippedRecordsNotKeptHoldTheCursor(t *testing.T) {
 	}
 	if v, ok := cur.Get("j1", "schedA"); ok {
 		t.Errorf("cursor advanced to %q past records that were not kept", v)
+	}
+}
+
+// Against a server that advertises the wire-form archive append, DBWriter stores every record
+// exactly, including those the text append refuses.
+func TestDBWriterWireAppendsEveryRecordExactly(t *testing.T) {
+	cat, err := db.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	w := rpcWireWriter(t, cat)
+
+	ads := hardad.Ads(1)
+	rng := rand.New(rand.NewPCG(3, 5))
+	for i := 0; i < 200; i++ {
+		ads = append(ads, hardad.Ad(1000+i, hardad.RandomString(rng, 30)))
+	}
+	notText := 0
+	for _, ad := range ads {
+		if oldad.Check(ad, false) != nil {
+			notText++
+		}
+		id, _ := ad.EvaluateAttrString("GlobalJobId")
+		if err := w.Append(context.Background(), "history", ad); err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+	}
+	if notText == 0 {
+		t.Fatal("no record the text append would refuse; the test proves nothing")
+	}
+	got := archived(t, cat, "history")
+	for _, ad := range ads {
+		id, _ := ad.EvaluateAttrString("GlobalJobId")
+		g, ok := got[id]
+		if !ok {
+			t.Errorf("%s: accepted, yet not stored", id)
+			continue
+		}
+		if d := hardad.Same(ad, g); d != nil {
+			t.Errorf("%s stored a different value: %v", id, d)
+		}
+	}
+}
+
+// The wire append sends what the text append sends: no private attribute, and no top-level name
+// old-ClassAd text cannot write back. The second is refused with ErrNotExact, as the text append
+// refuses it, so the importer skips and keeps the record rather than retrying it forever.
+func TestDBWriterWireAppendMatchesTextAppendsAttributes(t *testing.T) {
+	if !classad.IsPrivateAttribute("ClaimId") {
+		t.Fatal("ClaimId is not a private attribute; pick another")
+	}
+	for _, tc := range []struct {
+		name string
+		w    func(*testing.T, *db.Catalog) Writer
+	}{
+		{"text", rpcWriter},
+		{"wire", rpcWireWriter},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cat, err := db.OpenCatalog(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = cat.Close() })
+			w := tc.w(t, cat)
+
+			priv := histAd(1, 0, "schedA")
+			priv.InsertAttrString("ClaimId", "<secret>")
+			if err := w.Append(context.Background(), "history", priv); err != nil {
+				t.Fatal(err)
+			}
+			got := archived(t, cat, "history")["schedA#1.0#100"]
+			if got == nil {
+				t.Fatal("record not stored")
+			}
+			if _, ok := got.Lookup("ClaimId"); ok {
+				t.Error("private attribute ClaimId was stored")
+			}
+			if _, ok := priv.Lookup("ClaimId"); !ok {
+				t.Error("Append removed ClaimId from the caller's ad")
+			}
+
+			bad := histAd(2, 0, "schedA")
+			bad.AST().Attributes = append(bad.AST().Attributes, &ast.AttributeAssignment{Name: "Bad\nName", Value: &ast.IntegerLiteral{Value: 1}})
+			if err := w.Append(context.Background(), "history", bad); !errors.Is(err, oldad.ErrNotExact) {
+				t.Fatalf("append of an unwritable name = %v, want ErrNotExact", err)
+			}
+		})
+	}
+}
+
+// The records a history-import job kept as not exact restore, exactly, through the restore tool's
+// writer once the server has the wire-form append.
+func TestSkippedRecordsRestoreOverWire(t *testing.T) {
+	cat, err := db.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	const reason = "Transfer input files failure:\nplugin exited 1"
+	multi := histAd(2, 0, "schedA")
+	multi.InsertAttrString("HoldReason", reason)
+	src := fakeSource{hist: map[string][]*classad.ClassAd{"schedA": {histAd(1, 0, "schedA"), multi, histAd(3, 0, "schedA")}}}
+	dir := t.TempDir()
+	im := newImporter(fakeDiscovery{schedds: []ScheddRef{{Name: "schedA", Address: "<a>"}}}, src, rpcWriter(t, cat), fakeCursors{})
+	im.Skipped = &SkippedDropbox{Dir: dir}
+	if st, err := im.RunJob(context.Background(), Job{Name: "j1", Pool: "p", Table: "history"}); err != nil || st.SkippedNotExact != 1 {
+		t.Fatalf("import through the text append: %+v, %v; want one record skipped", st, err)
+	}
+
+	res, err := dropboxrestore.Restore(context.Background(), rpcWireWriter(t, cat), dropboxrestore.Options{Dir: dir, Table: "history"})
+	if err != nil || res.Appended != 1 || res.NotRestored != 0 {
+		t.Fatalf("restore of the skipped records: %+v, %v", res, err)
+	}
+	if got := archived(t, cat, "history")["schedA#2.0#100"]; got == nil {
+		t.Error("the skipped record is not in the table after restoring it")
+	} else if s, _ := got.EvaluateAttrString("HoldReason"); s != reason {
+		t.Errorf("restored HoldReason %q, want %q", s, reason)
 	}
 }

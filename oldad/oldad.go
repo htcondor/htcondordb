@@ -48,6 +48,26 @@ func Check(ad *classad.ClassAd, withPrivate bool) error {
 	return nil
 }
 
+// CheckNames is Check for the top-level attribute names alone: it reports, wrapping ErrNotExact,
+// the first name old-ClassAd text cannot write and read back as itself. A wire-form write carries
+// every value exactly but is refused for such a name, since a text write could never have created
+// it and every text rendering of the ad depends on it.
+func CheckNames(ad *classad.ClassAd, withPrivate bool) error {
+	a := ad.AST()
+	if a == nil {
+		return nil
+	}
+	for _, attr := range a.Attributes {
+		if !withPrivate && classad.IsPrivateAttribute(attr.Name) {
+			continue
+		}
+		if !topNameExact(attr.Name) {
+			return fmt.Errorf("%w: attribute name %q", ErrNotExact, attr.Name)
+		}
+	}
+	return nil
+}
+
 // exprProblem walks e for anything old-ClassAd text renders ambiguously, returning a description
 // of the first, or "" when there is none. A node it does not know is a problem: it might hold a
 // string this walk cannot see.

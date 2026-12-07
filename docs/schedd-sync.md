@@ -275,12 +275,14 @@ its cursor past it, counted in `ImportJob_<name>_SkippedTooDeepTotal` and
 
 ### Values a history-import job cannot send
 
-A history-import job writes each record through the database's archive append,
-which carries the record as old-ClassAd text. That text cannot hold a string
-containing a newline, a carriage return or `/*`, or a string ending in a
-backslash, at the top level or inside a list, a nested ad or an expression. The
-job skips such a record rather than store a changed value, logs it with its key,
-and counts it in `ImportJob_<name>_SkippedNotExactTotal` and
+A history-import job sends each record to a v0.35.0 or later server exactly, as a
+wire record. An older server takes records only as old-ClassAd text, which cannot
+hold a string containing a newline, a carriage return or `/*`, or a string ending
+in a backslash, at the top level or inside a list, a nested ad or an expression.
+Any server refuses a top-level attribute name that old-ClassAd text cannot write,
+such as one holding a newline. The job skips a record it cannot send exactly
+rather than store a changed value, logs it with its key, and counts it in
+`ImportJob_<name>_SkippedNotExactTotal` and
 `htcondordb_import_job_skipped_not_exact_total{import_job}`. Schedd sync writes in
 process and stores these values exactly.
 
@@ -289,8 +291,7 @@ an archive dropbox at `$(LOG)/history-import-<name>.skipped` (`-skipped-dir`
 overrides it), one framed batch of wire records per schedd and cycle. If the record
 cannot be kept, the cursor stays and the next cycle meets it again.
 
-Restoring those records needs a server with a wire-form archive append, which no
-released server has yet. Once yours does, import them with:
+To import the kept records into a v0.35.0 or later server:
 
 ```
 htcondordb-restore-dropbox -dir $(LOG)/history-import-<name>.skipped -table <table>
@@ -298,8 +299,8 @@ htcondordb-restore-dropbox -dir $(LOG)/history-import-<name>.skipped -table <tab
 
 For an epoch-history job add `-skip-dedup`: the restore dedups on `GlobalJobId`,
 which every epoch of a job shares. A restore with `-skip-dedup` run twice appends
-the records twice. Before the server has the wire append, the restore reports these
-records as `NOT RESTORED` and leaves them in the directory.
+the records twice. An older server cannot take them: the restore reports them as
+`NOT RESTORED` and leaves them in the directory.
 
 ## Job resource metrics
 

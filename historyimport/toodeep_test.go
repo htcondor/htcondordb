@@ -28,10 +28,29 @@ func deepAd(t *testing.T, cluster int, schedd string) *classad.ClassAd {
 // connection to an in-process server, so the refusal crosses the wire as it does in production.
 func rpcWriter(t *testing.T, cat *db.Catalog) Writer {
 	t.Helper()
+	return rpcWriterOpts(t, cat, false)
+}
+
+// rpcWireWriter is rpcWriter with the client told what the server advertises, as a CEDAR client
+// is, so DBWriter uses the wire-form archive append.
+func rpcWireWriter(t *testing.T, cat *db.Catalog) Writer {
+	t.Helper()
+	return rpcWriterOpts(t, cat, true)
+}
+
+// rpcWriterOpts is a DBWriter over an in-process dbrpc server. Without advertise its client knows
+// nothing of the server's features, as a client of a server predating advertisement does, and so
+// appends old-ClassAd text.
+func rpcWriterOpts(t *testing.T, cat *db.Catalog, advertise bool) Writer {
+	t.Helper()
 	s := dbrpc.NewServerCatalog(cat)
 	cp, sp := net.Pipe()
 	go func() { _ = s.ServeConnOpts(dbrpc.NewStreamConn(sp), dbrpc.ServeOptions{Privileged: true}) }()
-	c := dbrpc.NewClient(dbrpc.NewStreamConn(cp))
+	var opts []dbrpc.ClientOption
+	if advertise {
+		opts = append(opts, dbrpc.WithPeerSessionAttrs(s.SessionAttrs()))
+	}
+	c := dbrpc.NewClient(dbrpc.NewStreamConn(cp), opts...)
 	t.Cleanup(func() { _ = c.Close(); s.Close() })
 	return &DBWriter{Client: c}
 }
