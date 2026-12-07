@@ -2021,12 +2021,14 @@ func (e *Executor) topKPlan(st *Statement) (proj []string, orderCol string, desc
 
 // numericOrderCol reports whether col is safe to use as a server-side TopK order key for table:
 // a value-indexed or zone-mapped attribute, which the collection maintains as a numeric [min,max]
-// structure. The per-table set is loaded once from Diagnostics (only ever reached for a query shape
-// that could use TopK) and cached; a load error returns false without caching, so it retries.
+// structure. The per-table set is loaded once from the basic diagnostics (only ever reached for a
+// query shape that could use TopK) and cached; a load error returns false without caching, so it
+// retries. The basic report carries both lists. The full one also sizes every index and walks
+// every segment's sidecar, which took 11-37 s on a cold archive before the query itself ran.
 func (e *Executor) numericOrderCol(table, col string) bool {
 	set, ok := e.numericOrderCols[table]
 	if !ok {
-		d, err := e.c.DiagnosticsTable(e.opCtx(), table)
+		d, err := e.c.DiagnosticsBasicTable(e.opCtx(), table)
 		if err != nil {
 			return false // couldn't learn the schema: do not risk a wrong-typed order key
 		}
