@@ -13,8 +13,8 @@ require (
 	github.com/PelicanPlatform/classad/collections v0.54.0
 	github.com/PelicanPlatform/classad/db v0.54.0
 	github.com/PelicanPlatform/classad/dbrpc v0.54.0
-	github.com/htcondor/cedar v0.7.17
-	github.com/htcondor/golang-htcondor v0.26.1
+	github.com/htcondor/cedar v0.7.19
+	github.com/htcondor/golang-htcondor v0.27.0
 	github.com/htcondor/htcondordb v0.0.0
 )
 
@@ -38,7 +38,7 @@ require (
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/tidwall/btree v1.8.1 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
+	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 )
