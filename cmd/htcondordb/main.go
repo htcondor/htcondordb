@@ -429,6 +429,10 @@ func run() error {
 	boot.mark("register-commands")
 	d.RegisterDefaultCommands(srv)
 
+	// The audit journal daemon.New opened ($(LOG)/HtcondordbAuditLog unless HTCONDORDB_AUDIT_LOG
+	// says otherwise): record this socket's security events in it and serve it over AUDIT_READ.
+	serveAudit(srv, d.Audit())
+
 	// Command-socket listener: the inherited shared-port endpoint under
 	// condor_master, else a plain TCP bind.
 	ln, err := d.Listener(func() (net.Listener, error) {

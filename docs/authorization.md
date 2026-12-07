@@ -152,6 +152,7 @@ the direct action is refused:
 | `DBUserFuncControl` | 74006 | DAEMON or ADMINISTRATOR | Register, replace, remove and list stored user functions. |
 | `DBBackupControl` | 74007 | DAEMON | Take a snapshot now; verify snapshots. |
 | `DBScheduleControl` | 74008 | ADMINISTRATOR | `CREATE SCHEDULE` / `DROP SCHEDULE` ([scheduled roll-ups](schedules.md)). |
+| `AUDIT_READ` | 74500 | DAEMON | Read the daemon's audit journal. Served only while the journal is on (`HTCONDORDB_AUDIT_LOG`). |
 
 ## Getting WRITE
 

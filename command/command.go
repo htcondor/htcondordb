@@ -91,3 +91,6 @@ const (
 	// daemon-owned schedules table.
 	DBScheduleControl = Base + 8 // 74008
 )
+
+// HTCondorDB's commands take 74000-74499. 74500 and up are cedar's audit commands
+// (commands.AUDIT_BASE); the daemon serves commands.AUDIT_READ on the same server.
