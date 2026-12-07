@@ -7,8 +7,8 @@ require (
 	github.com/PelicanPlatform/classad/dbrpc v0.54.0
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/grafana/grafana-plugin-sdk-go v0.303.1
-	github.com/htcondor/cedar v0.7.19
-	github.com/htcondor/golang-htcondor v0.27.0
+	github.com/htcondor/cedar v0.7.22
+	github.com/htcondor/golang-htcondor v0.31.0
 	github.com/htcondor/htcondordb v0.0.0
 )
 
@@ -35,7 +35,7 @@ require (
 	github.com/goccy/go-json v0.12.0 // indirect
 	github.com/gogo/googleapis v1.4.1 // indirect
 	github.com/gogo/protobuf v1.3.2 // indirect
-	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
+	github.com/golang-jwt/jwt/v5 v5.4.0 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/google/flatbuffers v25.12.19+incompatible // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
