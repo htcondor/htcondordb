@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/raft"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	"github.com/htcondor/htcondordb/command"
 	"github.com/htcondor/htcondordb/dbpeer"
@@ -239,25 +240,11 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 	// table-qualified raft batch, applied by the FSM (the store's sole writer) once a
 	// quorum commits. A proposal on a non-leader returns a not-leader error to the client.
 	// Set before serving begins (start runs before d.Serve).
-	svc.RPC().SetProposeHook(func(table string, ops []dbrpc.WriteOp) error {
-		b := consistent.NewBatch()
-		for _, op := range ops {
-			switch op.Kind {
-			case dbrpc.WriteNewClassAd:
-				b.NewClassAdIn(table, op.Key, op.Value)
-			case dbrpc.WriteDestroyClassAd:
-				b.DestroyClassAdIn(table, op.Key)
-			case dbrpc.WriteSetAttribute:
-				b.SetAttributeIn(table, op.Key, op.Name, op.Value)
-			case dbrpc.WriteDeleteAttribute:
-				b.DeleteAttributeIn(table, op.Key, op.Name)
-			}
-		}
-		if b.Empty() {
-			return nil
-		}
-		return coord.Apply(b)
-	})
+	//
+	// A member whose build predates wire records in the raft log would apply a wire-form write as
+	// old-ClassAd text, which cannot hold every value. The setting that keeps snapshots readable
+	// by such a build (HTCONDORDB_SNAPSHOT_WRITE_VERSION = 1) also keeps proposals to text.
+	consistent.InstallProposeHook(svc.RPC(), coord, svc.SnapshotWriteVersion() == db.SnapshotFormatV1)
 
 	// DBRaft carries the raft transport: hand each accepted CEDAR stream to raft
 	// and block until raft is done with it (so the server keeps the socket open).

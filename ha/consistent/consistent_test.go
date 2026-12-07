@@ -387,30 +387,6 @@ func waitForKey(t *testing.T, cat *db.Catalog, table, key string, node int) {
 	t.Fatalf("node n%d: key %s.%s never replicated", node, table, key)
 }
 
-// proposeHook builds the same dbrpc propose hook the daemon wires in consistent mode:
-// translate a committing transaction's ops into a table-qualified raft batch and Apply it.
-func proposeHook(c *Coordinator) dbrpc.ProposeFunc {
-	return func(table string, ops []dbrpc.WriteOp) error {
-		b := NewBatch()
-		for _, op := range ops {
-			switch op.Kind {
-			case dbrpc.WriteNewClassAd:
-				b.NewClassAdIn(table, op.Key, op.Value)
-			case dbrpc.WriteDestroyClassAd:
-				b.DestroyClassAdIn(table, op.Key)
-			case dbrpc.WriteSetAttribute:
-				b.SetAttributeIn(table, op.Key, op.Name, op.Value)
-			case dbrpc.WriteDeleteAttribute:
-				b.DeleteAttributeIn(table, op.Key, op.Name)
-			}
-		}
-		if b.Empty() {
-			return nil
-		}
-		return c.Apply(b)
-	}
-}
-
 // TestClientWriteThroughRaft drives the full consistent-mode write path: a dbrpc client
 // opens a transaction and commits mutations, which the server's propose hook routes through
 // raft (not a local commit); the FSM lands them in the catalog, on multiple tables.
@@ -441,7 +417,7 @@ func TestClientWriteThroughRaft(t *testing.T) {
 
 	srv := dbrpc.NewServerCatalog(cat)
 	defer srv.Close()
-	srv.SetProposeHook(proposeHook(c))
+	InstallProposeHook(srv, c, false)
 	cconn, sconn := net.Pipe()
 	go func() { _ = srv.ServeConn(dbrpc.NewStreamConn(sconn)) }()
 	client := dbrpc.NewClient(dbrpc.NewStreamConn(cconn))

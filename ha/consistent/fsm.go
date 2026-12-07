@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/collections/wire"
 	"github.com/PelicanPlatform/classad/db"
 	"github.com/hashicorp/raft"
 )
@@ -73,7 +74,7 @@ func applyOps(d *db.DB, ops []Op) error {
 	for _, op := range ops {
 		switch op.Kind {
 		case OpNewClassAd:
-			ad, err := classad.ParseOld(op.Value)
+			ad, err := op.ad()
 			if err != nil {
 				tx.Abort()
 				return fmt.Errorf("consistent: apply NewClassAd %s: %w", op.Key, err)
@@ -94,6 +95,18 @@ func applyOps(d *db.DB, ops []Op) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// ad is an OpNewClassAd's ad: its wire record when it carries one, else its old-ClassAd text.
+func (op Op) ad() (*classad.ClassAd, error) {
+	if len(op.Wire) > 0 {
+		a, err := wire.DecodeInline(op.Wire)
+		if err != nil {
+			return nil, fmt.Errorf("decoding wire record: %w", err)
+		}
+		return classad.FromAST(a), nil
+	}
+	return classad.ParseOld(op.Value)
 }
 
 // Snapshot captures the whole catalog (every table) for log compaction / catch-up. raft

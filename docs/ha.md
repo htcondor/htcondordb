@@ -139,6 +139,20 @@ A joiner retries until the seed is up and has elected a leader, so
 `waiting to join cluster` during a rolling start is expected rather than an
 error.
 
+### Upgrading
+
+A node reads snapshots and raft log entries only in the formats of its own
+release or an older one. During a rolling upgrade, set this on each node as you
+upgrade it:
+
+```
+HTCONDORDB_SNAPSHOT_WRITE_VERSION = 1
+```
+
+When every node runs the new release, remove the setting and restart the nodes
+one at a time. While it is set, a `NewClassAd` write in wire form is refused; text
+writes are unaffected.
+
 ## Knobs
 
 | Knob | Default | Meaning |

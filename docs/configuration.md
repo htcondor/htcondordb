@@ -154,6 +154,7 @@ there.
 | `HTCONDORDB_SNAPSHOT_DIR` | — | Directory for periodic snapshots of the mutable tables. Unset disables them. See [Backup and restore](backup-restore.md). |
 | `HTCONDORDB_SNAPSHOT_INTERVAL` | — | Seconds between periodic snapshots; unset or `0` disables them. |
 | `HTCONDORDB_SNAPSHOT_KEEP` | `7` | Snapshot files retained in that directory. |
+| `HTCONDORDB_SNAPSHOT_WRITE_VERSION` | latest | Format of the snapshots this node writes: `1` or `2`. Releases before v0.35.0 read only `1`. Set `1` while an older release may read this node's snapshots or, in `consistent` mode, its raft log; see [Upgrading a consistent cluster](ha.md#upgrading). Version 1 cannot hold a string containing a newline. With `1`, a `consistent` node refuses wire-form `NewClassAd` writes. Read at startup; any other value stops the daemon from starting. |
 | `HTCONDORDB_RESTORE_FILE` | — | One-shot restore-on-startup trigger: a snapshot loaded before clients are served, then renamed aside. |
 | `HTCONDORDB_ENCRYPT_AT_REST` | `false` | Encrypt the store and its snapshots under the pool signing keys (`SEC_PASSWORD_DIRECTORY`). |
 | `HTCONDORDB_ENCRYPT_ATTRS` | — | Extra attributes encrypted at rest, beyond the always-encrypted private ones. |
