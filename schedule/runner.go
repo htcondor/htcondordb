@@ -97,9 +97,11 @@ func ShutdownContext(ctx context.Context) context.Context {
 	return sd
 }
 
-// loopbackPeerAttrs is the advertisement a loopback client reads its server from. The peer is
-// this process, so what it advertises is dbrpc.ServerSessionAttrs() exactly; a client attribute
-// the server does not advertise would read as unknown, and is reported instead.
+// loopbackPeerAttrs is the advertisement a loopback client reads its server from: the build's
+// features (dbrpc.ServerSessionAttrs). A server may serve fewer -- a consistent node with a
+// text-only propose hook refuses wire-form NewClassAd writes -- but a schedule's INSERT ... SELECT
+// uses none of those. A client attribute the build does not advertise would read as unknown, and
+// is reported instead.
 func loopbackPeerAttrs() (map[string]string, []string) {
 	attrs := dbrpc.ServerSessionAttrs()
 	var missing []string

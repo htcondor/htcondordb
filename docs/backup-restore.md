@@ -220,8 +220,8 @@ carriage return, or one ending in a backslash inside a list, a nested ad or an
 expression. `-format wire` puts wire records in a tarball, and `-format classad`
 puts text in a framed batch. Each batch's manifest names its record format.
 
-Wire records are stored losslessly, but not every one can be restored yet: see
-`NOT RESTORED` under step 6. A `htcondordb-restore-dropbox` older than wire records
+Wire records are stored losslessly. Restoring every one of them needs a v0.35.0 or
+later server: see `NOT RESTORED` under step 6. A `htcondordb-restore-dropbox` older than wire records
 cannot read them; it reports each wire batch as a `SHORT READ` that recovered none
 of its records. Restore a wire dropbox with a tool from the same release or later.
 
@@ -299,14 +299,13 @@ at all. Read the top of its report — `DATA LOSS`, `INCOMPLETE`, `DAMAGED BATCH
 `SHORT READ` and `NOT RESTORED` each mean records you do not have, and the totals
 below them will not tell you.
 
-`NOT RESTORED` counts records the restore read but did not write. The dropbox holds
-them losslessly; restoring them needs a server with a wire-form archive append,
-which no released server has yet. Until then the restore writes through the text
-archive append, which carries old-ClassAd text, so a record holding a string with a
+`NOT RESTORED` counts records the restore read but did not write. A server before
+v0.35.0 takes records only as old-ClassAd text, so a record holding a string with a
 newline, a carriage return or `/*`, or a string ending in a backslash, cannot be
-written exactly. The restore skips each one, names the first few, goes on, and
-exits non-zero. They remain in the dropbox unchanged; run the restore again against
-a server that has the wire append.
+written to it exactly. Any server refuses a top-level attribute name that
+old-ClassAd text cannot write. The restore skips each such record, names the first
+few, goes on, and exits non-zero. They remain in the dropbox unchanged; run the
+restore again against a v0.35.0 or later server.
 
 A record of old-ClassAd text — every record of a dropbox written before wire records,
 and of a tarball written with the default format — is read exactly or reported with
@@ -727,10 +726,9 @@ who assumes the snapshot mechanism is a database backup:
   default format, and every dropbox written before wire records existed, holds
   records as old-ClassAd text. A record holding a string the text cannot delimit
   is reported when read, not restored. Use `-container frames` or `-format wire`.
-- **A dropbox restore cannot write every record it reads yet.** The dropbox stores
-  them losslessly, but restoring records holding a newline (and the other strings
-  listed under `NOT RESTORED`) needs a server with a wire-form archive append. Until
-  then they are skipped, counted and reported. They stay in the dropbox, exact.
+- **A server before v0.35.0 cannot take every record a dropbox holds.** Restoring
+  records holding a newline (and the other strings listed under `NOT RESTORED`)
+  into one skips, counts and reports them. They stay in the dropbox, exact.
 - **An older restore tool cannot read wire records.** It reports a wire batch as a
   `SHORT READ` of none of its records rather than naming the format.
 - **A JSON dropbox cannot be restored.** `htcondordb-restore-dropbox` reports its

@@ -139,6 +139,26 @@ A joiner retries until the seed is up and has elected a leader, so
 `waiting to join cluster` during a rolling start is expected rather than an
 error.
 
+### Upgrading
+
+A node reads snapshots and raft log entries only in the formats of its own
+release or an older one. During a rolling upgrade, set this on each node as you
+upgrade it:
+
+```
+HTCONDORDB_RAFT_WIRE_WRITES = false
+```
+
+Upgrading from a release before v0.35.0, also set:
+
+```
+HTCONDORDB_SNAPSHOT_WRITE_VERSION = 1
+```
+
+When every node runs the new release, remove the settings and restart the nodes
+one at a time. Set them again before rolling back. While either is set, a
+`NewClassAd` write in wire form is refused; text writes are unaffected.
+
 ## Knobs
 
 | Knob | Default | Meaning |
@@ -151,6 +171,7 @@ error.
 | `HTCONDORDB_RAFT_SIZE` | `0` | Consistent only, on the bootstrap node: the number of members to admit. |
 | `HTCONDORDB_RAFT_SEED` | — | Consistent only, on a joiner: any existing member's address to register through. |
 | `HTCONDORDB_RAFT_PEERS` | — | Consistent only: an explicit `id@address` member list, instead of seed-based joining. |
+| `HTCONDORDB_RAFT_WIRE_WRITES` | `true` | Consistent only: put wire records in the raft log. Set `false` during a rolling upgrade; see [Upgrading](#upgrading). |
 | `HTCONDORDB_NODE_ID` | the advertised address | This node's stable identity in the cluster. |
 
 Raft state is kept under `<HTCONDORDB_DIR>/raft/`, so a restarted node rejoins

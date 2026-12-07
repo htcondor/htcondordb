@@ -24,7 +24,7 @@ import (
 type OpKind uint8
 
 const (
-	// OpNewClassAd stores Value (old-ClassAd text) under Key.
+	// OpNewClassAd stores the ad under Key: Wire when set, else Value (old-ClassAd text).
 	OpNewClassAd OpKind = iota
 	// OpDestroyClassAd removes Key.
 	OpDestroyClassAd
@@ -43,6 +43,12 @@ type Op struct {
 	Key   string `json:"key"`
 	Name  string `json:"n,omitempty"`
 	Value string `json:"v,omitempty"`
+	// Wire is an OpNewClassAd's ad as a self-contained wire record (wire.EncodeInline), set when
+	// the client wrote it in wire form. It holds every value exactly; Value holds the same ad as
+	// old-ClassAd text, which does not (a string holding a newline, for one). The FSM applies Wire
+	// when it is set. A build that predates the field ignores it and applies Value, so a leader
+	// sets it only while every member can read it (see HTCONDORDB_SNAPSHOT_WRITE_VERSION).
+	Wire []byte `json:"w,omitempty"`
 }
 
 // Batch is an atomic set of mutations proposed to raft as one log entry; the FSM
@@ -84,6 +90,13 @@ func (b *Batch) DeleteAttribute(key, name string) *Batch {
 
 func (b *Batch) NewClassAdIn(table, key, adText string) *Batch {
 	b.Ops = append(b.Ops, Op{Kind: OpNewClassAd, Table: table, Key: key, Value: adText})
+	return b
+}
+
+// NewClassAdWireIn is NewClassAdIn carrying the ad's wire record too, which the FSM applies in
+// place of adText.
+func (b *Batch) NewClassAdWireIn(table, key, adText string, wire []byte) *Batch {
+	b.Ops = append(b.Ops, Op{Kind: OpNewClassAd, Table: table, Key: key, Value: adText, Wire: wire})
 	return b
 }
 

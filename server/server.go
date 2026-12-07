@@ -254,6 +254,12 @@ type Config struct {
 	// each archive (db.MergeOptions.MaxBytesPerPass). 0 takes the library default. Applied on top
 	// of Maintenance when that is also supplied.
 	ArchiveMergeBytesPerPass int64
+	// SnapshotWriteVersion is the format the catalog's snapshots are written in: 0 (the latest),
+	// db.SnapshotFormatV1 or db.SnapshotFormatV2 (db.Catalog.SetSnapshotWriteVersion). Pin
+	// db.SnapshotFormatV1 while a build that reads only version 1 may have to read this node's
+	// snapshots -- a periodic backup restored by an older build, or raft followers restoring this
+	// leader's snapshots during a rolling upgrade.
+	SnapshotWriteVersion int
 }
 
 // Service is the htcondordb database service. It serves a catalog of named
@@ -262,6 +268,7 @@ type Service struct {
 	cat          *db.Catalog
 	rpc          *dbrpc.Server
 	defaultTable string
+	snapVersion  int // Config.SnapshotWriteVersion
 	authorize    Authorizer
 	forceReadOn  bool
 	logQueries   bool
@@ -336,6 +343,10 @@ func New(cfg Config) (*Service, error) {
 		return nil, fmt.Errorf("server: opening catalog: %w", err)
 	}
 	step("catalog-open")
+	if err := cat.SetSnapshotWriteVersion(cfg.SnapshotWriteVersion); err != nil {
+		_ = cat.Close()
+		return nil, fmt.Errorf("server: %w", err)
+	}
 	if _, err := cat.EnsureTable(defaultTable); err != nil {
 		_ = cat.Close()
 		return nil, fmt.Errorf("server: ensuring default table: %w", err)
@@ -353,6 +364,7 @@ func New(cfg Config) (*Service, error) {
 		cat:               cat,
 		rpc:               dbrpc.NewServerCatalog(cat),
 		defaultTable:      defaultTable,
+		snapVersion:       cfg.SnapshotWriteVersion,
 		authorize:         cfg.Authorize,
 		forceReadOn:       cfg.ForceReadOnly,
 		logQueries:        cfg.LogQueries,
@@ -462,6 +474,10 @@ const defaultArchiveIndexMinDemand = 100
 
 // Catalog returns the table catalog.
 func (s *Service) Catalog() *db.Catalog { return s.cat }
+
+// SnapshotWriteVersion is Config.SnapshotWriteVersion: 0 for the latest format, or the version
+// pinned for builds that read nothing newer.
+func (s *Service) SnapshotWriteVersion() int { return s.snapVersion }
 
 // DB returns the default table's database (for HA layers that stream commits or
 // drive snapshots). Multi-table HA is not yet wired; HA operates on the default

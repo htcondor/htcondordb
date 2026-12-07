@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/raft"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	"github.com/htcondor/htcondordb/command"
 	"github.com/htcondor/htcondordb/dbpeer"
@@ -187,6 +188,10 @@ func followerCursorFile(cfg *config.Config) string {
 // locally on every node (read-only); writes are proposed to raft and committed by
 // quorum, with non-leaders redirecting clients to the leader.
 func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *config.Config, svc *server.Service, srv *cedarserver.Server, advertise, nodeAddr string) error {
+	wireWrites, err := raftWireWrites(cfg)
+	if err != nil {
+		return err
+	}
 	nodeID := strings.TrimSpace(getStr(cfg, "HTCONDORDB_NODE_ID"))
 	if nodeID == "" {
 		// nodeAddr, not advertise: a node's raft identity must not move when something
@@ -239,25 +244,12 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 	// table-qualified raft batch, applied by the FSM (the store's sole writer) once a
 	// quorum commits. A proposal on a non-leader returns a not-leader error to the client.
 	// Set before serving begins (start runs before d.Serve).
-	svc.RPC().SetProposeHook(func(table string, ops []dbrpc.WriteOp) error {
-		b := consistent.NewBatch()
-		for _, op := range ops {
-			switch op.Kind {
-			case dbrpc.WriteNewClassAd:
-				b.NewClassAdIn(table, op.Key, op.Value)
-			case dbrpc.WriteDestroyClassAd:
-				b.DestroyClassAdIn(table, op.Key)
-			case dbrpc.WriteSetAttribute:
-				b.SetAttributeIn(table, op.Key, op.Name, op.Value)
-			case dbrpc.WriteDeleteAttribute:
-				b.DeleteAttributeIn(table, op.Key, op.Name)
-			}
-		}
-		if b.Empty() {
-			return nil
-		}
-		return coord.Apply(b)
-	})
+	//
+	// A member whose build predates wire records in the raft log would apply a wire-form write as
+	// old-ClassAd text, which cannot hold every value. HTCONDORDB_RAFT_WIRE_WRITES = false keeps
+	// proposals to text during a rolling upgrade; so does a snapshot format pinned to version 1,
+	// which says a build older still may be reading.
+	consistent.InstallProposeHook(svc.RPC(), coord, !wireWrites || svc.SnapshotWriteVersion() == db.SnapshotFormatV1)
 
 	// DBRaft carries the raft transport: hand each accepted CEDAR stream to raft
 	// and block until raft is done with it (so the server keeps the socket open).

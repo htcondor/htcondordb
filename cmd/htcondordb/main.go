@@ -321,6 +321,10 @@ func run() error {
 	traceRequest, traceTrustedPeers, stopTracing := startTracing(cfg, log)
 	defer stopTracing()
 
+	snapVersion, err := snapshotWriteVersion(cfg)
+	if err != nil {
+		return err
+	}
 	svc, err := server.New(server.Config{
 		OnPhase:               boot.record,
 		OnTableOpen:           boot.recordTableOpen,
@@ -356,6 +360,7 @@ func run() error {
 		ArchiveIndexBackfillBytes: archiveIndexBackfillBytes,
 		ArchiveMergeDisabled:      archiveMergeOff,
 		ArchiveMergeBytesPerPass:  archiveMergeBytes,
+		SnapshotWriteVersion:      snapVersion,
 	})
 	if err != nil {
 		return err
@@ -687,6 +692,11 @@ func run() error {
 	if err := ha.start(ctx, d, cfg, svc, srv, advertisedAddr(d, ln), nodeIdentity(d, ln)); err != nil {
 		return err
 	}
+	// Advertise what this server serves, now that the HA mode has configured it: a consistent node
+	// whose propose hook replicates only old-ClassAd text refuses the wire-form NewClassAd writes
+	// its build has, and must not advertise them. Read at each handshake, and none happens before
+	// Serve.
+	sec.SessionAttrs = svc.RPC().SessionAttrs()
 	// Ticking starts once the HA role is settled.
 	sched.Start(scheduleTick)
 
