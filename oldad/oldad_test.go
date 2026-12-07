@@ -182,17 +182,16 @@ func TestParseRefusesWhatTheTextCannotSay(t *testing.T) {
 	}
 }
 
-// ParseOld itself is what Parse exists to stand in for: the evidence that the old reader changes
-// values rather than refusing them.
-func TestParseOldSplicesASemicolonIntoANewline(t *testing.T) {
+// ParseOld itself is what Parse exists to stand in for: the evidence that the old reader cannot
+// read back a string holding a newline. Older classad releases spliced a ';' into it; current
+// ones refuse the text. Either way, Parse reads the value as written.
+func TestParseOldCannotReadANewline(t *testing.T) {
 	ad := classad.New()
 	ad.InsertAttrString("S", "a\nb")
-	back, err := classad.ParseOld(ad.MarshalOld())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s, _ := back.EvaluateAttrString("S"); s != "a;\nb" {
-		t.Fatalf("ParseOld read %q; this test documents that it reads %q", s, "a;\nb")
+	if back, err := classad.ParseOld(ad.MarshalOld()); err == nil {
+		if s, _ := back.EvaluateAttrString("S"); s == "a\nb" {
+			t.Fatal("ParseOld read a string holding a newline exactly; Parse may no longer be needed for it")
+		}
 	}
 	got, err := Parse(ad.MarshalOld())
 	if err != nil {
