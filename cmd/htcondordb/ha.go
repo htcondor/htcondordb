@@ -188,6 +188,10 @@ func followerCursorFile(cfg *config.Config) string {
 // locally on every node (read-only); writes are proposed to raft and committed by
 // quorum, with non-leaders redirecting clients to the leader.
 func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *config.Config, svc *server.Service, srv *cedarserver.Server, advertise, nodeAddr string) error {
+	wireWrites, err := raftWireWrites(cfg)
+	if err != nil {
+		return err
+	}
 	nodeID := strings.TrimSpace(getStr(cfg, "HTCONDORDB_NODE_ID"))
 	if nodeID == "" {
 		// nodeAddr, not advertise: a node's raft identity must not move when something
@@ -242,9 +246,10 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 	// Set before serving begins (start runs before d.Serve).
 	//
 	// A member whose build predates wire records in the raft log would apply a wire-form write as
-	// old-ClassAd text, which cannot hold every value. The setting that keeps snapshots readable
-	// by such a build (HTCONDORDB_SNAPSHOT_WRITE_VERSION = 1) also keeps proposals to text.
-	consistent.InstallProposeHook(svc.RPC(), coord, svc.SnapshotWriteVersion() == db.SnapshotFormatV1)
+	// old-ClassAd text, which cannot hold every value. HTCONDORDB_RAFT_WIRE_WRITES = false keeps
+	// proposals to text during a rolling upgrade; so does a snapshot format pinned to version 1,
+	// which says a build older still may be reading.
+	consistent.InstallProposeHook(svc.RPC(), coord, !wireWrites || svc.SnapshotWriteVersion() == db.SnapshotFormatV1)
 
 	// DBRaft carries the raft transport: hand each accepted CEDAR stream to raft
 	// and block until raft is done with it (so the server keeps the socket open).

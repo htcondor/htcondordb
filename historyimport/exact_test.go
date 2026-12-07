@@ -304,12 +304,32 @@ func TestDBWriterWireAppendMatchesTextAppendsAttributes(t *testing.T) {
 				t.Error("Append removed ClaimId from the caller's ad")
 			}
 
-			bad := histAd(2, 0, "schedA")
-			bad.AST().Attributes = append(bad.AST().Attributes, &ast.AttributeAssignment{Name: "Bad\nName", Value: &ast.IntegerLiteral{Value: 1}})
-			if err := w.Append(context.Background(), "history", bad); !errors.Is(err, oldad.ErrNotExact) {
+			if err := w.Append(context.Background(), "history", withAttr(histAd(2, 0, "schedA"), "Bad\nName")); !errors.Is(err, oldad.ErrNotExact) {
 				t.Fatalf("append of an unwritable name = %v, want ErrNotExact", err)
 			}
 		})
+	}
+}
+
+// withAttr is ad with one more attribute, name = 1, added without the name checks InsertAttr makes.
+func withAttr(ad *classad.ClassAd, name string) *classad.ClassAd {
+	attrs := append([]*ast.AttributeAssignment(nil), ad.AST().Attributes...)
+	attrs = append(attrs, &ast.AttributeAssignment{Name: name, Value: &ast.IntegerLiteral{Value: 1}})
+	return classad.FromAST(&ast.ClassAd{Attributes: attrs})
+}
+
+// A name holding a control character other than a newline reads back through old-ClassAd text, but
+// the wire-form append refuses it. DBWriter refuses it first, as not exact, so the importer skips
+// and keeps the record rather than failing the cycle on the server's refusal.
+func TestDBWriterWireRefusesControlCharacterName(t *testing.T) {
+	cat, err := db.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	ad := withAttr(histAd(1, 0, "schedA"), "A\x01B")
+	if err := rpcWireWriter(t, cat).Append(context.Background(), "history", ad); !errors.Is(err, oldad.ErrNotExact) {
+		t.Fatalf("wire append = %v, want ErrNotExact", err)
 	}
 }
 

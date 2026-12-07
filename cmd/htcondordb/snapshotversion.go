@@ -24,3 +24,19 @@ func snapshotWriteVersion(cfg *config.Config) (int, error) {
 	}
 	return v, nil
 }
+
+// raftWireWrites reads HTCONDORDB_RAFT_WIRE_WRITES: whether a consistent node puts wire records in
+// the raft log. Unset is true. A value that is not a boolean is an error, for the reason
+// snapshotWriteVersion gives: it is set to keep older members' replicas the same as the rest.
+func raftWireWrites(cfg *config.Config) (bool, error) {
+	raw := strings.ToLower(strings.TrimSpace(getStr(cfg, "HTCONDORDB_RAFT_WIRE_WRITES")))
+	switch raw {
+	case "":
+		return true, nil
+	case "true", "yes", "t", "1":
+		return true, nil
+	case "false", "no", "f", "0":
+		return false, nil
+	}
+	return false, fmt.Errorf("HTCONDORDB_RAFT_WIRE_WRITES = %q is not true or false", raw)
+}

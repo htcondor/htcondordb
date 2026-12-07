@@ -61,11 +61,22 @@ func CheckNames(ad *classad.ClassAd, withPrivate bool) error {
 		if !withPrivate && classad.IsPrivateAttribute(attr.Name) {
 			continue
 		}
-		if !topNameExact(attr.Name) {
+		if !topNameExact(attr.Name) || hasControl(attr.Name) {
 			return fmt.Errorf("%w: attribute name %q", ErrNotExact, attr.Name)
 		}
 	}
 	return nil
+}
+
+// hasControl reports whether s holds a control character, which the wire-form writes refuse in an
+// attribute name although old-ClassAd text can carry some of them.
+func hasControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // exprProblem walks e for anything old-ClassAd text renders ambiguously, returning a description

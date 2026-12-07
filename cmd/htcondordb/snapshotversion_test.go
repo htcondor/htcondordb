@@ -33,3 +33,26 @@ func TestSnapshotWriteVersionSetting(t *testing.T) {
 		}
 	}
 }
+
+func TestRaftWireWritesSetting(t *testing.T) {
+	for _, tc := range []struct {
+		body    string
+		want    bool
+		wantErr bool
+	}{
+		{"", true, false},
+		{"HTCONDORDB_RAFT_WIRE_WRITES = true\n", true, false},
+		{"HTCONDORDB_RAFT_WIRE_WRITES = False\n", false, false},
+		{"HTCONDORDB_RAFT_WIRE_WRITES = 0\n", false, false},
+		{"HTCONDORDB_RAFT_WIRE_WRITES = off\n", false, true},
+	} {
+		cfg, err := config.NewFromReaderWithOptions(strings.NewReader(tc.body), config.ConfigOptions{Subsystem: "HTCONDORDB"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := raftWireWrites(cfg)
+		if (err != nil) != tc.wantErr || (err == nil && got != tc.want) {
+			t.Errorf("%q: got %v, %v; want %v, error %v", tc.body, got, err, tc.want, tc.wantErr)
+		}
+	}
+}

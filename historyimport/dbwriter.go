@@ -7,6 +7,7 @@ import (
 
 	"github.com/PelicanPlatform/classad/ast"
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/collections/wire"
 	"github.com/PelicanPlatform/classad/dbrpc"
 
 	"github.com/htcondor/htcondordb/oldad"
@@ -84,11 +85,16 @@ func (d *DBWriter) Append(ctx context.Context, table string, ad *classad.ClassAd
 	return d.appendText(ctx, table, ad)
 }
 
-// appendWire appends through the wire-form archive append. The server refuses a top-level
-// attribute name old-ClassAd text cannot write back; such a record is refused here instead, with
-// an error wrapping oldad.ErrNotExact, so a caller skips and keeps it as it does on the text path.
+// appendWire appends through the wire-form archive append. Two records the server refuses are
+// refused here instead, with the errors the caller classifies, so it skips them as on the text
+// path rather than failing the cycle on them: a value nested too deeply (wrapping
+// dbrpc.ErrTooDeep; the server reports it as a malformed record), and a top-level attribute name
+// old-ClassAd text cannot write back (wrapping oldad.ErrNotExact).
 func (d *DBWriter) appendWire(ctx context.Context, table string, ad *classad.ClassAd) error {
 	pub := withoutPrivate(ad)
+	if err := wire.CheckDepth(pub.AST()); err != nil {
+		return err
+	}
 	if err := oldad.CheckNames(pub, true); err != nil {
 		return err
 	}

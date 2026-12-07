@@ -121,6 +121,16 @@ func (c *Coordinator) handleApply(req, resp *classad.ClassAd, tableWritable func
 		resp.InsertAttrString(AttrErrorString, err.Error())
 		return
 	}
+	// A wire record reaches the log only through the daemon's propose hook, after the dbrpc server
+	// has decoded and checked it. One sent here would be applied unchecked, and by a member that
+	// predates Op.Wire not at all.
+	for _, op := range b.Ops {
+		if len(op.Wire) > 0 {
+			resp.InsertAttrBool(AttrResult, false)
+			resp.InsertAttrString(AttrErrorString, fmt.Sprintf("op on key %q carries a wire record; a DBControl batch carries ads as old-ClassAd text only; batch not applied", op.Key))
+			return
+		}
+	}
 	if t, ok := c.firstReadOnlyTable(b, tableWritable); ok {
 		resp.InsertAttrBool(AttrResult, false)
 		resp.InsertAttrString(AttrErrorString, fmt.Sprintf("read-only table %q: it has an owner (a writer inside the daemon, "+

@@ -163,3 +163,40 @@ func TestTextOnlyHookRefusesWireWrites(t *testing.T) {
 		t.Fatal("the text write did not reach the catalog")
 	}
 }
+
+// A DBControl apply batch carries ads as text only: one carrying a wire record is refused whole,
+// since nothing on that path checks the record.
+func TestControlApplyRefusesWireRecord(t *testing.T) {
+	cat := newCat(t)
+	defer func() { _ = cat.Close() }()
+	noDial := func(context.Context, string, time.Duration) (*stream.Stream, error) {
+		return nil, errors.New("no peers")
+	}
+	c, err := NewCoordinator(CoordinatorConfig{
+		NodeID: "n1", Advertise: "127.0.0.1:1", Catalog: cat, Dial: noDial,
+		DataDir: t.TempDir(), Bootstrap: true, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if _, err := c.WaitForLeader(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	ad := multiLineAd(t)
+	req, err := BuildApplyRequest(NewBatch().
+		NewClassAdIn("ads", "2.0", `Owner = "bob"`).
+		NewClassAdWireIn("ads", "1.0", ad.MarshalOld(), wire.EncodeInline(nil, ad.AST())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := c.HandleControl(req)
+	if ok, _ := resp.EvaluateAttr(AttrResult).BoolValue(); ok {
+		t.Fatal("apply of a batch carrying a wire record succeeded")
+	}
+	if d, ok := cat.Table("ads"); ok {
+		if _, found := d.LookupClassAd("2.0"); found {
+			t.Fatal("part of the refused batch was applied")
+		}
+	}
+}

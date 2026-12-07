@@ -65,6 +65,7 @@ func TestTooDeepRecordDoesNotWedgeImporter(t *testing.T) {
 	}{
 		{"in-process", func(_ *testing.T, cat *db.Catalog) Writer { return &ArchiveWriter{Cat: cat} }},
 		{"dbrpc", rpcWriter},
+		{"dbrpc-wire", rpcWireWriter},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cat, err := db.OpenCatalog(t.TempDir())
