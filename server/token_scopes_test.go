@@ -297,7 +297,8 @@ func mustConnect(h *scopesHarness, srv *cedarserver.Server, scopes []string) *db
 // across a restart -- is still served at READ.
 func TestTokenScopesSurviveSessionResumption(t *testing.T) {
 	h := newScopesHarness(t)
-	srv := h.server(security.NewSessionCache())
+	serverCache := security.NewSessionCache()
+	srv := h.server(serverCache)
 	clientCache := security.NewSessionCache()
 	token := h.token([]string{"READ"})
 
@@ -326,10 +327,10 @@ func TestTokenScopesSurviveSessionResumption(t *testing.T) {
 	})
 
 	t.Run("persisted", func(t *testing.T) {
-		// A server stores the sessions it negotiates in the process-wide cache. Round-trip this
+		// A server stores the sessions it negotiates in its own session cache. Round-trip this
 		// one through the record SEC_PERSIST_SESSIONS writes and reads back at the next start,
 		// into a fresh cache, and drop the live copy so only the restored one can be resumed.
-		live, ok := security.GetSessionCache().Lookup(neg.SessionId)
+		live, ok := serverCache.Lookup(neg.SessionId)
 		if !ok {
 			t.Fatal("the server cached no session")
 		}
@@ -337,7 +338,7 @@ func TestTokenScopesSurviveSessionResumption(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		security.GetSessionCache().Invalidate(neg.SessionId)
+		serverCache.Invalidate(neg.SessionId)
 		cache := security.NewSessionCache()
 		cache.Store(restored)
 		if got := resume(t, h.server(cache)); got != (access{}) {
