@@ -2,6 +2,7 @@ package schedule
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -223,8 +224,9 @@ func TestDropHoldsMutableTargetUntilServerFinishes(t *testing.T) {
 
 // Nothing a client can write into a table named schedules makes the scheduler adopt it: the
 // adoption record lives outside that table, in one the daemon owns from start-up. Here a WRITE
-// session writes the very row the scheduler itself once used as its marker (a system key), and
-// rows that look like schedules; neither CREATE's re-check nor a restart adopts them.
+// session tries to write the very row the scheduler itself once used as its marker (a system
+// key), which the server refuses, and then writes rows that look like schedules; neither
+// CREATE's re-check nor a restart adopts them.
 func TestClientWrittenMarkerIsNotTrusted(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.cat.CreateTable(repl.ScheduleTable); err != nil {
@@ -240,7 +242,13 @@ func TestClientWrittenMarkerIsNotTrusted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.NewClassAd(ctx, db.SystemKey("htcondordb-schedules"), "ScheduleFormat = 1"); err != nil {
+	if err := tx.NewClassAd(ctx, db.SystemKey("htcondordb-schedules"), "ScheduleFormat = 1"); !errors.Is(err, dbrpc.ErrSystemKey) {
+		t.Fatalf("writing the scheduler's system-key marker: got %v, want %v", err, dbrpc.ErrSystemKey)
+	}
+	if err := tx.Abort(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if tx, err = cl.BeginTable(ctx, repl.ScheduleTable); err != nil {
 		t.Fatal(err)
 	}
 	row := fmt.Sprintf("ScheduleFormat = 1\nName = \"forged\"\nEvery = 3600\nStatement = %q\nTarget = \"daily\"\nSource = \"jobs\"\nCreatedBy = \"admin@pool\"", rollup)
