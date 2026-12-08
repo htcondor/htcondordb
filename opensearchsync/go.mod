@@ -9,16 +9,16 @@ go 1.26.0
 toolchain go1.27.0
 
 require (
-	github.com/PelicanPlatform/classad v0.54.0
-	github.com/PelicanPlatform/classad/db v0.54.0
-	github.com/PelicanPlatform/classad/dbrpc v0.54.0
-	github.com/htcondor/cedar v0.7.22
+	github.com/PelicanPlatform/classad v0.54.1
+	github.com/PelicanPlatform/classad/db v0.54.1
+	github.com/PelicanPlatform/classad/dbrpc v0.54.1
+	github.com/htcondor/cedar v0.7.24
 	github.com/htcondor/golang-htcondor v0.31.0
 	github.com/opensearch-project/opensearch-go/v4 v4.8.3
 )
 
 require (
-	github.com/PelicanPlatform/classad/collections v0.54.0 // indirect
+	github.com/PelicanPlatform/classad/collections v0.54.1 // indirect
 	github.com/RoaringBitmap/roaring/v2 v2.29.0 // indirect
 	github.com/bbockelm/gosssd v0.0.4 // indirect
 	github.com/bits-and-blooms/bitset v1.24.4 // indirect
