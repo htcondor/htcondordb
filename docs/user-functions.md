@@ -714,6 +714,10 @@ memBucket(NoSuchAttr)      undefined
 memBucket(0)               error
 ```
 
+A larger example, a full daily per-project accounting report built from fourteen
+script functions and a schedule, is in
+[`examples/chtc-daily-report`](../examples/chtc-daily-report/).
+
 ## Writing a module
 
 Any language that compiles to WebAssembly. The contract a module has to meet —

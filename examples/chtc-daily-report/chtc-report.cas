@@ -1,0 +1,112 @@
+# ClassAd Script functions for the CHTC daily per-project report
+# (JobAccounting's ChtcScheddCpuFilter, "Projects" table).
+#
+# Each function is pure: it reads only its arguments, never the job ad. Queries pass
+# the attributes in, and the daemon evaluates the calls per row on the vectorized path.
+
+# adstash's RecordTime: CompletionDate when the job completed, else EnteredCurrentStatus.
+def recordTime(completion, ecs):
+    if completion isnt undefined && completion > 0:
+        return completion
+    return ecs
+
+# The ES runtime field FlooredRequest<R>: the provisioned amount when it is below the request.
+def floored(req, prov):
+    if req is undefined:
+        return undefined
+    if prov isnt undefined && prov < req:
+        return prov
+    return req
+
+# CPUs charged for a job: the floored request, at least 1.
+def cpus(req, prov):
+    c = floored(req, prov)
+    if c is undefined:
+        return undefined
+    if c < 1:
+        return 1
+    return c
+
+# Wall-clock time lost to earlier execution attempts.
+def badWall(starts, rwct, committed, lastrwct):
+    if (starts ?: 0) > 1 && (rwct ?: 0) > 0 && rwct != (committed ?: 0):
+        return rwct - int(lastrwct ?: (committed ?: 0))
+    return 0
+
+def badStarts(starts, rwct, committed):
+    if (starts ?: 0) > 1 && (rwct ?: 0) > 0 && rwct != (committed ?: 0):
+        return starts - 1
+    return 0
+
+# A short job ran for under a minute.
+def isShort(committed, rectime, curstart):
+    if committed isnt undefined && committed > 0:
+        return committed < 60
+    if rectime is undefined || curstart is undefined:
+        return undefined
+    return rectime - curstart < 60
+
+# The run time the distribution columns are taken over: non-short, non-removed jobs.
+def longTime(committed, short, status):
+    if short =?= false && status != 3:
+        return committed
+    return undefined
+
+def isCkpt(wtto, resumable, sigexit, exitcode):
+    if toUpper(wtto ?: "") == "ON_EXIT_OR_EVICT" && (resumable ?: false):
+        return true
+    if (sigexit ?: false) || exitcode isnt undefined:
+        return true
+    return false
+
+# CHTC job units: 1 CPU, 4 GB memory or 4 GB disk per unit, whichever is largest, rounded up.
+def jobUnits(rwct, c, memmb, diskkb):
+    if (rwct ?: 0) <= 0:
+        return undefined
+    c = c ?: 1
+    memgb = (memmb ?: 1024) / 1024.0
+    diskgb = (diskkb ?: 1048576) / 1048576.0
+    u = max({max({1, c}), max({0, memgb / 4}), max({0, diskgb / 4})})
+    return int(ceiling(u))
+
+# Files and bytes moved, from a Transfer{Input,Output}Stats nested ad: every attribute whose
+# name ends in FilesCountTotal / SizeBytesTotal, whatever the plugin.
+def xferFiles(stats):
+    if stats is undefined:
+        return undefined
+    n = 0
+    for k in attrs(stats):
+        if regexp("FilesCountTotal$", k, "i"):
+            n += stats[k] ?: 0
+    return n
+
+def xferBytes(stats, cedarbytes):
+    if stats is undefined:
+        return undefined
+    n = 0
+    for k in attrs(stats):
+        if regexp("SizeBytesTotal$", k, "i"):
+            n += stats[k] ?: 0
+    if stats.CedarSizeBytesTotal is undefined:
+        n += cedarbytes ?: 0
+    return n
+
+def osdfFiles(stats):
+    if stats is undefined:
+        return 0
+    return (stats.OsdfFilesCountTotal ?: 0) + (stats.StashFilesCountTotal ?: 0)
+
+def osdfBytes(stats):
+    if stats is undefined:
+        return 0
+    return (stats.OsdfSizeBytesTotal ?: 0) + (stats.StashSizeBytesTotal ?: 0)
+
+# Activation durations are trusted only from HTCondor 9.5.0 on, and only when sane.
+def actOk(start, curstart, act, setup):
+    cutoff = 1642053600
+    s = start
+    if curstart isnt undefined && curstart != 0:
+        s = curstart
+    if s is undefined || act is undefined || setup is undefined:
+        return false
+    return s > cutoff && act < cutoff - 86400 && setup < cutoff - 86400
