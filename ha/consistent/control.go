@@ -32,6 +32,8 @@ const (
 	// AttrTableACL, on a register or announce request, is the version of the table-ACL protocol
 	// the member enforces (absent: none, an older build).
 	AttrTableACL = "TableACL"
+	// AttrTableACLKeyID, on an announce request, names the table-ACL key the member holds.
+	AttrTableACLKeyID = "TableACLKeyID"
 
 	OpLeader   = "leader"
 	OpRegister = "register"
@@ -41,12 +43,14 @@ const (
 	OpAnnounce = "announce"
 )
 
-// BuildAnnounceRequest builds a member's announcement of the table-ACL version it enforces.
-func BuildAnnounceRequest(id string, tableACL int) *classad.ClassAd {
+// BuildAnnounceRequest builds a member's announcement of the table-ACL version it enforces and
+// the id of the table-ACL key it holds.
+func BuildAnnounceRequest(id string, tableACL int, keyID string) *classad.ClassAd {
 	ad := classad.New()
 	ad.InsertAttrString(AttrControlOp, OpAnnounce)
 	ad.InsertAttrString(AttrPeerID, id)
 	ad.InsertAttr(AttrTableACL, int64(tableACL))
+	ad.InsertAttrString(AttrTableACLKeyID, keyID)
 	return ad
 }
 
@@ -113,6 +117,9 @@ func (c *Coordinator) HandleControlGated(req *classad.ClassAd, tableWritable fun
 		c.handleRegister(req, resp)
 	case OpAnnounce:
 		c.noteTableACL(req)
+		if c.cfg.AnnounceReply != nil && c.IsLeader() {
+			c.cfg.AnnounceReply(resp)
+		}
 		resp.InsertAttrBool(AttrResult, true)
 	case OpApply:
 		c.handleApply(req, resp, tableWritable, batchGate)
@@ -153,8 +160,9 @@ func (c *Coordinator) noteTableACL(req *classad.ClassAd) {
 	if !ok {
 		return
 	}
+	keyID, _ := req.EvaluateAttrString(AttrTableACLKeyID)
 	c.mu.Lock()
-	c.aclMembers[id] = int(v)
+	c.aclMembers[id] = MemberACL{Version: int(v), KeyID: keyID}
 	c.mu.Unlock()
 }
 

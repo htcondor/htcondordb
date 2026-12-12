@@ -50,10 +50,9 @@ type CoordinatorConfig struct {
 	// must not change through this path either. Must be safe for concurrent use.
 	TableWritable func(table string) bool
 
-	// OnApply, if set, is called after the FSM applies a batch, for every row a NewClassAd op
-	// wrote, with the table and key and the row as applied. It is how a node learns that a row
-	// came through the raft log (see the daemon's table-ACL adoption token).
-	OnApply func(table, key string, ad *classad.ClassAd)
+	// AnnounceReply, if set, adds to the reply to a member's announcement (OpAnnounce) what the
+	// leader hands its members: the daemon's table-ACL key.
+	AnnounceReply func(resp *classad.ClassAd)
 
 	// Timeout bounds raft Apply / membership operations (default 10s).
 	Timeout time.Duration
@@ -77,8 +76,8 @@ type Coordinator struct {
 
 	mu      sync.Mutex
 	members map[raft.ServerID]raft.ServerAddress // registered members (bootstrap tracking)
-	// aclMembers holds the table-ACL version each member announced (OpRegister, OpAnnounce).
-	aclMembers map[string]int
+	// aclMembers holds what each member announced (OpRegister, OpAnnounce).
+	aclMembers map[string]MemberACL
 }
 
 // NewCoordinator constructs the raft node, its CEDAR transport, and (on the
@@ -115,7 +114,6 @@ func NewCoordinator(cfg CoordinatorConfig) (*Coordinator, error) {
 	hlog := hclog.New(&hclog.LoggerOptions{Name: "raft", Level: hclog.Warn, Output: os.Stderr})
 
 	fsm := NewFSM(cfg.Catalog, cfg.DefaultTable)
-	fsm.onApply = cfg.OnApply
 	layer := NewStreamLayer(cfg.Advertise, cfg.Dial)
 	trans := raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{
 		Stream:  layer,
@@ -159,7 +157,7 @@ func NewCoordinator(cfg CoordinatorConfig) (*Coordinator, error) {
 		store:      store,
 		snaps:      snaps,
 		members:    map[raft.ServerID]raft.ServerAddress{},
-		aclMembers: map[string]int{},
+		aclMembers: map[string]MemberACL{},
 	}
 
 	if err := c.maybeBootstrap(); err != nil {
@@ -265,13 +263,21 @@ func (c *Coordinator) Voters() []string {
 	return out
 }
 
-// AnnouncedTableACL returns the table-ACL version member id announced to this node, and whether
-// it announced one.
-func (c *Coordinator) AnnouncedTableACL(id string) (int, bool) {
+// MemberACL is what a member last announced about table ACLs.
+type MemberACL struct {
+	// Version is the table-ACL version it enforces.
+	Version int
+	// KeyID names the table-ACL key it holds ("" for none).
+	KeyID string
+}
+
+// AnnouncedTableACL returns what member id last announced to this node about table ACLs, and
+// whether it announced anything.
+func (c *Coordinator) AnnouncedTableACL(id string) (MemberACL, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	v, ok := c.aclMembers[id]
-	return v, ok
+	m, ok := c.aclMembers[id]
+	return m, ok
 }
 
 // IsLeader reports whether this node is the current raft leader.

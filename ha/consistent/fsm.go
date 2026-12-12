@@ -18,9 +18,6 @@ import (
 type FSM struct {
 	cat          *db.Catalog
 	defaultTable string // table an op with an empty Table name targets
-	// onApply, if set, sees every row a NewClassAd op wrote, after its table's transaction
-	// committed (CoordinatorConfig.OnApply).
-	onApply func(table, key string, ad *classad.ClassAd)
 }
 
 // NewFSM builds an FSM over cat. defaultTable is where table-unqualified ops apply
@@ -66,16 +63,6 @@ func (f *FSM) applyBatch(b *Batch) error {
 		}
 		if err := applyOps(d, byTable[t]); err != nil {
 			return err
-		}
-		if f.onApply != nil {
-			for _, op := range byTable[t] {
-				if op.Kind != OpNewClassAd {
-					continue
-				}
-				if ad, err := op.ad(); err == nil {
-					f.onApply(t, op.Key, ad)
-				}
-			}
 		}
 	}
 	return nil

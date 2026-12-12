@@ -569,7 +569,7 @@ func TestACLClaims(t *testing.T) {
 	if !acc.Insert || !acc.Update || !acc.Delete || !acc.Select {
 		t.Errorf("claimer's access = %+v", acc)
 	}
-	if !a.DDLGateFor(authed(ownerUser))("iri_new") || a.DDLGateFor(authed(bobUser))("iri_new") {
+	if !a.DDLGateFor(LevelWrite, authed(ownerUser))("iri_new") || a.DDLGateFor(LevelWrite, authed(bobUser))("iri_new") {
 		t.Error("DDL gate does not follow the stored owner")
 	}
 	acc = a.AccessFor(LevelWrite, authed(bobUser))("iri_new")

@@ -245,11 +245,21 @@ Leader-follower followers replicate it before every other table; in consistent
 mode a statement is a raft batch proposed by the leader. Other nodes refuse
 statements with `NotLeader` and the leader's address.
 
-The daemon trusts a `table_acls` only when it holds the adoption token kept in
-`table_acls.trust` under the database directory. A `table_acls` with rows and no
-trusted token is not adopted: the daemon logs it at Error, applies no stored
-record, refuses every statement with `NotAdopted`, and reports it in
-`htcondordb_acl_lint`. Drop or rename the table to recover.
+Every row of `table_acls` carries a seal made with the ACL key, which the daemon
+keeps in `table_acls.trust` under the database directory and in no table. A
+follower takes the key from its leader when it announces itself before each
+replication session; a raft member takes it from the raft leader. A leader from
+before table ACLs has no key to give.
+
+A `table_acls` holding a row whose seal the daemon's key does not verify is not
+adopted: the daemon logs it at Error, applies no stored record, refuses every
+statement with `NotAdopted`, and reports it in `htcondordb_acl_lint`. This
+covers rows replicated from, or committed through, a leader from before table
+ACLs, and a restored snapshot taken before table ACLs or on a daemon with
+another key. To recover, a DAEMON session drops the table (`DROP TABLE
+table_acls`); the next statement starts a new one. To keep the records of a
+snapshot restored on another host, copy that host's `table_acls.trust` into the
+database directory before starting the daemon.
 
 New tables may not take a name beginning `htcondordb_`, or `table_acls`.
 Existing tables with such a name keep working and are listed by lint.

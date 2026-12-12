@@ -509,7 +509,7 @@ are no new `htcondordb-cli` subcommands; htcondordb-cli runs SQL and wires `ACLC
 
 Why not the `DBSession` path: `dbrpc` carries no SQL, so "the query path" would mean new admin
 actions in `dbrpc`. Their levels are static per action (`requestLevels`), while these decisions
-depend on ownership, `ALLOW_*` identity matching, the audit journal and the adoption token, all
+depend on ownership, `ALLOW_*` identity matching, the audit journal and the ACL key, all
 of which live in htcondordb; and they would add to a protocol other people's clients speak. The
 cost is that the REPL dials a second connection for an ACL statement, as it does for
 `CREATE SCHEDULE`. `SET ROLE` is the exception (§7.2).
@@ -671,13 +671,35 @@ Why a table rather than per-table metadata files (`indexcfg.json`, `archiveconfi
 - **An ACL must exist before its table does** (the claim, §8), and must survive `DROP`. Metadata
   in a table's directory does neither.
 
-**Adoption.** A `table_acls` a client created before the daemon claimed the name looks the same as
-the daemon's. The scheduler solved this for `schedule_meta` (`schedule/trust.go`): a meta record
-carries a random token, and the daemon trusts the table only when the token matches the one in a
-file under `HTCONDORDB_DIR`. `table_acls` uses the same `TrustStore`. A `table_acls` holding rows
-and no trusted token is not adopted: the daemon logs it at Error, serves config-only ACLs, reports
-it in lint, and refuses every ACL statement until an administrator drops or renames the table. It
-does not stop the daemon: a daemon that will not start cannot be used to repair what stops it.
+**Provenance.** `table_acls` reaches a node by replication, through the raft log, and in
+snapshots, and each of those can also carry rows no ACL-aware daemon wrote: a daemon from before
+table ACLs treats `table_acls` as an ordinary table that any WRITE session can fill, read and copy.
+So a row never vouches for itself. Every row the daemon writes carries `Seal`, an HMAC-SHA256 of
+the row's canonical form (the meta row's key id, or the record as parsed, so re-encoding on the
+way does not change it) under the ACL key: random bytes kept in `table_acls.trust` under
+`HTCONDORDB_DIR` and in no table. The meta row names the key by `KeyID`, a hash of it.
+
+A node adopts `table_acls` when it holds no rows, or when every row's seal verifies under its key.
+The key is made only by a node's own first write of an empty `table_acls` (standalone, a
+leader-follower leader at start-up, a raft leader on a member's first announcement). Another node
+takes it only from its leader: a follower in the reply to the `DBTableACL` announcement it makes
+before each replication session, a raft member in the reply to its `DBControl` announcement. Both
+replies go to DAEMON sessions only. A leader from before table ACLs answers neither, so its
+followers and members hold no key and adopt nothing it replicates. A row a client wrote through
+such a leader, a snapshot taken before table ACLs, and a snapshot from a daemon with another key
+all fail the seal.
+
+A `table_acls` that is not adopted makes the daemon log at Error, serve config-only ACLs, report it
+in lint, and refuse every ACL statement with `NotAdopted`. It does not stop the daemon: a daemon
+that will not start cannot be used to repair what stops it. The recovery is `DROP TABLE
+table_acls` from a DAEMON session, which the DDL gate admits only while the table is not adopted;
+the next statement starts a table under the node's key. A snapshot restored on another host keeps
+its records when that host's `table_acls.trust` is copied into the database directory first.
+
+Known limit: a seal does not say which revision of a row is current. A client of a leader from
+before table ACLs that read a sealed row could write that row back after it changed. Mixed-version
+clusters exist only during an upgrade, and the gate in §14 refuses read-narrowing statements while
+any member has not announced.
 
 ### 12.2 The registry
 
@@ -756,18 +778,19 @@ and the record's `ChangedBy`/`ChangedAt`/`Revision` remain.
 - **Backup and restore to an older version.** A snapshot includes `table_acls`. A release without
   ACL support treats it as a table and enforces only config owners; read-side rules have no older
   equivalent. Before rolling back, `.acl` prints the `_OWNER` lines that keep owners enforced.
-- **Reserved names one release ahead.** Phase 0 makes `table_acls` daemon-owned (created with its
-  adoption token) and reserves the catalog names (`htcondordb_acl`, `htcondordb_policies`,
-  `htcondordb_rls`, `htcondordb_impersonation`, `htcondordb_acl_lint`) and the `htcondordb_` prefix
-  for new tables, one release before anything reads `table_acls`. Rows clients wrote into it under
-  an older release would otherwise be trusted on re-upgrade, because the adoption token is per
-  table. Existing tables with the prefix keep working and are listed by lint.
+- **Phases 0 and 1 land together.** `table_acls` is daemon-owned and the catalog names
+  (`htcondordb_acl`, `htcondordb_policies`, `htcondordb_rls`, `htcondordb_impersonation`,
+  `htcondordb_acl_lint`) and the `htcondordb_` prefix are reserved for new tables in the same
+  release that reads `table_acls`. Mixed versions are handled by provenance (§12.1), not by
+  release ordering: a row an older release let a client write into `table_acls` -- before an
+  upgrade, on a downgraded node, or on an older leader -- carries no seal under the daemon's key
+  and is never applied. Existing tables with the prefix keep working and are listed by lint.
 - **`HTCONDORDB_TABLE_<NAME>_OWNER`** keeps its meaning and becomes the config source of `Owner`.
 
 ## 15. Phased plan and tests
 
-**Phase 0 — reserve and explain (htcondordb only).** `table_acls` daemon-owned with its adoption
-token; catalog names and prefix reserved; `server.Peer` split into `Session`/`Acting` (§7.3);
+**Phase 0 — reserve and explain (htcondordb only), released with phase 1.** `table_acls`
+daemon-owned with sealed rows (§12.1); catalog names and prefix reserved; `server.Peer` split into `Session`/`Acting` (§7.3);
 catalog tables over today's config and in-process owners; `.acl`, `.access explain`; `repl` parses
 the new statements and reports them unsupported. No behaviour change.
 
@@ -823,7 +846,9 @@ projects; writer counting, HA digests, derivative and archive-filter checks.
 - **HA mixed-version.** A change on the leader is enforced on the follower after replication; a
   promoted follower keeps it; a non-announcing member blocks read-narrowing statements; a
   non-announcing follower is refused replication once read-side rules exist.
-- **Adoption.** A pre-existing foreign `table_acls` is not adopted and the daemon still starts.
+- **Provenance.** A `table_acls` written by a client -- before an upgrade, through an older leader
+  or raft leader, or in a restored snapshot -- is not adopted, the daemon still starts, and a
+  DAEMON session can drop it.
 - **Audit.** Every change and refusal yields exactly one journal record with both identities.
 
 ## 16. Open questions for Brian

@@ -214,7 +214,7 @@ func (s *Service) ExplainAccess(q AccessQuestion) (string, error) {
 				why = grantSrc(bit)
 			}
 		case "ddl":
-			gate := a.DDLGateFor(peer)(q.Table)
+			gate := a.DDLGateFor(level, peer)(q.Table)
 			yes = gate && level >= LevelWrite
 			switch {
 			case level < LevelWrite:

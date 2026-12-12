@@ -72,7 +72,7 @@ func (h *haRuntime) writesLocally() bool {
 func (h *haRuntime) aclNarrowGate(members *aclMembers) func() error {
 	return func() error {
 		if h.coord != nil {
-			return consistentNarrowGate(h.coord)()
+			return consistentNarrowGate(h.coord, h.aclKeyID)()
 		}
 		return members.narrowGate()
 	}
@@ -197,13 +197,10 @@ func (h *haRuntime) startFollower(ctx context.Context, d *daemon.Daemon, cfg *co
 	return nil
 }
 
-// observeReplicated hands a replicated row to the schedule trust store.
+// observeReplicated hands a replicated row to the schedule trust store. A table_acls row is not
+// handed to anything: its seal, checked against the key the leader gave this follower, is what
+// says who wrote it (aclStore.read).
 func (h *haRuntime) observeReplicated(table, key string, ad *classad.ClassAd) error {
-	if h.aclStore != nil {
-		if err := h.aclStore.trust.ObserveReplicated(table, key, ad); err != nil {
-			return err
-		}
-	}
 	if h.scheduleTrust == nil {
 		return nil
 	}
@@ -211,13 +208,29 @@ func (h *haRuntime) observeReplicated(table, key string, ad *classad.ClassAd) er
 }
 
 // announceToLeader tells the leader, over DBTableACL, which table-ACL version this follower
-// enforces. Failures are logged at debug level: an older leader has no such command.
+// enforces, and takes the table-ACL key from its reply. Failures are logged at debug level: an
+// older leader has no such command, and then this follower holds no key and applies no stored
+// ACL it replicates.
 func (h *haRuntime) announceToLeader(ctx context.Context, cfg *config.Config) {
 	req := classad.New()
 	req.InsertAttrString("Action", "announce")
 	req.InsertAttr("TableACL", server.ACLProtocolVersion)
-	if _, err := exchangeAd(ctx, cfg, h.leaderAddr, command.DBTableACL, req); err != nil {
+	resp, err := exchangeAd(ctx, cfg, h.leaderAddr, command.DBTableACL, req)
+	if err != nil {
 		slog.Debug("table ACLs: announcing to the leader failed", "leader", h.leaderAddr, "err", err.Error())
+		return
+	}
+	h.takeACLKey(resp)
+}
+
+// takeACLKey adopts the table-ACL key a leader's reply to an announcement carries.
+func (h *haRuntime) takeACLKey(resp *classad.ClassAd) {
+	key, _ := resp.EvaluateAttrString(attrACLKey)
+	if key == "" || h.aclStore == nil {
+		return
+	}
+	if err := h.aclStore.setKey(key); err != nil {
+		slog.Error("table ACLs: the leader's key was not stored", "err", err.Error())
 	}
 }
 
@@ -401,11 +414,11 @@ func (h *haRuntime) coordinatorHooks(svc *server.Service, cc *consistent.Coordin
 	// A write batch over DBControl must not reach a table an in-process writer owns, any
 	// more than a dbrpc write may (server.Service.ServeOptions).
 	cc.TableWritable = func(table string) bool { return svc.ACLs().Writable(table, "") }
-	// A table_acls row that came through the raft log was proposed by a leader's daemon:
-	// trust its adoption token, as a follower trusts the replicated one.
-	cc.OnApply = func(table, key string, ad *classad.ClassAd) {
+	// The leader hands its table-ACL key to each member that announces (DAEMON only), making one
+	// if it has none and table_acls is empty; rows the log carries apply only under it.
+	cc.AnnounceReply = func(resp *classad.ClassAd) {
 		if h.aclStore != nil {
-			_ = h.aclStore.trust.ObserveReplicated(table, key, ad)
+			h.aclStore.addKeyTo(resp)
 		}
 	}
 }

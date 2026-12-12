@@ -300,8 +300,8 @@ func TestACLAdoption(t *testing.T) {
 	}
 }
 
-// TestACLStoreFollowsTable: the registry follows rows that arrive in table_acls without the
-// controller (replication, raft), through its watch.
+// TestACLStoreFollowsTable: the registry follows sealed rows that arrive in table_acls without
+// the controller (replication, raft), through its watch.
 func TestACLStoreFollowsTable(t *testing.T) {
 	n := newACLNode(t, t.TempDir(), true)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -309,8 +309,12 @@ func TestACLStoreFollowsTable(t *testing.T) {
 	go n.store.run(ctx)
 	d, _ := n.svc.Catalog().Table(server.TableACLsTable)
 	rec := &server.ACLRecord{Table: "unowned", Grants: map[string]server.Grant{}, Revision: 1}
+	ad, err := rec.SealedAd(n.store.key()) // as the leader wrote it
+	if err != nil {
+		t.Fatal(err)
+	}
 	tx := d.Begin()
-	tx.NewClassAd(server.ACLKey("unowned"), rec.Ad())
+	tx.NewClassAd(server.ACLKey("unowned"), ad)
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -531,6 +535,7 @@ func TestACLLeaderFollowerReplication(t *testing.T) {
 	var dials atomic.Int64
 	dial := func(context.Context) (*dbrpc.Client, error) {
 		dials.Add(1)
+		leader.announceFrom(t, h) // as startFollower does before every session
 		return leader.replicationClient(t, follower), nil
 	}
 	r, err := leaderfollower.NewReplicator(followerConfig(follower, h, dial))
@@ -543,6 +548,9 @@ func TestACLLeaderFollowerReplication(t *testing.T) {
 	})
 	if adopted, problem := follower.svc.ACLs().Adoption(); !adopted {
 		t.Errorf("follower did not adopt the replicated table: %s", problem)
+	}
+	if k := follower.store.key(); k == nil || server.ACLKeyID(k) != server.ACLKeyID(leader.store.key()) {
+		t.Error("the follower does not hold the leader's key, so a promoted follower would not adopt the table")
 	}
 	// A change on the leader reaches the follower, and a row written after the session started
 	// arrives through the same session.
@@ -626,6 +634,19 @@ func TestACLOlderFollowerReplicationStable(t *testing.T) {
 			t.Errorf("the follower created a table for the virtual name %q", name)
 		}
 	}
+}
+
+// announceFrom sends n the announcement a follower with runtime h sends before each session, and
+// has h take the key from the reply.
+func (n *aclNode) announceFrom(t *testing.T, h *haRuntime) {
+	t.Helper()
+	req := aclAd(repl.ACLRequest{Action: "announce"})
+	req.InsertAttr("TableACL", server.ACLProtocolVersion)
+	resp := n.ctl.handle(req, peerOf(aclDmn), server.LevelDaemon, false)
+	if ok, _ := resp.EvaluateAttrBool("Ok"); !ok {
+		t.Fatalf("announcement refused: %s", resp)
+	}
+	h.takeACLKey(resp)
 }
 
 // replicationClient opens a DAEMON connection to n, served as a follower's replication session
@@ -766,16 +787,18 @@ func TestACLClaimRaceConsistent(t *testing.T) {
 	type node struct {
 		*aclNode
 		coord *consistent.Coordinator
+		h     *haRuntime
 	}
 	var nodes []node
 	for i, id := range []string{"n1", "n2", "n3"} {
 		an := newACLNode(t, t.TempDir(), false)
-		var store = an.store
-		c, err := consistent.NewCoordinator(consistent.CoordinatorConfig{
+		h := &haRuntime{aclStore: an.store}
+		cc := consistent.CoordinatorConfig{
 			NodeID: id, Advertise: id, Catalog: an.svc.Catalog(), Dial: dial, DataDir: t.TempDir(),
 			Bootstrap: i == 0, Timeout: 10 * time.Second, Logger: quietLog(),
-			OnApply: func(table, key string, ad *classad.ClassAd) { _ = store.trust.ObserveReplicated(table, key, ad) },
-		})
+		}
+		h.coordinatorHooks(an.svc, &cc)
+		c, err := consistent.NewCoordinator(cc)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -791,11 +814,12 @@ func TestACLClaimRaceConsistent(t *testing.T) {
 			addr, _ := c.LeaderAddr()
 			return false, addr
 		}
-		an.ctl.narrowGate = consistentNarrowGate(c)
+		h.coord = c
+		an.ctl.narrowGate = consistentNarrowGate(c, h.aclKeyID)
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
 		go an.store.run(ctx)
-		nodes = append(nodes, node{an, c})
+		nodes = append(nodes, node{an, c, h})
 	}
 	if _, err := nodes[0].coord.WaitForLeader(10 * time.Second); err != nil {
 		t.Fatal(err)
@@ -803,6 +827,15 @@ func TestACLClaimRaceConsistent(t *testing.T) {
 	for _, id := range []string{"n2", "n3"} {
 		if err := nodes[0].coord.RegisterPeer(id, id); err != nil {
 			t.Fatal(err)
+		}
+	}
+	// Each member announces to the leader and takes its key, as announceLoop does.
+	for _, nd := range nodes[1:] {
+		resp := nodes[0].coord.HandleControl(consistent.BuildAnnounceRequest(nd.coord.NodeID(),
+			consistent.TableACLVersion, nd.h.aclKeyID()))
+		nd.h.takeACLKey(resp)
+		if nd.store.key() == nil {
+			t.Fatalf("%s did not get the leader's key", nd.coord.NodeID())
 		}
 	}
 

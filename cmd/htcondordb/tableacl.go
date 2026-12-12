@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -42,8 +43,8 @@ const (
 	auditACLEnforcement = "app.htcondordb.acl.enforcement"
 )
 
-// aclTrustFile is the adoption token's file under the database directory.
-const aclTrustFile = "table_acls.trust"
+// aclKeyFile holds the ACL key (server/acl_seal.go) under the database directory.
+const aclKeyFile = "table_acls.trust"
 
 // aclPollInterval is how often the store re-reads table_acls besides its watch: a safety net
 // for what a watch does not report (the table dropped and created again, a restore).
@@ -51,19 +52,18 @@ const aclPollInterval = 5 * time.Second
 
 // aclStore keeps the registry's stored input in step with table_acls and writes its rows.
 type aclStore struct {
-	cat   *db.Catalog
-	acls  *server.TableACLs
-	trust *schedule.TrustStore
-	log   *slog.Logger
+	cat  *db.Catalog
+	acls *server.TableACLs
+	// keys holds the ACL key every row is sealed under, in aclKeyFile. Only this node's own
+	// first write of an empty table_acls makes one; a follower or raft member takes its leader's.
+	keys *schedule.TrustStore
+	log  *slog.Logger
 
 	// writes reports whether this node takes ACL statements, and if not, who does.
 	writes func() (ok bool, leader string)
 	// coord is the raft coordinator in consistent mode (nil otherwise); writes are proposed
 	// through it.
 	coord func() *consistent.Coordinator
-
-	// restored is set when a restore at start-up replaced the catalog.
-	restored bool
 
 	reloadMu sync.Mutex
 	// lastProblem is the adoption problem last logged, so a standing one is logged once.
@@ -74,7 +74,7 @@ func newACLStore(cat *db.Catalog, acls *server.TableACLs, dbDir string, log *slo
 	return &aclStore{
 		cat:    cat,
 		acls:   acls,
-		trust:  schedule.NewTrustStoreFor(dbDir, aclTrustFile, server.TableACLsTable, server.ACLMetaKey),
+		keys:   schedule.NewTrustStoreFor(dbDir, aclKeyFile, server.TableACLsTable, server.ACLMetaKey),
 		log:    log,
 		writes: func() (bool, string) { return true, "" },
 		coord:  func() *consistent.Coordinator { return nil },
@@ -109,67 +109,92 @@ func claimACLTable(owners *server.TableOwners) error {
 	return owners.Claim(server.OwnerACL, []string{server.TableACLsTable})
 }
 
-// ensure creates table_acls with its adoption token when it does not exist, and stamps a token
-// into an empty one, on a node that writes locally (standalone or a leader-follower leader). It
-// does not fail start-up: a table it cannot adopt is reported and left alone.
+// key is the ACL key this node holds, or nil.
+func (s *aclStore) key() []byte {
+	k, err := hex.DecodeString(s.keys.Token())
+	if err != nil || len(k) == 0 {
+		return nil
+	}
+	return k
+}
+
+// keyOrCreate is the ACL key, made now when this node has none and table_acls holds no rows: a
+// table with rows was sealed under a key this node must be given, not one it invents.
+func (s *aclStore) keyOrCreate() ([]byte, error) {
+	if k := s.key(); k != nil {
+		return k, nil
+	}
+	if d, ok := s.cat.Table(server.TableACLsTable); ok && len(d.Keys()) > 0 {
+		why := "this daemon holds no key for its rows"
+		if p := s.keys.Problem(); p != "" {
+			why += " (" + p + ")"
+		}
+		return nil, errors.New(server.TableACLsTable + ": " + why)
+	}
+	tok, err := schedule.NewToken()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.keys.Set(tok); err != nil {
+		return nil, err
+	}
+	return s.key(), nil
+}
+
+// attrACLKey carries the ACL key, hex, in a leader's reply to a member's announcement.
+const attrACLKey = "TableACLKey"
+
+// addKeyTo puts this node's ACL key into a reply to a member's announcement, making the key when
+// this node has none and table_acls holds no rows.
+func (s *aclStore) addKeyTo(resp *classad.ClassAd) {
+	key, err := s.keyOrCreate()
+	if err != nil {
+		s.log.Error("table ACLs: no key to give a member", "err", err.Error())
+		return
+	}
+	resp.InsertAttrString(attrACLKey, hex.EncodeToString(key))
+}
+
+// setKey takes the ACL key a leader gave this node (hex), and re-reads table_acls under it.
+func (s *aclStore) setKey(hexKey string) error {
+	if hexKey == s.keys.Token() {
+		return nil
+	}
+	if err := s.keys.Set(hexKey); err != nil {
+		return err
+	}
+	s.reload()
+	return nil
+}
+
+// ensure creates table_acls, sealed under this node's key, when it does not exist or holds no
+// rows, on a node that writes locally (standalone or a leader-follower leader). It does not fail
+// start-up: a table it cannot adopt is reported and left alone.
 func (s *aclStore) ensure() {
 	d, ok := s.cat.Table(server.TableACLsTable)
 	if ok && len(d.Keys()) > 0 {
 		return
 	}
+	key, err := s.keyOrCreate()
+	if err != nil {
+		s.log.Error("table ACLs: "+err.Error(), "table", server.TableACLsTable)
+		return
+	}
 	if !ok {
-		var err error
 		if d, err = s.cat.CreateTable(server.TableACLsTable); err != nil {
 			s.log.Error("table ACLs: creating "+server.TableACLsTable, "err", err.Error())
 			return
 		}
 	}
-	if err := s.stampLocal(d); err != nil {
-		s.log.Error("table ACLs: writing the adoption token", "err", err.Error())
-	}
-}
-
-// stampLocal writes a fresh adoption token into d's meta row, trusting it first.
-func (s *aclStore) stampLocal(d *db.DB) error {
-	ad, err := s.newMeta()
+	meta, err := server.ACLMetaAd(key)
 	if err != nil {
-		return err
+		s.log.Error("table ACLs: writing the meta row", "err", err.Error())
+		return
 	}
 	tx := d.Begin()
-	tx.NewClassAd(server.ACLMetaKey, ad)
-	return tx.Commit()
-}
-
-// newMeta makes a meta row with a fresh token, and trusts the token.
-func (s *aclStore) newMeta() (*classad.ClassAd, error) {
-	tok, err := schedule.NewToken()
-	if err != nil {
-		return nil, err
-	}
-	if err := s.trust.Set(tok); err != nil {
-		return nil, err
-	}
-	ad := classad.New()
-	ad.InsertAttrString("Kind", "meta")
-	ad.InsertAttrString(schedule.AttrToken, tok)
-	return ad, nil
-}
-
-// finishRestore trusts the adoption token of a table_acls a restore at start-up brought back: the
-// administrator chose the snapshot. Call it after any restore, before reload.
-func (s *aclStore) finishRestore() {
-	d, ok := s.cat.Table(server.TableACLsTable)
-	if !ok {
-		return
-	}
-	meta, ok := d.LookupClassAd(server.ACLMetaKey)
-	if !ok || !s.restored {
-		return
-	}
-	if tok, _ := meta.EvaluateAttrString(schedule.AttrToken); schedule.ValidToken(tok) {
-		if err := s.trust.Set(tok); err != nil {
-			s.log.Error("table ACLs: trusting the restored adoption token", "err", err.Error())
-		}
+	tx.NewClassAd(server.ACLMetaKey, meta)
+	if err := tx.Commit(); err != nil {
+		s.log.Error("table ACLs: writing the meta row", "err", err.Error())
 	}
 }
 
@@ -192,7 +217,8 @@ func (s *aclStore) reload() {
 	}
 }
 
-// read returns table_acls' adoption state and records.
+// read returns table_acls' adoption state and records. It is adopted when it holds no rows, or
+// when every row carries a seal this node's key verifies; then its records apply.
 func (s *aclStore) read() (adopted bool, problem string, recs []*server.ACLRecord) {
 	d, ok := s.cat.Table(server.TableACLsTable)
 	if !ok {
@@ -202,28 +228,32 @@ func (s *aclStore) read() (adopted bool, problem string, recs []*server.ACLRecor
 	if len(keys) == 0 {
 		return true, "", nil
 	}
-	meta, ok := d.LookupClassAd(server.ACLMetaKey)
-	switch {
-	case !ok:
-		return false, "it holds rows and no adoption token", nil
-	case !s.trust.Trusts(meta):
-		why := "its adoption token is not the one this daemon holds"
-		if p := s.trust.Problem(); p != "" {
+	key := s.key()
+	if key == nil {
+		why := "it holds rows and this daemon holds no key for them"
+		if p := s.keys.Problem(); p != "" {
 			why += " (" + p + ")"
 		}
 		return false, why, nil
 	}
 	for _, k := range keys {
-		if k == server.ACLMetaKey {
-			continue
-		}
 		ad, ok := d.LookupClassAd(k)
 		if !ok {
 			continue
 		}
+		if !server.VerifyACLRow(key, k, ad) {
+			why := fmt.Sprintf("row %q is not sealed under this daemon's key (key id %s)", k, server.ACLKeyID(key))
+			if id, _ := ad.EvaluateAttrString(server.AttrKeyID); id != "" && id != server.ACLKeyID(key) {
+				why += fmt.Sprintf("; it names key id %s", id)
+			}
+			return false, why, nil
+		}
+		if k == server.ACLMetaKey {
+			continue
+		}
 		r, err := server.ParseACLRecord(ad)
-		if err != nil {
-			s.log.Error("table ACLs: unreadable record", "key", k, "err", err.Error())
+		if err != nil || server.ACLKey(r.Table) != k {
+			s.log.Error("table ACLs: unreadable record", "key", k, "err", fmt.Sprint(err))
 			continue
 		}
 		recs = append(recs, r)
@@ -303,42 +333,51 @@ func (s *aclStore) write(changes []server.ACLChange) error {
 	if len(rows) == 0 {
 		return nil
 	}
+	key, err := s.keyOrCreate()
+	if err != nil {
+		return err
+	}
+	meta, err := server.ACLMetaAd(key)
+	if err != nil {
+		return err
+	}
+	sealed := make([]*classad.ClassAd, len(rows))
+	for i, r := range rows {
+		if sealed[i], err = r.SealedAd(key); err != nil {
+			return err
+		}
+	}
+	d, have := s.cat.Table(server.TableACLsTable)
+	needMeta := !have
+	if have {
+		_, hasMeta := d.LookupClassAd(server.ACLMetaKey)
+		needMeta = !hasMeta
+	}
 	if coord := s.coord(); coord != nil {
 		b := &consistent.Batch{}
-		if d, ok := s.cat.Table(server.TableACLsTable); !ok || len(d.Keys()) == 0 {
-			meta, err := s.newMeta()
-			if err != nil {
-				return err
-			}
+		if needMeta {
 			b.Ops = append(b.Ops, consistent.Op{Kind: consistent.OpNewClassAd, Table: server.TableACLsTable,
 				Key: server.ACLMetaKey, Value: meta.MarshalOld()})
 		}
-		for _, r := range rows {
+		for i, r := range rows {
 			b.Ops = append(b.Ops, consistent.Op{Kind: consistent.OpNewClassAd, Table: server.TableACLsTable,
-				Key: server.ACLKey(r.Table), Value: r.Ad().MarshalOld()})
+				Key: server.ACLKey(r.Table), Value: sealed[i].MarshalOld()})
 		}
 		if err := coord.Apply(b); err != nil {
 			return err
 		}
 	} else {
-		d, ok := s.cat.Table(server.TableACLsTable)
-		if !ok {
-			var err error
+		if !have {
 			if d, err = s.cat.CreateTable(server.TableACLsTable); err != nil {
 				return err
 			}
 		}
 		tx := d.Begin()
-		if _, ok := d.LookupClassAd(server.ACLMetaKey); !ok {
-			meta, err := s.newMeta()
-			if err != nil {
-				tx.Abort()
-				return err
-			}
+		if needMeta {
 			tx.NewClassAd(server.ACLMetaKey, meta)
 		}
-		for _, r := range rows {
-			tx.NewClassAd(server.ACLKey(r.Table), r.Ad())
+		for i, r := range rows {
+			tx.NewClassAd(server.ACLKey(r.Table), sealed[i])
 		}
 		if err := tx.Commit(); err != nil {
 			return err
@@ -416,6 +455,11 @@ func (ac *aclController) handle(req *classad.ClassAd, peer server.Peer, level se
 		v, _ := req.EvaluateAttrInt("TableACL")
 		if ac.members != nil {
 			ac.members.announce(peer, int(v))
+		}
+		if v >= server.ACLProtocolVersion {
+			// The follower seals nothing; it needs the key to tell this daemon's rows from rows
+			// nobody vouches for.
+			ac.store.addKeyTo(resp)
 		}
 		resp.InsertAttrBool("Ok", true)
 		return resp

@@ -402,7 +402,6 @@ func run() error {
 	if rerr := scheduleTrust.RecoverSetAside(svc.Catalog()); rerr != nil {
 		return rerr
 	}
-	didRestore := false
 	if restoreFile := getStr(cfg, "HTCONDORDB_RESTORE_FILE"); restoreFile != "" && fileExists(restoreFile) {
 		// The schedule_meta record is set aside first, so a record present after the restore is
 		// the snapshot's: the administrator chose it, so its schedules are this daemon's. Without
@@ -411,7 +410,6 @@ func run() error {
 			return herr
 		}
 		restored, rerr := svc.RestoreOnStartup(restoreFile)
-		didRestore = restored
 		if verr := scheduleTrust.FinishRestore(svc.Catalog()); verr != nil {
 			log.Warn(logging.DestinationGeneral, "restored schedules are not adopted", "err", verr.Error())
 		}
@@ -430,8 +428,8 @@ func run() error {
 	if oerr := claimACLTable(svc.Owners()); oerr != nil {
 		return oerr
 	}
-	aclStore.restored = didRestore
-	aclStore.finishRestore()
+	// A restored table_acls is adopted only when its rows are sealed under this daemon's key: a
+	// snapshot from before table ACLs, or from a daemon with another key, is not.
 	aclEnf := &aclEnforcement{acls: svc.ACLs(), audit: d.Audit(), log: d.Slog()}
 	if aerr := aclEnf.apply(cfg); aerr != nil {
 		return aerr

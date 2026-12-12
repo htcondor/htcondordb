@@ -455,11 +455,13 @@ func ownerOf(os *ownersSnapshot, sr *storedRecord, k string) (string, *identityM
 	return "", nil, nil
 }
 
-// DDLGateFor is the dbrpc TableWritable for one connection from peer: whether it may create,
-// drop, truncate, rotate, change the primary key of, or otherwise reshape table. An unowned
-// table: yes. A table an in-process writer owns: only a session granted to one of its owners. An
-// owned table (config or stored owner): only its owner. A reserved name no table has yet: no.
-func (a *TableACLs) DDLGateFor(peer Peer) func(table string) bool {
+// DDLGateFor is the dbrpc TableWritable for one connection from peer at level: whether it may
+// create, drop, truncate, rotate, change the primary key of, or otherwise reshape table. An
+// unowned table: yes. A table an in-process writer owns: only a session granted to one of its
+// owners. An owned table (config or stored owner): only its owner. A reserved name no table has
+// yet: no. TableACLsTable when this daemon has not adopted it: DAEMON, so that it can be dropped
+// and the daemon can start a table of its own.
+func (a *TableACLs) DDLGateFor(level Level, peer Peer) func(table string) bool {
 	match := connMatcher(peer)
 	return func(table string) bool {
 		os := a.owners.snap.Load()
@@ -472,6 +474,8 @@ func (a *TableACLs) DDLGateFor(peer Peer) func(table string) bool {
 		}
 		ownerSource, ownerM, _ := ownerOf(os, sr, k)
 		switch {
+		case k == TableACLsTable && !st.adopted && level == LevelDaemon:
+			return true
 		case strings.HasPrefix(k, ReservedPrefix) && a.exists != nil && !a.exists(table):
 			return false
 		case ownerSource == SourceDaemon:
@@ -487,7 +491,7 @@ func (a *TableACLs) DDLGateFor(peer Peer) func(table string) bool {
 // Writable reports whether a connection on CEDAR session sessionID with no authenticated identity
 // may reshape table (DDLGateFor). Used by the paths that know no identity.
 func (a *TableACLs) Writable(table, sessionID string) bool {
-	return a.DDLGateFor(NewPeer(sessionID, "", "", false))(table)
+	return a.DDLGateFor(LevelWrite, NewPeer(sessionID, "", "", false))(table)
 }
 
 // claimAllowed reports whether identity may claim table under HTCONDORDB_ACL_CLAIM and

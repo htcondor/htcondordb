@@ -658,7 +658,7 @@ func (s *Service) ServeOptionsFor(level Level, peer Peer) dbrpc.ServeOptions {
 	if s.forceReadOn {
 		opts.ReadOnly = true
 	}
-	opts.TableWritable = s.acls.DDLGateFor(peer)
+	opts.TableWritable = s.acls.DDLGateFor(level, peer)
 	opts.TableAccess = s.acls.AccessFor(level, peer)
 	if s.accessHook != nil {
 		opts.TableAccess = s.accessHook(level, peer, opts.TableAccess)

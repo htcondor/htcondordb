@@ -150,14 +150,16 @@ func (m *aclMembers) narrowGate() error {
 
 // consistentNarrowGate refuses a read-narrowing statement while a raft voter has not announced
 // ACL support to this (leader) node.
-func consistentNarrowGate(coord *consistent.Coordinator) func() error {
+func consistentNarrowGate(coord *consistent.Coordinator, keyID func() string) func() error {
 	return func() error {
 		var missing []string
 		for _, id := range coord.Voters() {
 			if id == coord.NodeID() {
 				continue
 			}
-			if v, ok := coord.AnnouncedTableACL(id); !ok || v < server.ACLProtocolVersion {
+			// A member must enforce table ACLs and hold this leader's key: without it the rows
+			// the statement writes do not apply there.
+			if m, ok := coord.AnnouncedTableACL(id); !ok || m.Version < server.ACLProtocolVersion || m.KeyID != keyID() {
 				missing = append(missing, id)
 			}
 		}
@@ -166,9 +168,18 @@ func consistentNarrowGate(coord *consistent.Coordinator) func() error {
 		}
 		sort.Strings(missing)
 		return &server.ACLError{Code: server.CodeMemberNotReady, Msg: fmt.Sprintf(
-			"a cluster member has not announced table-ACL support, so a statement that narrows reads is "+
-				"refused: %s; upgrade it, or wait for its announcement", strings.Join(missing, ", "))}
+			"a cluster member has not announced table-ACL support with this leader's key, so a statement "+
+				"that narrows reads is refused: %s; upgrade it, or wait for its next announcement",
+			strings.Join(missing, ", "))}
 	}
+}
+
+// aclKeyID names the table-ACL key this node holds ("" for none).
+func (h *haRuntime) aclKeyID() string {
+	if h.aclStore == nil {
+		return ""
+	}
+	return server.ACLKeyID(h.aclStore.key())
 }
 
 // announceInterval is how often a consistent member re-announces its table-ACL support.
@@ -179,13 +190,15 @@ func (h *haRuntime) announceLoop(ctx context.Context, cfg *config.Config, coord 
 	t := time.NewTicker(announceInterval)
 	defer t.Stop()
 	for {
-		req := consistent.BuildAnnounceRequest(coord.NodeID(), consistent.TableACLVersion)
+		req := consistent.BuildAnnounceRequest(coord.NodeID(), consistent.TableACLVersion, h.aclKeyID())
 		if coord.IsLeader() {
 			coord.HandleControl(req)
 		} else if addr, _ := coord.LeaderAddr(); addr != "" {
 			actx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			if _, err := exchangeAd(actx, cfg, addr, command.DBControl, req); err != nil {
+			if resp, err := exchangeAd(actx, cfg, addr, command.DBControl, req); err != nil {
 				slog.Debug("table ACLs: announcing to the raft leader failed", "leader", addr, "err", err.Error())
+			} else {
+				h.takeACLKey(resp)
 			}
 			cancel()
 		}
