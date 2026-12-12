@@ -20,7 +20,7 @@ const (
 
 // authed is a peer that authenticated as user.
 func authed(user string) Peer {
-	return Peer{User: user, Addr: "192.0.2.7:9618", Authenticated: true}
+	return NewPeer("", user, "192.0.2.7:9618", true)
 }
 
 // dialPeer serves one in-memory connection with exactly the options handleSession builds for
@@ -176,8 +176,8 @@ func TestIdentityOwnerUnauthenticated(t *testing.T) {
 	defer cancel()
 
 	for name, peer := range map[string]Peer{
-		"unmapped":           {User: cedarserver.UnauthenticatedFQU, Addr: "192.0.2.7:9618"},
-		"unproven identity":  {User: auditOwner, Addr: "192.0.2.7:9618"},
+		"unmapped":           NewPeer("", cedarserver.UnauthenticatedFQU, "192.0.2.7:9618", false),
+		"unproven identity":  NewPeer("", auditOwner, "192.0.2.7:9618", false),
 		"no identity at all": {},
 	} {
 		c := dialPeer(t, svc, LevelDaemon, peer)
@@ -207,7 +207,7 @@ func TestIdentityOwnerMatching(t *testing.T) {
 		{authed("collector-1@site.example"), true},
 		{authed("collector-1@other.example"), false},
 		{authed("ops@pool.example"), true},
-		{Peer{User: "ops@pool.example", Addr: "198.51.100.1:9618", Authenticated: true}, false},
+		{NewPeer("", "ops@pool.example", "198.51.100.1:9618", true), false},
 		{authed("mallory@pool.example"), false},
 	} {
 		if got := o.WriteGate(tc.peer)("AUDIT"); got != tc.want {

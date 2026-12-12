@@ -2,6 +2,7 @@ package consistent
 
 import (
 	"fmt"
+	"github.com/PelicanPlatform/classad/classad"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -49,6 +50,11 @@ type CoordinatorConfig struct {
 	// must not change through this path either. Must be safe for concurrent use.
 	TableWritable func(table string) bool
 
+	// OnApply, if set, is called after the FSM applies a batch, for every row a NewClassAd op
+	// wrote, with the table and key and the row as applied. It is how a node learns that a row
+	// came through the raft log (see the daemon's table-ACL adoption token).
+	OnApply func(table, key string, ad *classad.ClassAd)
+
 	// Timeout bounds raft Apply / membership operations (default 10s).
 	Timeout time.Duration
 	// Logger receives coordinator diagnostics (raft's own logs go to hclog).
@@ -71,6 +77,8 @@ type Coordinator struct {
 
 	mu      sync.Mutex
 	members map[raft.ServerID]raft.ServerAddress // registered members (bootstrap tracking)
+	// aclMembers holds the table-ACL version each member announced (OpRegister, OpAnnounce).
+	aclMembers map[string]int
 }
 
 // NewCoordinator constructs the raft node, its CEDAR transport, and (on the
@@ -107,6 +115,7 @@ func NewCoordinator(cfg CoordinatorConfig) (*Coordinator, error) {
 	hlog := hclog.New(&hclog.LoggerOptions{Name: "raft", Level: hclog.Warn, Output: os.Stderr})
 
 	fsm := NewFSM(cfg.Catalog, cfg.DefaultTable)
+	fsm.onApply = cfg.OnApply
 	layer := NewStreamLayer(cfg.Advertise, cfg.Dial)
 	trans := raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{
 		Stream:  layer,
@@ -140,16 +149,17 @@ func NewCoordinator(cfg CoordinatorConfig) (*Coordinator, error) {
 	}
 
 	c := &Coordinator{
-		cfg:     cfg,
-		log:     log,
-		timeout: timeout,
-		fsm:     fsm,
-		layer:   layer,
-		trans:   trans,
-		raft:    r,
-		store:   store,
-		snaps:   snaps,
-		members: map[raft.ServerID]raft.ServerAddress{},
+		cfg:        cfg,
+		log:        log,
+		timeout:    timeout,
+		fsm:        fsm,
+		layer:      layer,
+		trans:      trans,
+		raft:       r,
+		store:      store,
+		snaps:      snaps,
+		members:    map[raft.ServerID]raft.ServerAddress{},
+		aclMembers: map[string]int{},
 	}
 
 	if err := c.maybeBootstrap(); err != nil {
@@ -223,6 +233,45 @@ func (c *Coordinator) Apply(b *Batch) error {
 		}
 	}
 	return nil
+}
+
+// Barrier waits until every entry committed before it is applied to this node's FSM. Only the
+// leader can issue one (raft.ErrNotLeader otherwise). A check made after it sees every write the
+// cluster has committed.
+func (c *Coordinator) Barrier() error {
+	return c.raft.Barrier(c.timeout).Error()
+}
+
+// TransferLeadership asks the leader to hand leadership to another voter.
+func (c *Coordinator) TransferLeadership() error {
+	return c.raft.LeadershipTransfer().Error()
+}
+
+// NodeID is this node's raft id.
+func (c *Coordinator) NodeID() string { return c.cfg.NodeID }
+
+// Voters returns the ids of the voting members in the current raft configuration.
+func (c *Coordinator) Voters() []string {
+	f := c.raft.GetConfiguration()
+	if f.Error() != nil {
+		return nil
+	}
+	var out []string
+	for _, s := range f.Configuration().Servers {
+		if s.Suffrage == raft.Voter {
+			out = append(out, string(s.ID))
+		}
+	}
+	return out
+}
+
+// AnnouncedTableACL returns the table-ACL version member id announced to this node, and whether
+// it announced one.
+func (c *Coordinator) AnnouncedTableACL(id string) (int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.aclMembers[id]
+	return v, ok
 }
 
 // IsLeader reports whether this node is the current raft leader.

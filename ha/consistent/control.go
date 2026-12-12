@@ -29,11 +29,26 @@ const (
 	AttrPeerID      = "PeerID"
 	AttrPeerAddress = "PeerAddress"
 	AttrBatch       = "Batch" // JSON-encoded Batch, as a string
+	// AttrTableACL, on a register or announce request, is the version of the table-ACL protocol
+	// the member enforces (absent: none, an older build).
+	AttrTableACL = "TableACL"
 
 	OpLeader   = "leader"
 	OpRegister = "register"
 	OpApply    = "apply"
+	// OpAnnounce: a member tells the leader what it supports (AttrTableACL). Members repeat it,
+	// so a new leader learns it again.
+	OpAnnounce = "announce"
 )
+
+// BuildAnnounceRequest builds a member's announcement of the table-ACL version it enforces.
+func BuildAnnounceRequest(id string, tableACL int) *classad.ClassAd {
+	ad := classad.New()
+	ad.InsertAttrString(AttrControlOp, OpAnnounce)
+	ad.InsertAttrString(AttrPeerID, id)
+	ad.InsertAttr(AttrTableACL, int64(tableACL))
+	return ad
+}
 
 // BuildLeaderRequest builds a leader-discovery request.
 func BuildLeaderRequest() *classad.ClassAd {
@@ -48,8 +63,12 @@ func BuildRegisterRequest(id, addr string) *classad.ClassAd {
 	ad.InsertAttrString(AttrControlOp, OpRegister)
 	ad.InsertAttrString(AttrPeerID, id)
 	ad.InsertAttrString(AttrPeerAddress, addr)
+	ad.InsertAttr(AttrTableACL, int64(TableACLVersion))
 	return ad
 }
+
+// TableACLVersion is the table-ACL version this build enforces, as members announce it.
+const TableACLVersion = 1
 
 // BuildApplyRequest builds a write-batch submission request.
 func BuildApplyRequest(b *Batch) (*classad.ClassAd, error) {
@@ -74,6 +93,13 @@ func (c *Coordinator) HandleControl(req *classad.ClassAd) *classad.ClassAd {
 // CoordinatorConfig.TableWritable, decides which tables an "apply" batch from that client may
 // write (the connection's dbrpc ServeOptions.TableWritable). Nil admits every table.
 func (c *Coordinator) HandleControlAs(req *classad.ClassAd, tableWritable func(table string) bool) *classad.ClassAd {
+	return c.HandleControlGated(req, tableWritable, nil)
+}
+
+// HandleControlGated is HandleControlAs with batchGate, when non-nil, asked about an "apply"
+// batch after tableWritable: an error refuses the whole batch with its text. It is how the table
+// privileges (INSERT, UPDATE, DELETE) reach this path.
+func (c *Coordinator) HandleControlGated(req *classad.ClassAd, tableWritable func(table string) bool, batchGate func(*Batch) error) *classad.ClassAd {
 	resp := classad.New()
 	op := attrString(req, AttrControlOp)
 	switch op {
@@ -83,9 +109,13 @@ func (c *Coordinator) HandleControlAs(req *classad.ClassAd, tableWritable func(t
 		resp.InsertAttrString(AttrLeaderAddr, addr)
 		resp.InsertAttrString(AttrLeaderID, id)
 	case OpRegister:
+		c.noteTableACL(req)
 		c.handleRegister(req, resp)
+	case OpAnnounce:
+		c.noteTableACL(req)
+		resp.InsertAttrBool(AttrResult, true)
 	case OpApply:
-		c.handleApply(req, resp, tableWritable)
+		c.handleApply(req, resp, tableWritable, batchGate)
 	default:
 		resp.InsertAttrBool(AttrResult, false)
 		resp.InsertAttrString(AttrErrorString, "unknown ControlOp: "+op)
@@ -113,7 +143,22 @@ func (c *Coordinator) handleRegister(req, resp *classad.ClassAd) {
 	resp.InsertAttrBool(AttrResult, true)
 }
 
-func (c *Coordinator) handleApply(req, resp *classad.ClassAd, tableWritable func(string) bool) {
+// noteTableACL records the table-ACL version a register or announce request states.
+func (c *Coordinator) noteTableACL(req *classad.ClassAd) {
+	id := attrString(req, AttrPeerID)
+	if id == "" {
+		return
+	}
+	v, ok := req.EvaluateAttrInt(AttrTableACL)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	c.aclMembers[id] = int(v)
+	c.mu.Unlock()
+}
+
+func (c *Coordinator) handleApply(req, resp *classad.ClassAd, tableWritable func(string) bool, batchGate func(*Batch) error) {
 	batchStr := attrString(req, AttrBatch)
 	b, err := DecodeBatch([]byte(batchStr))
 	if err != nil {
@@ -136,6 +181,13 @@ func (c *Coordinator) handleApply(req, resp *classad.ClassAd, tableWritable func
 		resp.InsertAttrString(AttrErrorString, fmt.Sprintf("read-only table %q: it has an owner (a writer inside the daemon, "+
 			"or the identities HTCONDORDB_TABLE_<NAME>_OWNER names) and this client may not modify it; batch not applied", t))
 		return
+	}
+	if batchGate != nil {
+		if gerr := batchGate(b); gerr != nil {
+			resp.InsertAttrBool(AttrResult, false)
+			resp.InsertAttrString(AttrErrorString, gerr.Error()+"; batch not applied")
+			return
+		}
 	}
 	err = c.Apply(b)
 	if c.encodeRedirect(err, resp) {

@@ -45,7 +45,7 @@ func TestIdentityOwnerTables(t *testing.T) {
 func dialPeerAt(t *testing.T, svc *server.Service, level server.Level, user string) *dbrpc.Client {
 	t.Helper()
 	cp, sp := net.Pipe()
-	peer := server.Peer{User: user, Addr: "192.0.2.7:9618", Authenticated: true}
+	peer := server.NewPeer("", user, "192.0.2.7:9618", true)
 	go func() { _ = svc.RPC().ServeConnOpts(dbrpc.NewStreamConn(sp), svc.ServeOptionsFor(level, peer)) }()
 	c := dbrpc.NewClient(dbrpc.NewStreamConn(cp))
 	t.Cleanup(func() { _ = c.Close() })

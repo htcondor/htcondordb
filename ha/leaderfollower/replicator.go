@@ -69,6 +69,10 @@ type ReplicatorConfig struct {
 	// this follower ahead of it. A named table the leader does not have is not waited for.
 	Order map[string][]string
 
+	// First lists tables every other table waits for, as if each named them in Order: the table
+	// ACLs, so this follower never serves a table's rows before it holds the table's ACL.
+	First []string
+
 	// OnUpsert, if set, is called after each replicated row is applied, with the row as the
 	// leader sent it. It is how a follower learns that a row came from the leader rather than
 	// from local state (see schedule.TrustStore). An error is logged at ERROR and replication
@@ -198,7 +202,11 @@ func (r *Replicator) session(parent context.Context) error {
 		synced := syncedCh(table)
 		var waitFor []chan struct{}
 		var deps []string
-		for _, d := range r.cfg.Order[table] {
+		order := r.cfg.Order[table]
+		if !slices.Contains(r.cfg.First, table) {
+			order = append(slices.Clone(r.cfg.First), order...)
+		}
+		for _, d := range order {
 			if onLeader[d] && d != table {
 				waitFor = append(waitFor, syncedCh(d))
 				deps = append(deps, d)

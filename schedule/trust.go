@@ -36,6 +36,9 @@ const trustFile = "schedule_meta.trust"
 // none (an in-memory catalog starts empty, so it holds nothing written by anyone else).
 type TrustStore struct {
 	path string // "" keeps the token in memory
+	// table and key name the record whose token the store trusts (MetaTable's record for the
+	// scheduler); ObserveReplicated looks for it.
+	table, key string
 
 	mu     sync.Mutex
 	loaded bool
@@ -49,12 +52,25 @@ type TrustStore struct {
 
 // NewTrustStore returns a store keeping its token in dir, or in memory when dir is "".
 func NewTrustStore(dir string) *TrustStore {
-	t := &TrustStore{}
+	return NewTrustStoreFor(dir, trustFile, MetaTable, metaKey)
+}
+
+// NewTrustStoreFor returns a store keeping its token in file under dir (in memory when dir is
+// ""), trusting the record key of table. Another daemon-owned table that must tell its own record
+// from one a client wrote before the daemon claimed the name uses the same mechanism.
+func NewTrustStoreFor(dir, file, table, key string) *TrustStore {
+	t := &TrustStore{table: table, key: key}
 	if dir != "" {
-		t.path = filepath.Join(dir, trustFile)
+		t.path = filepath.Join(dir, file)
 	}
 	return t
 }
+
+// NewToken returns a fresh adoption token.
+func NewToken() (string, error) { return newToken() }
+
+// ValidToken reports whether tok has the form of an adoption token.
+func ValidToken(tok string) bool { return validToken(tok) }
 
 // Token is the trusted token, "" when there is none.
 func (t *TrustStore) Token() string {
@@ -171,7 +187,7 @@ func (t *TrustStore) Trusts(a *classad.ClassAd) bool {
 // record came from the leader, where only its daemon writes it. Wire it to the replicator's
 // upsert hook; it ignores every other table and key.
 func (t *TrustStore) ObserveReplicated(table, key string, a *classad.ClassAd) error {
-	if table != MetaTable || key != metaKey || a == nil {
+	if table != t.table || key != t.key || a == nil {
 		return nil
 	}
 	tok, _ := a.EvaluateAttrString(AttrToken)
