@@ -186,8 +186,11 @@ func (s *Service) ExplainAccess(q AccessQuestion) (string, error) {
 		case "select":
 			yes = acc.Select
 			why = grantSrc(PrivSelect)
-			if level == LevelDaemon {
+			switch {
+			case level == LevelDaemon:
 				why = "DAEMON reads every table"
+			case foldTable(q.Table) == TableACLsTable:
+				why = "read directly only at DAEMON; read " + CatalogACL + " instead"
 			}
 		case "decrypt":
 			yes = level == LevelDaemon || acc.Decrypt
@@ -221,6 +224,8 @@ func (s *Service) ExplainAccess(q AccessQuestion) (string, error) {
 				why = "level below WRITE"
 			case e.ReservedName:
 				why = "reserved name"
+			case e.OwnerSource == "" && e.Applied && e.Record.Grants != nil:
+				why = "unowned, with stored privileges: ADMINISTRATOR or DAEMON"
 			case e.OwnerSource == "":
 				why = "unowned table"
 			case e.OwnerSource == SourceDaemon:

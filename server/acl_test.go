@@ -942,3 +942,55 @@ func TestACLClaimByWildcardIdentityRefused(t *testing.T) {
 		t.Errorf("owner stored: %v", r.Owner)
 	}
 }
+
+// TestACLDDLOnUnownedTableWithStoredRules: an unowned table with no stored ACL may be reshaped by
+// any WRITE session, as before ACLs; once privileges are stored for it, reshaping it -- which
+// would drop or re-create the table its rules protect -- needs ADMINISTRATOR.
+func TestACLDDLOnUnownedTableWithStoredRules(t *testing.T) {
+	svc := aclService(t)
+	a := svc.ACLs()
+	if !a.DDLGateFor(LevelWrite, authed(bobUser))("unowned") {
+		t.Fatal("WRITE may not reshape an unowned table with no stored ACL")
+	}
+	mustApply(t, a, revoke(PrivSelect, "unowned", PrincipalPublic), as(LevelDaemon, daemonID))
+	if a.DDLGateFor(LevelWrite, authed(bobUser))("unowned") {
+		t.Error("WRITE may reshape an unowned table whose privileges are stored")
+	}
+	for _, level := range []Level{LevelAdministrator, LevelDaemon} {
+		if !a.DDLGateFor(level, authed(adminUser))("unowned") {
+			t.Errorf("%s may not reshape an unowned table whose privileges are stored", level)
+		}
+	}
+	ctx := context.Background()
+	bob := dialPeer(t, svc, LevelWrite, authed(bobUser))
+	wantReadOnly(t, "WRITE drops a table with stored privileges", bob.DropTable(ctx, "unowned"))
+	if !a.DDLGateFor(LevelWrite, authed(bobUser))("claimed") {
+		t.Error("another unowned table stopped being reshapable")
+	}
+}
+
+// TestACLTableACLsReadByDaemonOnly: table_acls is read directly only at DAEMON; every other
+// session reads the catalog tables, and does not see table_acls listed.
+func TestACLTableACLsReadByDaemonOnly(t *testing.T) {
+	svc := aclService(t)
+	if _, err := svc.Catalog().CreateTable(TableACLsTable); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, level := range []Level{LevelRead, LevelWrite, LevelAdministrator} {
+		c := dialPeer(t, svc, level, authed(adminUser))
+		if _, err := c.QueryTable(ctx, TableACLsTable, "true", 0); !errors.Is(err, dbrpc.ErrTableNotReadable) {
+			t.Errorf("%s reads table_acls: err = %v", level, err)
+		}
+		if listed, _ := c.Tables(ctx); slices.Contains(listed, TableACLsTable) {
+			t.Errorf("%s lists table_acls", level)
+		}
+	}
+	d := dialPeer(t, svc, LevelDaemon, authed(daemonID))
+	if _, err := d.QueryTable(ctx, TableACLsTable, "true", 0); err != nil {
+		t.Errorf("DAEMON reads table_acls: %v", err)
+	}
+	if listed, _ := d.Tables(ctx); !slices.Contains(listed, TableACLsTable) {
+		t.Error("DAEMON does not list table_acls; a follower would not replicate it")
+	}
+}

@@ -117,7 +117,8 @@ needs the privilege for the operation (§4.3), and row-level security checks the
 
 **DDL and data removal** (`CREATE`/`DROP`, `truncate`, `rotate`, `retention.set`, restore,
 convert-to-memory, `ALTER ... PRIMARY KEY`): not grantable, as in PostgreSQL. L as today, and on
-an owned table A must match `Owner`.
+an owned table A must match `Owner`. On an unowned table with stored privileges L must be
+ADMINISTRATOR or DAEMON: dropping and re-creating the table would otherwise discard its rules.
 
 **ADMINISTRATOR** is not a superuser. It is subject to privileges and policies like any
 non-DAEMON session, and it may change any table's ACL (§4.2), so its access is always explicit

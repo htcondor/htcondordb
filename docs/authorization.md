@@ -182,6 +182,10 @@ With `HTCONDORDB_TABLE_<NAME>_ACL_LOCKED = true` only ADMINISTRATOR and DAEMON
 change the table's ACL. A DAEMON session, and an FS session from this host as
 root or as the daemon's own user, may run every statement on every table.
 
+Creating, dropping or otherwise reshaping an unowned table needs only WRITE,
+as before, until privileges are stored for it; then it needs ADMINISTRATOR or
+DAEMON.
+
 A claim records the session's exact identity as owner. The first claim wins; a
 repeated claim by the owner changes nothing. A claim works on a name no table
 has yet; only the owner may then create it. An owner is an identity: `OWNER TO`

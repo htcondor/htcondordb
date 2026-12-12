@@ -428,6 +428,10 @@ func (a *TableACLs) access(level Level, peer Peer, table string, match matchFunc
 		// other sessions may read.
 		out.Version = 0
 	}
+	if k == TableACLsTable && level != LevelDaemon {
+		// Read directly only at DAEMON; every other session reads the catalog tables.
+		out.Select, out.Decrypt = false, false
+	}
 	switch {
 	case reserved:
 		// a new table may not take a reserved name
@@ -457,7 +461,7 @@ func ownerOf(os *ownersSnapshot, sr *storedRecord, k string) (string, *identityM
 
 // DDLGateFor is the dbrpc TableWritable for one connection from peer at level: whether it may
 // create, drop, truncate, rotate, change the primary key of, or otherwise reshape table. An
-// unowned table: yes. A table an in-process writer owns: only a session granted to one of its
+// unowned table: yes, unless privileges are stored for it, which takes ADMINISTRATOR. A table an in-process writer owns: only a session granted to one of its
 // owners. An owned table (config or stored owner): only its owner. A reserved name no table has
 // yet: no. TableACLsTable when this daemon has not adopted it: DAEMON, so that it can be dropped
 // and the daemon can start a table of its own.
@@ -480,6 +484,10 @@ func (a *TableACLs) DDLGateFor(level Level, peer Peer) func(table string) bool {
 			return false
 		case ownerSource == SourceDaemon:
 			return os.sessionGranted(k, peer.SessionID)
+		case ownerSource == "" && sr != nil && sr.rec.Grants != nil:
+			// Unowned, but privileges are stored for it: dropping or re-creating the table would
+			// defeat them, so it takes an operator.
+			return level >= LevelAdministrator
 		case ownerSource == "":
 			return true
 		default:
