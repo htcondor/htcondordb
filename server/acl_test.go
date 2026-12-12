@@ -698,8 +698,9 @@ func TestACLCatalogTables(t *testing.T) {
 	if _, err := bob.QueryTable(ctx, CatalogACLLint, "true", 0); err == nil {
 		t.Error("a READ session reads htcondordb_acl_lint")
 	}
-	if listed, err := bob.Tables(ctx); err != nil || slices.Contains(listed, CatalogACLLint) || !slices.Contains(listed, CatalogACL) {
-		t.Errorf("READ listing = %v, %v: want htcondordb_acl and not htcondordb_acl_lint", listed, err)
+	// Catalog tables are read by name and never listed: a listing is what a follower copies.
+	if listed, err := bob.Tables(ctx); err != nil || slices.ContainsFunc(listed, IsCatalogTable) || !slices.Contains(listed, "unowned") {
+		t.Errorf("READ listing = %v, %v: want the catalog's tables and no catalog table", listed, err)
 	}
 	if _, ok := a.CatalogFor(LevelWrite).Rows(CatalogACLLint); ok {
 		t.Error("the catalog serves lint rows below ADMINISTRATOR")

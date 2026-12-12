@@ -272,8 +272,10 @@ Existing tables with such a name keep working and are listed by lint.
 | `htcondordb_acl_lint` | finding | `Table`, `Check`, `Message`, `Fix` |
 | `htcondordb_policies`, `htcondordb_rls`, `htcondordb_impersonation` | (empty until row-level security exists) | |
 
-They are computed on each read from this node's registry, and read-only.
-`htcondordb_acl_lint` is served at ADMINISTRATOR and DAEMON only.
+They are computed on each read from this node's registry, and read-only. They
+are read by name and not listed by `ListTables` (`.tables`), and followers do
+not replicate them. `htcondordb_acl_lint` is served at ADMINISTRATOR and DAEMON
+only.
 
 In the REPL, `.acl <table>` prints a table's ACL as the statements that
 recreate it, with the config and daemon parts as comments, and

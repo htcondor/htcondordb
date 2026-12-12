@@ -546,7 +546,10 @@ found" means the same.
 
 Virtual, read-only tables built from the node's effective registry snapshot on each read, never
 stored or replicated, so each node shows its own config overlay. They are ordinary `SELECT`
-targets (served through a `dbrpc` catalog hook over an in-memory collection):
+targets (served through a `dbrpc` catalog hook over an in-memory collection), read by name:
+`ListTables` does not list them, because a listing is what a follower or exporter copies table by
+table and a virtual table can be neither watched nor snapshotted. A follower also skips the names
+whatever a leader lists, and drops an empty local table under one at start-up.
 
 | Table | One row per | Columns |
 |-------|-------------|---------|
