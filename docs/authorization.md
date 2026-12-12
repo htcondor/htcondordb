@@ -184,7 +184,13 @@ root or as the daemon's own user, may run every statement on every table.
 
 A claim records the session's exact identity as owner. The first claim wins; a
 repeated claim by the owner changes nothing. A claim works on a name no table
-has yet; only the owner may then create it.
+has yet; only the owner may then create it. An owner is an identity: `OWNER TO`
+an entry with a `*`, and a claim by an identity containing one, are refused.
+
+`OWNER TO` moves the old owner's stored privileges to the new owner, except
+`DECRYPT`, which moves only when DAEMON or local root makes the transfer.
+`GRANT` and `REVOKE` find an existing grant to an entry whatever its case, as
+entries match.
 
 A refusal carries a code: `NotOwner`, `ConfigControlled`, `DaemonOwned`,
 `Locked`, `RevisionMismatch`, `ClaimNotAllowed`, `NotAdopted`, `NotLeader`,

@@ -860,3 +860,85 @@ func TestACLDaemonWatchSurvivesChange(t *testing.T) {
 		}
 	}
 }
+
+// TestACLOwnerTransferKeepsDecryptWithDaemon: ALTER TABLE ... OWNER TO moves the old owner's
+// privileges to the new owner, except DECRYPT, which only DAEMON grants: it moves only when DAEMON
+// or local root makes the transfer.
+func TestACLOwnerTransferKeepsDecryptWithDaemon(t *testing.T) {
+	svc := aclService(t)
+	a := svc.ACLs()
+	mustApply(t, a, ACLStatement{Kind: ACLOwner, Tables: []string{"claimed"}, OwnerTo: OwnerToSessionUser}, as(LevelWrite, bobUser))
+	mustApply(t, a, grant(PrivDecrypt, "claimed", bobUser), as(LevelDaemon, daemonID))
+	mustApply(t, a, ACLStatement{Kind: ACLOwner, Tables: []string{"claimed"}, OwnerTo: OwnerToSessionUser}, as(LevelAdministrator, adminUser))
+	if acc := a.AccessFor(LevelAdministrator, authed(adminUser))("claimed"); acc.Decrypt || !acc.Insert {
+		t.Errorf("ADMINISTRATOR took the table: %+v, want its privileges without DECRYPT", acc)
+	}
+	if a.AccessFor(LevelWrite, authed(bobUser))("claimed").Decrypt {
+		t.Error("the old owner kept DECRYPT")
+	}
+	mustApply(t, a, grant(PrivDecrypt, "claimed", adminUser), as(LevelDaemon, daemonID))
+	mustApply(t, a, ACLStatement{Kind: ACLOwner, Tables: []string{"claimed"}, OwnerTo: OwnerToPrincipals,
+		Principals: []string{"carol@ap.example"}}, as(LevelDaemon, daemonID))
+	if !a.AccessFor(LevelWrite, authed("carol@ap.example"))("claimed").Decrypt {
+		t.Error("a transfer by DAEMON did not move DECRYPT")
+	}
+	local := ACLCaller{Level: LevelAdministrator, Peer: authed(adminUser), LocalRoot: true}
+	mustApply(t, a, ACLStatement{Kind: ACLOwner, Tables: []string{"claimed"}, OwnerTo: OwnerToPrincipals,
+		Principals: []string{"dave@ap.example"}}, local)
+	if !a.AccessFor(LevelWrite, authed("dave@ap.example"))("claimed").Decrypt {
+		t.Error("a transfer by local root did not move DECRYPT")
+	}
+}
+
+// TestACLOwnerIsNeverAGlob: an owner is an identity, so OWNER TO an entry with a wildcard is
+// refused at every level.
+func TestACLOwnerIsNeverAGlob(t *testing.T) {
+	svc := aclService(t)
+	a := svc.ACLs()
+	for _, p := range []string{"*", "*@ap.example", "bob@*", "bob@ap.example/*.example"} {
+		for _, caller := range []ACLCaller{as(LevelAdministrator, adminUser), as(LevelDaemon, daemonID)} {
+			_, err := apply(t, a, ACLStatement{Kind: ACLOwner, Tables: []string{"claimed"}, OwnerTo: OwnerToPrincipals,
+				Principals: []string{p}}, caller)
+			wantCode(t, "OWNER TO '"+p+"' as "+caller.Level.String(), err, CodeBadRequest)
+		}
+	}
+	if r := a.Record("claimed"); r != nil && len(r.Owner) > 0 {
+		t.Errorf("owner stored: %v", r.Owner)
+	}
+}
+
+// TestACLRevokeMatchesCaseAsGrants: identity entries match case-insensitively, so a REVOKE (and a
+// repeated GRANT) finds a grant whatever case it was written in.
+func TestACLRevokeMatchesCaseAsGrants(t *testing.T) {
+	svc := aclService(t)
+	a := svc.ACLs()
+	mustApply(t, a, revoke(PrivAll, "unowned", PrincipalPublic), as(LevelDaemon, daemonID))
+	mustApply(t, a, grant(PrivSelect, "unowned", "Bob@AP.example"), as(LevelDaemon, daemonID))
+	if !a.AccessFor(LevelRead, authed(bobUser))("unowned").Select {
+		t.Fatal("a grant to Bob@AP.example does not admit bob@ap.example")
+	}
+	mustApply(t, a, grant(PrivInsert, "unowned", "BOB@ap.EXAMPLE"), as(LevelDaemon, daemonID))
+	if n := len(a.Record("unowned").Grants); n != 1 {
+		t.Errorf("a grant in another case added a principal: %v", a.Record("unowned").Grants)
+	}
+	mustApply(t, a, revoke(PrivAll, "unowned", bobUser), as(LevelDaemon, daemonID))
+	if acc := a.AccessFor(LevelWrite, authed(bobUser))("unowned"); acc.Select || acc.Insert {
+		t.Errorf("after REVOKE FROM bob@ap.example: %+v; grants %v", acc, a.Record("unowned").Grants)
+	}
+}
+
+// TestACLClaimByWildcardIdentityRefused: a claim records the claimer's exact identity as the owner;
+// an identity holding a wildcard would be stored as a pattern matching others, so it is refused.
+func TestACLClaimByWildcardIdentityRefused(t *testing.T) {
+	svc := aclService(t)
+	a := svc.ACLs()
+	_, err := apply(t, a, ACLStatement{Kind: ACLOwner, Tables: []string{"claimed"}, OwnerTo: OwnerToSessionUser},
+		as(LevelWrite, "*@ap.example"))
+	wantCode(t, "claim by *@ap.example", err, CodeClaimNotAllowed)
+	if a.AccessFor(LevelWrite, authed(bobUser))("claimed").Insert != true {
+		t.Error("the table stopped being unowned")
+	}
+	if r := a.Record("claimed"); r != nil && len(r.Owner) > 0 {
+		t.Errorf("owner stored: %v", r.Owner)
+	}
+}

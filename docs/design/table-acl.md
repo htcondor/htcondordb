@@ -146,7 +146,10 @@ A principal in a statement is one of:
   account lists that project.
 
 Entries never name levels (`DAEMON`, `ADMINISTRATOR`): levels come from `ALLOW_*`. The
-per-connection match cache the write gate keeps is shared by every privilege.
+per-connection match cache the write gate keeps is shared by every privilege. Entries match without
+regard to case, so `GRANT` and `REVOKE` find an existing grant to an entry whatever case it was
+written in. An owner is an identity, never a pattern: `OWNER TO` an entry with `*`, and a claim by
+an identity containing `*`, are refused.
 
 ## 4. Privileges and ownership in SQL
 
@@ -176,6 +179,10 @@ ALTER TABLE <table> OWNER TO NONE                  -- release
 | `ALTER TABLE ... OWNER TO SESSION_USER` on an unowned name | WRITE, allowed by the claim knobs (§8) |
 | `ALTER TABLE ... OWNER TO NONE` | T's owner, ADMINISTRATOR, DAEMON |
 | RLS and policy statements (§5) | T's owner, ADMINISTRATOR, DAEMON |
+
+`ALTER TABLE ... OWNER TO` moves the old owner's stored privileges to the new owner, as
+PostgreSQL's does, except `DECRYPT`: only DAEMON grants it, so it moves only when DAEMON or local
+root makes the transfer, and otherwise ends with the old owner's ownership.
 
 An owner must also be at WRITE. With `HTCONDORDB_TABLE_<NAME>_ACL_LOCKED = true` only
 ADMINISTRATOR and DAEMON may change T's ACL. A DAEMON-level session, and a session authenticated

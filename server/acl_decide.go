@@ -217,12 +217,29 @@ func resolvePrincipals(in []string, caller ACLCaller) ([]string, error) {
 				return nil, aclErr(CodeBadRequest, "principal %q: %v", p, err)
 			}
 		}
-		if !slices.Contains(out, p) {
+		if !slices.ContainsFunc(out, func(q string) bool { return strings.EqualFold(q, p) }) {
 			out = append(out, p)
 		}
 	}
 	return out, nil
 }
+
+// grantKey is the key grants already holds p under, matched as identity entries match (without
+// regard to case), or p itself when it holds none.
+func grantKey(grants map[string]Grant, p string) string {
+	if _, ok := grants[p]; ok {
+		return p
+	}
+	for k := range grants {
+		if strings.EqualFold(k, p) {
+			return k
+		}
+	}
+	return p
+}
+
+// hasWildcard reports whether an identity entry is a pattern rather than one identity.
+func hasWildcard(entry string) bool { return strings.ContainsRune(entry, '*') }
 
 // exactIdentity is a user identity as an entry matching only that identity: no host part.
 func exactIdentity(user string) string {
@@ -294,6 +311,7 @@ func (a *TableACLs) decideGrant(st ACLStatement, principals []string, caller ACL
 	}
 	changed := e.Record == nil || e.Record.Grants == nil
 	for _, p := range principals {
+		p = grantKey(rec.Grants, p)
 		g := rec.Grants[p]
 		next := g.Privileges | st.Privileges
 		if st.Kind == ACLRevoke {
@@ -347,6 +365,11 @@ func (a *TableACLs) decideOwner(st ACLStatement, principals []string, caller ACL
 		if !caller.Peer.Session.named() {
 			return nil, aclErr(CodeClaimNotAllowed, "a session with no authenticated identity cannot own a table")
 		}
+		if hasWildcard(caller.Peer.Session.User) {
+			// Stored as an owner it would be a pattern, matching identities other than the claimer.
+			return nil, aclErr(CodeClaimNotAllowed, "the identity %q holds a wildcard and cannot own a table",
+				caller.Peer.Session.User)
+		}
 		newOwner = []string{exactIdentity(caller.Peer.Session.User)}
 		if !caller.admin() {
 			if caller.Level < LevelWrite {
@@ -375,6 +398,9 @@ func (a *TableACLs) decideOwner(st ACLStatement, principals []string, caller ACL
 			if p == PrincipalPublic {
 				return nil, aclErr(CodeBadRequest, "PUBLIC cannot own a table")
 			}
+			if hasWildcard(p) {
+				return nil, aclErr(CodeBadRequest, "%q is a pattern; an owner is an identity, written without a wildcard", p)
+			}
 		}
 		if len(principals) == 0 {
 			return nil, aclErr(CodeBadRequest, "OWNER TO names no principal")
@@ -399,24 +425,30 @@ func (a *TableACLs) decideOwner(st ACLStatement, principals []string, caller ACL
 
 // transferGrants moves the privileges stored for the old owner's entries to the new owner, as
 // PostgreSQL's ALTER ... OWNER TO does. With no stored privileges there is nothing to move: the
-// default follows the owner.
+// default follows the owner. DECRYPT moves only when the caller may grant it (DAEMON or local
+// root); otherwise the old owner's DECRYPT ends with its ownership.
 func transferGrants(rec *ACLRecord, newOwner []string, caller ACLCaller, now time.Time) {
 	if rec.Grants == nil || len(rec.Owner) == 0 {
 		return
 	}
 	var moved Privilege
 	for _, o := range rec.Owner {
-		if g, ok := rec.Grants[o]; ok {
+		k := grantKey(rec.Grants, o)
+		if g, ok := rec.Grants[k]; ok {
 			moved |= g.Privileges
-			delete(rec.Grants, o)
+			delete(rec.Grants, k)
 		}
+	}
+	if !caller.superuser() {
+		moved &^= PrivDecrypt
 	}
 	if moved == 0 {
 		return
 	}
 	for _, o := range newOwner {
-		g := rec.Grants[o]
-		rec.Grants[o] = Grant{Privileges: g.Privileges | moved, By: caller.Peer.Acting.User, At: now}
+		k := grantKey(rec.Grants, o)
+		g := rec.Grants[k]
+		rec.Grants[k] = Grant{Privileges: g.Privileges | moved, By: caller.Peer.Acting.User, At: now}
 	}
 }
 
