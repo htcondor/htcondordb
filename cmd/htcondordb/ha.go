@@ -297,7 +297,7 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 		return cl.GetStream(), nil
 	}
 
-	coord, err := consistent.NewCoordinator(consistent.CoordinatorConfig{
+	coordCfg := consistent.CoordinatorConfig{
 		NodeID:      nodeID,
 		Advertise:   advertise,
 		Catalog:     svc.Catalog(),
@@ -307,17 +307,9 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 		Peers:       peers,
 		ClusterSize: configInt(cfg, "HTCONDORDB_RAFT_SIZE"),
 		Logger:      d.Slog(),
-		// A write batch over DBControl must not reach a table an in-process writer owns, any
-		// more than a dbrpc write may (server.Service.ServeOptions).
-		TableWritable: func(table string) bool { return svc.ACLs().Writable(table, "") },
-		// A table_acls row that came through the raft log was proposed by a leader's daemon:
-		// trust its adoption token, as a follower trusts the replicated one.
-		OnApply: func(table, key string, ad *classad.ClassAd) {
-			if h.aclStore != nil {
-				_ = h.aclStore.trust.ObserveReplicated(table, key, ad)
-			}
-		},
-	})
+	}
+	h.coordinatorHooks(svc, &coordCfg)
+	coord, err := consistent.NewCoordinator(coordCfg)
 	if err != nil {
 		return err
 	}
@@ -402,6 +394,20 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 		"node_id", nodeID, "advertise", advertise, "bootstrap", configBool(cfg, "HTCONDORDB_RAFT_BOOTSTRAP"),
 		"cluster_size", configInt(cfg, "HTCONDORDB_RAFT_SIZE"), "peers", len(peers))
 	return nil
+}
+
+// coordinatorHooks sets the parts of cc that tie the raft coordinator to this daemon's tables.
+func (h *haRuntime) coordinatorHooks(svc *server.Service, cc *consistent.CoordinatorConfig) {
+	// A write batch over DBControl must not reach a table an in-process writer owns, any
+	// more than a dbrpc write may (server.Service.ServeOptions).
+	cc.TableWritable = func(table string) bool { return svc.ACLs().Writable(table, "") }
+	// A table_acls row that came through the raft log was proposed by a leader's daemon:
+	// trust its adoption token, as a follower trusts the replicated one.
+	cc.OnApply = func(table, key string, ad *classad.ClassAd) {
+		if h.aclStore != nil {
+			_ = h.aclStore.trust.ObserveReplicated(table, key, ad)
+		}
+	}
 }
 
 // startSelfJoin launches a background goroutine that registers this node as a raft
