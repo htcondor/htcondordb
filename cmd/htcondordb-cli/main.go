@@ -261,6 +261,9 @@ func run() error {
 	execCfg.Verify = backupControlClient(ctx, cfg, addr, "verify", 10*time.Minute)
 	// CREATE SCHEDULE / DROP SCHEDULE reach the daemon over DBScheduleControl (ADMINISTRATOR).
 	execCfg.ScheduleControl = scheduleControlClient(ctx, cfg, addr)
+	// GRANT, REVOKE, ALTER TABLE ... OWNER TO, `.acl` and `.access explain` reach the daemon over
+	// DBTableACL, which decides who may run each.
+	execCfg.ACLControl = aclControlClient(ctx, cfg, addr)
 	exec := repl.NewExecutor(dbc, execCfg)
 	// Set before either path runs, so -dialect applies to a one-shot statement and is the
 	// starting dialect of an interactive session (where `.dialect` can still change it).
@@ -1010,4 +1013,74 @@ func renderBackupResponse(action string, respAd *classad.ClassAd) string {
 		fmt.Fprintf(&b, "NOT in this snapshot (archives -- back these up separately): %s\n", skipped)
 	}
 	return b.String()
+}
+
+// aclControlClient dials the daemon's DBTableACL command for the table ACL statements and
+// questions. A daemon without the command answers that ACL statements are not supported.
+func aclControlClient(ctx context.Context, cfg *config.Config, addr string) func(repl.ACLRequest) (repl.ACLResponse, error) {
+	return func(r repl.ACLRequest) (repl.ACLResponse, error) {
+		sec, err := htcondor.GetSecurityConfig(cfg, command.DBTableACL, "CLIENT")
+		if err != nil {
+			return repl.ACLResponse{}, err
+		}
+		sec.Command = command.DBTableACL
+		dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		cl, err := cedarclient.ConnectAndAuthenticate(dctx, addr, sec)
+		if err != nil {
+			var ae *security.AuthorizationError
+			if errors.As(err, &ae) && ae.ReturnCode == "CMD_NOT_FOUND" {
+				return repl.ACLResponse{}, repl.ErrACLUnsupported
+			}
+			return repl.ACLResponse{}, fmt.Errorf("connecting to %s: %w", addr, err)
+		}
+		defer func() { _ = cl.Close() }()
+		s := cl.GetStream()
+		out := message.NewMessageForStream(s)
+		if err := out.PutClassAd(dctx, aclRequestAd(r)); err != nil {
+			return repl.ACLResponse{}, err
+		}
+		if err := out.FinishMessage(dctx); err != nil {
+			return repl.ACLResponse{}, err
+		}
+		respAd, err := message.NewMessageFromStream(s).GetClassAd(dctx)
+		if err != nil {
+			return repl.ACLResponse{}, err
+		}
+		if ok, _ := respAd.EvaluateAttrBool("Ok"); !ok {
+			msg, _ := respAd.EvaluateAttrString("Error")
+			if code, _ := respAd.EvaluateAttrString("Code"); code != "" {
+				msg += " [" + code + "]"
+			}
+			if msg == "" {
+				msg = r.Action + " failed"
+			}
+			return repl.ACLResponse{}, fmt.Errorf("%s", msg)
+		}
+		var resp repl.ACLResponse
+		resp.Note, _ = respAd.EvaluateAttrString("Note")
+		resp.Text, _ = respAd.EvaluateAttrString("Text")
+		return resp, nil
+	}
+}
+
+// aclRequestAd is the DBTableACL request for r.
+func aclRequestAd(r repl.ACLRequest) *classad.ClassAd {
+	req := classad.New()
+	req.InsertAttrString("Action", r.Action)
+	set := func(name string, v []string) {
+		if len(v) > 0 {
+			_ = req.Set(name, v)
+		}
+	}
+	set("Tables", r.Tables)
+	set("Privileges", r.Privileges)
+	set("Principals", r.Principals)
+	for name, v := range map[string]string{"OwnerTo": r.OwnerTo, "Statement": r.Statement, "Table": r.Table,
+		"Identity": r.Identity, "Host": r.Host, "Op": r.Op} {
+		if v != "" {
+			req.InsertAttrString(name, v)
+		}
+	}
+	return req
 }

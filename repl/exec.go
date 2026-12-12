@@ -73,6 +73,11 @@ type ExecConfig struct {
 	// are not available on this connection.
 	ScheduleControl func(req ScheduleRequest) (string, error)
 
+	// ACLControl, if set, carries the table ACL statements (GRANT, REVOKE, ALTER TABLE ... OWNER
+	// TO) and the questions `.acl` and `.access explain` ask to the daemon, which decides them.
+	// The CLI wires it to a DBTableACL dial. When nil, they report ErrACLUnsupported.
+	ACLControl func(req ACLRequest) (ACLResponse, error)
+
 	// Retire, if set, backs the `.retire <schedd>` command on a federation hub: it deletes the
 	// named source's rows from the hub's mutable tables. When nil, `.retire` falls back to
 	// SyncControl, and reports it is unavailable when both are nil.
@@ -158,6 +163,7 @@ type Executor struct {
 	syncCtl    func(action, target string, args []string) (string, error)
 	retire     func(schedd string) error
 	schedCtl   func(req ScheduleRequest) (string, error)
+	aclCtl     func(req ACLRequest) (ACLResponse, error)
 	// maxInList caps the values a subquery predicate inlines (see ExecConfig.MaxInListValues).
 	maxInList int
 	// storeArmTakesRenderedReply lets the store arm take the RENDERED joined-row reply on
@@ -289,7 +295,7 @@ func NewExecutor(c *dbrpc.Client, cfg ExecConfig) *Executor {
 		var seq atomic.Uint64
 		genKey = func() string { return fmt.Sprintf("row-%d", seq.Add(1)) }
 	}
-	return &Executor{c: c, keyAttr: keyAttr, genKey: genKey, applyBatch: cfg.ApplyBatch, resync: cfg.Resync, backup: cfg.Backup, verify: cfg.Verify, syncCtl: cfg.SyncControl, retire: cfg.Retire, schedCtl: cfg.ScheduleControl, serverJoin: cfg.ServerSideJoin, placement: cfg.JoinPlacement, linkMbps: cfg.LinkCapacityMbps, attrNDV: cfg.AttrNDV, maxInList: cfg.MaxInListValues}
+	return &Executor{c: c, keyAttr: keyAttr, genKey: genKey, applyBatch: cfg.ApplyBatch, resync: cfg.Resync, backup: cfg.Backup, verify: cfg.Verify, syncCtl: cfg.SyncControl, retire: cfg.Retire, schedCtl: cfg.ScheduleControl, aclCtl: cfg.ACLControl, serverJoin: cfg.ServerSideJoin, placement: cfg.JoinPlacement, linkMbps: cfg.LinkCapacityMbps, attrNDV: cfg.AttrNDV, maxInList: cfg.MaxInListValues}
 }
 
 // SyncControl sends one DBSyncControl request to the daemon (see ExecConfig.SyncControl).
@@ -629,6 +635,8 @@ func (e *Executor) Exec(st *Statement) (*Result, error) {
 		return e.execExplain(st)
 	case StmtCreateSchedule, StmtDropSchedule, StmtAdoptSchedules:
 		return e.execSchedule(st)
+	case StmtGrant, StmtRevoke, StmtAlterOwner:
+		return e.execACL(st)
 	default:
 		return nil, fmt.Errorf("unknown statement kind")
 	}

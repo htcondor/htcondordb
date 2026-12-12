@@ -86,6 +86,10 @@ func (s *session) runDiagMeta(console io.Writer, cmd, arg string) bool {
 		s.showViews(console)
 	case ".schedules":
 		s.showSchedules(console)
+	case ".acl":
+		s.showACL(console, arg)
+	case ".access":
+		s.accessExplain(console, arg)
 	case ".export":
 		s.exportViews(console, arg)
 	case ".timetravel":

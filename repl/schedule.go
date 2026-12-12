@@ -226,6 +226,12 @@ func StatementKindName(st *Statement) string {
 		return "DROP SCHEDULE"
 	case StmtAdoptSchedules:
 		return "ADOPT SCHEDULES"
+	case StmtGrant:
+		return "GRANT"
+	case StmtRevoke:
+		return "REVOKE"
+	case StmtAlterOwner:
+		return "ALTER TABLE ... OWNER TO"
 	}
 	return "an unknown statement"
 }

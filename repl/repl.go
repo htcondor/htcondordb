@@ -427,6 +427,8 @@ Notes:
     Query it like a table (SELECT ... FROM <name>); it is read-only.
   - CREATE SCHEDULE <name> EVERY '<interval>' AS INSERT INTO <t> SELECT ...: the daemon
     reruns the roll-up every interval (needs ADMINISTRATOR); DROP SCHEDULE <name> stops it.
+  - GRANT/REVOKE {SELECT|INSERT|UPDATE|DELETE|DECRYPT|ALL} ON <t> {TO|FROM} {PUBLIC|'<id>'};
+    ALTER TABLE <t> OWNER TO {'<id>'|SESSION_USER|NONE}: table privileges, decided by the daemon.
     Only INSERT ... SELECT may be scheduled, and one schedule owns its target table.
 
 Meta-commands:
@@ -441,6 +443,9 @@ Meta-commands:
   .output <file>        send query output to a file; .output stdout to restore
   .views                list materialized views
   .schedules            list scheduled roll-ups and their status (CREATE SCHEDULE)
+  .acl <table>          a table's owner and privileges, as the statements that recreate them
+  .access explain <identity>[/host] <table> [op]
+                        what an identity may do to a table, and the rule that decides it
   .export [view]        Prometheus text exposition for a view (all views if omitted)
   .version              this build: release, revision, and component versions
   .quit                 exit
