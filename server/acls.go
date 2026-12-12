@@ -422,6 +422,12 @@ func (a *TableACLs) access(level Level, peer Peer, table string, match matchFunc
 		Decrypt: privs&PrivDecrypt != 0,
 		Version: aclVersion(ownerSource, os.inproc[k], owner, sr, reserved, cfg.Enforce),
 	}
+	if level == LevelDaemon {
+		// What DAEMON reads never changes: every row, private attributes included. Its watches --
+		// a follower's replication among them -- must not end because a statement changed what
+		// other sessions may read.
+		out.Version = 0
+	}
 	switch {
 	case reserved:
 		// a new table may not take a reserved name

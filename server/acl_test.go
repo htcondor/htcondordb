@@ -819,3 +819,43 @@ func TestACLWatchEndsOnChange(t *testing.T) {
 		}
 	}
 }
+
+// TestACLDaemonWatchSurvivesChange: what DAEMON reads does not depend on the ACL, so its watch --
+// a follower's replication -- keeps streaming through every kind of ACL statement on the table.
+func TestACLDaemonWatchSurvivesChange(t *testing.T) {
+	svc := aclService(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	d := dialPeer(t, svc, LevelDaemon, authed(daemonID))
+	ch, stop, err := d.WatchTable(ctx, "unowned", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	writer := dialPeer(t, svc, LevelDaemon, authed(daemonID))
+	statements := []ACLStatement{
+		grant(PrivDecrypt, "unowned", bobUser),
+		revoke(PrivSelect, "unowned", PrincipalPublic),
+		{Kind: ACLOwner, Tables: []string{"unowned"}, OwnerTo: OwnerToPrincipals, Principals: []string{ownerUser}},
+	}
+	for i, st := range append([]ACLStatement{{}}, statements...) {
+		if i > 0 {
+			mustApply(t, svc.ACLs(), st, as(LevelDaemon, daemonID))
+		}
+		key := fmt.Sprintf("k%d", i)
+		if err := putAd(ctx, writer, "unowned", key); err != nil {
+			t.Fatal(err)
+		}
+		for seen := false; !seen; {
+			select {
+			case ev, ok := <-ch:
+				if !ok {
+					t.Fatalf("the DAEMON watch ended after statement %d (%+v)", i, st)
+				}
+				seen = ev.Key == key
+			case <-ctx.Done():
+				t.Fatalf("no event for %s", key)
+			}
+		}
+	}
+}
