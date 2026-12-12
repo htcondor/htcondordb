@@ -336,6 +336,9 @@ func CatalogTables() []string {
 	return []string{CatalogACL, CatalogPolicies, CatalogRLS, CatalogImpersonation, CatalogACLLint}
 }
 
+// IsCatalogTable reports whether name is one of the virtual catalog tables (CatalogTables).
+func IsCatalogTable(name string) bool { return slices.Contains(CatalogTables(), foldTable(name)) }
+
 // Reserved reports whether name is TableACLsTable, a catalog table, or carries ReservedPrefix.
 func Reserved(name string) bool {
 	f := foldTable(name)

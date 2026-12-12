@@ -177,6 +177,9 @@ func (h *haRuntime) startFollower(ctx context.Context, d *daemon.Daemon, cfg *co
 		// table_acls ahead of every other table, so this follower never serves a table's rows
 		// before it holds the table's ACL.
 		First: []string{server.TableACLsTable},
+		// The catalog tables are computed per node; a leader does not list them, and one that
+		// did would not let them be watched.
+		Skip: server.IsCatalogTable,
 		// Trust the schedule_meta record the leader sent: only its daemon writes it there. It is
 		// re-read in every session, so a follower upgraded after the record arrived sees it too.
 		OnUpsert: h.observeReplicated,

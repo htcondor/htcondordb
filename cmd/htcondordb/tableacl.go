@@ -81,6 +81,29 @@ func newACLStore(cat *db.Catalog, acls *server.TableACLs, dbDir string, log *slo
 	}
 }
 
+// dropStrayCatalogTables drops an empty catalog table named like a virtual catalog table: a
+// follower that replicated a leader's listing of them created such tables, and they hold nothing.
+// One holding rows predates the reserved names; it is left alone (the virtual table shadows it for
+// reads) and logged.
+func dropStrayCatalogTables(cat *db.Catalog, log *slog.Logger) {
+	for _, name := range server.CatalogTables() {
+		d, ok := cat.Table(name)
+		if !ok {
+			continue
+		}
+		if len(d.Keys()) > 0 {
+			log.Warn("table ACLs: a table holds rows under a catalog table's name; the catalog table "+
+				"shadows it for reads", "table", name)
+			continue
+		}
+		if err := cat.DropTable(name); err != nil {
+			log.Warn("table ACLs: dropping an empty table named like a catalog table", "table", name, "err", err.Error())
+			continue
+		}
+		log.Info("table ACLs: dropped an empty table named like a catalog table", "table", name)
+	}
+}
+
 // claimACLTable makes table_acls the daemon's: no session writes its rows, creates or drops it.
 func claimACLTable(owners *server.TableOwners) error {
 	return owners.Claim(server.OwnerACL, []string{server.TableACLsTable})

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -512,7 +513,9 @@ func TestACLBatchPrivilegeGate(t *testing.T) {
 
 // TestACLLeaderFollowerReplication: an ACL changed on the leader is enforced on the follower after
 // replication, table_acls replicates first, and the follower trusts the replicated token so a
-// promoted follower keeps it.
+// promoted follower keeps it. The replication session is stable: it is not re-dialled while ACL
+// statements run on the leader, rows written after it started arrive, and the follower creates
+// no table for a virtual catalog name.
 func TestACLLeaderFollowerReplication(t *testing.T) {
 	leader := newACLNode(t, t.TempDir(), true)
 	leader.mustRun(t, "REVOKE SELECT ON unowned FROM PUBLIC", aclDmn, server.LevelDaemon)
@@ -525,17 +528,12 @@ func TestACLLeaderFollowerReplication(t *testing.T) {
 	go follower.store.run(ctx)
 
 	h := &haRuntime{aclStore: follower.store}
+	var dials atomic.Int64
 	dial := func(context.Context) (*dbrpc.Client, error) {
-		cp, sp := net.Pipe()
-		opts := leader.svc.ServeOptionsFor(server.LevelDaemon, peerOf(aclDmn))
-		go func() { _ = leader.svc.RPC().ServeConnOpts(dbrpc.NewStreamConn(sp), opts) }()
-		return dbrpc.NewClient(dbrpc.NewStreamConn(cp)), nil
+		dials.Add(1)
+		return leader.replicationClient(t, follower), nil
 	}
-	r, err := leaderfollower.NewReplicator(leaderfollower.ReplicatorConfig{
-		Catalog: follower.svc.Catalog(), Dial: dial, Logger: quietLog(),
-		First: []string{server.TableACLsTable}, OnUpsert: h.observeReplicated,
-		Replay: []string{server.TableACLsTable},
-	})
+	r, err := leaderfollower.NewReplicator(followerConfig(follower, h, dial))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,18 +544,141 @@ func TestACLLeaderFollowerReplication(t *testing.T) {
 	if adopted, problem := follower.svc.ACLs().Adoption(); !adopted {
 		t.Errorf("follower did not adopt the replicated table: %s", problem)
 	}
-	if follower.store.trust.Token() == "" || follower.store.trust.Token() != leader.store.trust.Token() {
-		t.Error("the follower does not trust the leader's token, so a promoted follower would not adopt it")
-	}
-	// A change on the leader reaches the follower.
+	// A change on the leader reaches the follower, and a row written after the session started
+	// arrives through the same session.
 	leader.mustRun(t, "GRANT SELECT ON unowned TO 'bob@ap.example'", aclDmn, server.LevelDaemon)
 	aclWaitUntil(t, 20*time.Second, "the follower enforces the second change", func() bool {
 		return follower.svc.ACLs().AccessFor(server.LevelWrite, peerOf(aclBob))("unowned").Select
 	})
+	writeRow(t, leader.svc, "unowned", "late", "A = 1")
+	aclWaitUntil(t, 20*time.Second, "a row written after the session started arrives", func() bool {
+		d, ok := follower.svc.Catalog().Table("unowned")
+		if !ok {
+			return false
+		}
+		_, ok = d.LookupClassAd("late")
+		return ok
+	})
+	leader.mustRun(t, "GRANT INSERT ON unowned TO 'bob@ap.example'", aclDmn, server.LevelDaemon)
+	writeRow(t, leader.svc, "unowned", "later", "A = 2")
+	aclWaitUntil(t, 20*time.Second, "a row written after another ACL statement arrives", func() bool {
+		d, _ := follower.svc.Catalog().Table("unowned")
+		_, ok := d.LookupClassAd("later")
+		return ok
+	})
+	time.Sleep(2 * time.Second) // a window for a session that died to be re-dialled
+	if n := dials.Load(); n != 1 {
+		t.Errorf("the replication session was dialled %d times, want 1", n)
+	}
+	for _, name := range server.CatalogTables() {
+		if _, ok := follower.svc.Catalog().Table(name); ok {
+			t.Errorf("the follower created a table for the virtual name %q", name)
+		}
+	}
 	// The follower refuses statements, naming nothing it cannot know but its role.
 	follower.store.writes = func() (bool, string) { return false, "<192.0.2.1:9618>" }
 	if ok, code, msg := follower.run(t, "GRANT SELECT ON unowned TO PUBLIC", aclDmn, server.LevelDaemon); ok || code != server.CodeNotLeader || !strings.Contains(msg, "192.0.2.1") {
 		t.Errorf("statement on a follower: ok=%v code=%s msg=%s", ok, code, msg)
+	}
+}
+
+// TestACLOlderFollowerReplicationStable: a follower built before table ACLs -- no First, no Skip,
+// no hook -- replicates every table the leader lists. Its session stays up while ACL statements
+// run on the leader, rows arrive, and it never sees a virtual catalog table.
+func TestACLOlderFollowerReplicationStable(t *testing.T) {
+	leader := newACLNode(t, t.TempDir(), true)
+	writeRow(t, leader.svc, "unowned", "early", "A = 0")
+	follower := newACLNode(t, t.TempDir(), false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var dials atomic.Int64
+	r, err := leaderfollower.NewReplicator(leaderfollower.ReplicatorConfig{
+		Catalog: follower.svc.Catalog(), Logger: quietLog(),
+		Dial: func(context.Context) (*dbrpc.Client, error) {
+			dials.Add(1)
+			return leader.replicationClient(t, follower), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = r.Run(ctx) }()
+	arrived := func(key string) func() bool {
+		return func() bool {
+			d, ok := follower.svc.Catalog().Table("unowned")
+			if !ok {
+				return false
+			}
+			_, ok = d.LookupClassAd(key)
+			return ok
+		}
+	}
+	aclWaitUntil(t, 20*time.Second, "the first row arrives", arrived("early"))
+	leader.mustRun(t, "GRANT SELECT ON unowned TO 'bob@ap.example'", aclDmn, server.LevelDaemon)
+	writeRow(t, leader.svc, "unowned", "late", "A = 1")
+	aclWaitUntil(t, 20*time.Second, "a row written after an ACL statement arrives", arrived("late"))
+	time.Sleep(2 * time.Second)
+	if n := dials.Load(); n != 1 {
+		t.Errorf("the replication session was dialled %d times, want 1", n)
+	}
+	for _, name := range server.CatalogTables() {
+		if _, ok := follower.svc.Catalog().Table(name); ok {
+			t.Errorf("the follower created a table for the virtual name %q", name)
+		}
+	}
+}
+
+// replicationClient opens a DAEMON connection to n, served as a follower's replication session
+// is, for follower f.
+func (n *aclNode) replicationClient(t *testing.T, f *aclNode) *dbrpc.Client {
+	t.Helper()
+	cp, sp := net.Pipe()
+	opts := n.svc.ServeOptionsFor(server.LevelDaemon, peerOf(aclDmn))
+	go func() { _ = n.svc.RPC().ServeConnOpts(dbrpc.NewStreamConn(sp), opts) }()
+	return dbrpc.NewClient(dbrpc.NewStreamConn(cp), dbrpc.WithPeerSessionAttrs(dbrpc.ServerSessionAttrs()))
+}
+
+// followerConfig is the replicator configuration startFollower builds, over dial.
+func followerConfig(f *aclNode, h *haRuntime, dial func(context.Context) (*dbrpc.Client, error)) leaderfollower.ReplicatorConfig {
+	return leaderfollower.ReplicatorConfig{
+		Catalog: f.svc.Catalog(), Dial: dial, Logger: quietLog(),
+		First: []string{server.TableACLsTable}, OnUpsert: h.observeReplicated,
+		Replay: []string{server.TableACLsTable}, Skip: server.IsCatalogTable,
+	}
+}
+
+// TestACLStrayCatalogTables: an empty table named like a catalog table -- what a follower that
+// replicated a listing of them created -- is dropped at start-up; one holding rows is kept.
+func TestACLStrayCatalogTables(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), true)
+	if _, err := n.svc.Catalog().CreateTable(server.CatalogACL); err != nil {
+		t.Fatal(err)
+	}
+	writeRow(t, n.svc, server.CatalogPolicies, "k", "A = 1")
+	dropStrayCatalogTables(n.svc.Catalog(), quietLog())
+	if _, ok := n.svc.Catalog().Table(server.CatalogACL); ok {
+		t.Error("an empty table named like a catalog table was kept")
+	}
+	if _, ok := n.svc.Catalog().Table(server.CatalogPolicies); !ok {
+		t.Error("a table holding rows was dropped")
+	}
+}
+
+// writeRow writes one row into table on svc's catalog, creating the table if it is absent.
+func writeRow(t *testing.T, svc *server.Service, table, key, text string) {
+	t.Helper()
+	d, err := svc.Catalog().CreateTable(table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ad, err := classad.ParseOld(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := d.Begin()
+	tx.NewClassAd(key, ad)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 }
 

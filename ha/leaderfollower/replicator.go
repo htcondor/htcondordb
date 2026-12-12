@@ -69,6 +69,10 @@ type ReplicatorConfig struct {
 	// this follower ahead of it. A named table the leader does not have is not waited for.
 	Order map[string][]string
 
+	// Skip, if set, names tables this follower never replicates, whatever the leader lists: the
+	// leader's virtual catalog tables, which are computed per node and cannot be watched.
+	Skip func(table string) bool
+
 	// First lists tables every other table waits for, as if each named them in Order: the table
 	// ACLs, so this follower never serves a table's rows before it holds the table's ACL.
 	First []string
@@ -238,7 +242,7 @@ func (r *Replicator) session(parent context.Context) error {
 		}()
 	}
 
-	tables, err := mutableTables(ctx, client)
+	tables, err := r.listTables(ctx, client)
 	if err != nil {
 		return err
 	}
@@ -264,7 +268,7 @@ func (r *Replicator) session(parent context.Context) error {
 			wg.Wait()
 			return sessionErr(errOnce, parent)
 		case <-ticker.C:
-			more, terr := mutableTables(ctx, client)
+			more, terr := r.listTables(ctx, client)
 			if terr != nil {
 				cancel()
 				wg.Wait()
@@ -310,6 +314,15 @@ func (r *Replicator) syncPrimaryKeys(ctx context.Context, client *dbrpc.Client, 
 		}
 		r.log.Info("replication: primary key updated", "table", t, "key", want)
 	}
+}
+
+// listTables is mutableTables less the tables Skip names.
+func (r *Replicator) listTables(ctx context.Context, client *dbrpc.Client) ([]string, error) {
+	tables, err := mutableTables(ctx, client)
+	if err != nil || r.cfg.Skip == nil {
+		return tables, err
+	}
+	return slices.DeleteFunc(tables, r.cfg.Skip), nil
 }
 
 // mutableTables is the leader's table listing with its append-only archives removed.

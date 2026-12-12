@@ -424,6 +424,7 @@ func run() error {
 
 	// Table ACLs: table_acls is the daemon's from start-up, whatever it holds, so no session
 	// writes it; its records apply only when its adoption token is this daemon's.
+	dropStrayCatalogTables(svc.Catalog(), d.Slog())
 	aclStore := newACLStore(svc.Catalog(), svc.ACLs(), dbDir, d.Slog())
 	ha.aclStore = aclStore
 	if oerr := claimACLTable(svc.Owners()); oerr != nil {
