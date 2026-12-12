@@ -88,6 +88,7 @@ the way PostgreSQL's `acldefault` stands in for a null `relacl`:
 | unowned | `PUBLIC`: `SELECT, INSERT, UPDATE, DELETE` |
 | owned through config or SQL | owner: all; `PUBLIC`: `SELECT` |
 | owned by an in-process writer | `PUBLIC`: `SELECT`; no session writes rows (unchanged) |
+| unowned materialized view | `PUBLIC`: `SELECT`; its rows come from its base |
 
 PostgreSQL's default gives `PUBLIC` nothing; here it gives `PUBLIC` what every session has now,
 so nothing changes until someone acts. The first `GRANT` or `REVOKE` on a table stores its ACL by
@@ -203,9 +204,12 @@ each key's pre-image, so:
 |-----------|-----------|
 | a key that does not exist is written (`NewClassAd`, batch and wire forms), `ArchiveAppend` | `INSERT` |
 | an existing key is replaced or changed (`NewClassAd`, `SetAttribute`, `DeleteAttribute`) | `UPDATE` |
-| `DestroyClassAd`, `DeleteWhere` | `DELETE` |
+| `DestroyClassAd`, `DeleteWhere` with no constraint (`true`) | `DELETE` |
+| `DeleteWhere` with a constraint | `DELETE` and `SELECT`, as PostgreSQL's `DELETE ... WHERE` |
 | server-side `INSERT ... SELECT` | `INSERT`, plus `UPDATE` when its `PRIMARY KEY` replaces rows |
 | every read opcode | `SELECT` |
+| `CREATE VIEW` | `SELECT` on its base table |
+| a read through a view | `SELECT` on the view and on its base table |
 
 `repl`'s `UPDATE` and `DELETE` first read the matching keys, so through SQL they also need
 `SELECT`, as in PostgreSQL when a `WHERE` clause reads the table.
@@ -372,9 +376,13 @@ row security on jobs FOR SELECT, acting as alice@example.org (not owner, RLS ena
 | Diagnostics that return values (`analyze`, value distributions, index suggestions with values, slow-query exemplars) | Refused when A is subject to policies on T. Counts and sizes (`.stats`) stay. |
 | Schema (attribute names and types, Flight schema inference) | Table-wide. |
 
-**Daemon-maintained derivatives** (materialized views, continuous aggregates, schedule outputs)
-read their base as the daemon and are separate tables with their own ACL, as a PostgreSQL
-materialized view is. Created over a base with row-level security on, a derivative starts with it
+**Materialized views** are read as a PostgreSQL view declared `security_invoker` is: a read
+through a view needs `SELECT` on the view and on its base table, and `DECRYPT` on both for private
+attributes, so revoking `SELECT` on a base closes every view of it to that identity. Creating a view
+needs `SELECT` on its base. An unowned view's default ACL is `PUBLIC: SELECT` (§2.1).
+
+**Daemon-maintained derivatives** (continuous aggregates, schedule outputs) read their base as the
+daemon and are separate tables with their own ACL, as a PostgreSQL materialized view is. Created over a base with row-level security on, a derivative starts with it
 on and a copy of each base `SELECT` policy whose referenced attributes are all group columns; if
 any policy cannot be copied, `SELECT` on the derivative is revoked from `PUBLIC` instead. Lint
 reports derivatives readable more widely than their base.

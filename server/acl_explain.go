@@ -97,7 +97,7 @@ func (a *TableACLs) Show(table string) string {
 		case len(owner) == 0:
 			src = ""
 		}
-		def := DefaultGrants(src, owner)
+		def := DefaultGrants(a.defaultSource(src, e.Table), owner)
 		var clear []string
 		var clearPrivs Privilege
 		for _, p := range sortedPrincipals(def) {

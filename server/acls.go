@@ -33,6 +33,8 @@ type TableACLs struct {
 	// catalog answers whether a table exists, and lists them. Set by the Service.
 	exists func(table string) bool
 	list   func() []string
+	// isView answers whether a name is a materialized view. Set by the Service.
+	isView func(name string) bool
 }
 
 // ACLConfig is the configuration side of the ACLs.
@@ -88,9 +90,19 @@ func NewTableACLs(owners *TableOwners) *TableACLs {
 // Owners is the in-process and config owner registry beneath the ACLs.
 func (a *TableACLs) Owners() *TableOwners { return a.owners }
 
-// SetCatalog tells the registry how to see which tables exist.
-func (a *TableACLs) SetCatalog(exists func(string) bool, list func() []string) {
-	a.exists, a.list = exists, list
+// SetCatalog tells the registry how to see which tables exist, and which names are views.
+func (a *TableACLs) SetCatalog(exists func(string) bool, list func() []string, isView func(string) bool) {
+	a.exists, a.list, a.isView = exists, list, isView
+}
+
+// defaultSource is the owner source whose default grants table has: its own, except that an
+// unowned view defaults as a table no session writes does -- PUBLIC SELECT -- since a view's rows
+// are maintained from its base, and reads through it are also decided against the base.
+func (a *TableACLs) defaultSource(ownerSource, table string) string {
+	if ownerSource == "" && a.isView != nil && a.isView(table) {
+		return SourceDaemon
+	}
+	return ownerSource
 }
 
 // SetConfig replaces the configuration input. An entry list that cannot be parsed changes nothing.
@@ -223,6 +235,8 @@ type EffectiveACL struct {
 	Applied bool
 	// ReservedName is set for a name a new table may not take.
 	ReservedName bool
+	// defaultSrc is the owner source the default grants follow (defaultSource).
+	defaultSrc string
 
 	ownerMatcher  *identityMatcher
 	grantMatchers map[string]*identityMatcher
@@ -230,7 +244,8 @@ type EffectiveACL struct {
 
 // DefaultGrants is the ACL a table with no stored privileges has: today's behaviour as grants.
 // An unowned table gives PUBLIC every row privilege; an owned one gives its owner every row
-// privilege and PUBLIC SELECT; a daemon-owned one gives PUBLIC SELECT (no session writes its rows).
+// privilege and PUBLIC SELECT; a daemon-owned one -- and an unowned view (defaultSource) -- gives
+// PUBLIC SELECT (no session writes its rows).
 func DefaultGrants(ownerSource string, owner []string) map[string]Grant {
 	switch ownerSource {
 	case "":
@@ -282,11 +297,12 @@ func (a *TableACLs) effective(table string, os *ownersSnapshot, cfg *aclConfig, 
 	case sr != nil && sr.owner != nil:
 		e.OwnerSource, e.Owner, e.ownerMatcher = SourceStored, slices.Clone(sr.rec.Owner), sr.owner
 	}
+	e.defaultSrc = a.defaultSource(e.OwnerSource, table)
 	if sr != nil && sr.rec.Grants != nil {
 		e.GrantsSource, e.Grants, e.grantMatchers = SourceStored, sr.rec.Grants, sr.grants
 	} else {
 		e.GrantsSource = SourceDefault
-		e.Grants = DefaultGrants(e.OwnerSource, e.Owner)
+		e.Grants = DefaultGrants(e.defaultSrc, e.Owner)
 	}
 	if strings.HasPrefix(k, ReservedPrefix) && a.exists != nil && !a.exists(table) {
 		e.ReservedName = true
@@ -300,7 +316,7 @@ type matchFunc func(*identityMatcher) bool
 // privilegesFor returns the privileges the identity holds through e's grants.
 func (e *EffectiveACL) privilegesFor(match matchFunc) Privilege {
 	if e.GrantsSource == SourceDefault {
-		return defaultPrivileges(e.OwnerSource, e.ownerMatcher, match)
+		return defaultPrivileges(e.defaultSrc, e.ownerMatcher, match)
 	}
 	return storedPrivileges(e.Grants, e.grantMatchers, match)
 }
@@ -415,7 +431,7 @@ func (a *TableACLs) access(level Level, peer Peer, table string, match matchFunc
 	if sr != nil && sr.rec.Grants != nil {
 		privs = storedPrivileges(sr.rec.Grants, sr.grants, match)
 	} else {
-		privs = defaultPrivileges(ownerSource, ownerM, match)
+		privs = defaultPrivileges(a.defaultSource(ownerSource, table), ownerM, match)
 	}
 	out := dbrpc.TableAccess{
 		Select:  privs&PrivSelect != 0 || level == LevelDaemon,

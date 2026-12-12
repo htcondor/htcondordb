@@ -305,7 +305,7 @@ func (a *TableACLs) decideGrant(st ACLStatement, principals []string, caller ACL
 	if rec.Grants == nil {
 		// The first GRANT or REVOKE stores the default and applies the change to it.
 		rec.Grants = map[string]Grant{}
-		for p, g := range DefaultGrants(e.OwnerSource, e.Owner) {
+		for p, g := range DefaultGrants(e.defaultSrc, e.Owner) {
 			rec.Grants[p] = g
 		}
 	}

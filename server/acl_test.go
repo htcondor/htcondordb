@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 )
 
@@ -992,5 +993,41 @@ func TestACLTableACLsReadByDaemonOnly(t *testing.T) {
 	}
 	if listed, _ := d.Tables(ctx); !slices.Contains(listed, TableACLsTable) {
 		t.Error("DAEMON does not list table_acls; a follower would not replicate it")
+	}
+}
+
+// TestACLViewReadsFollowBase: a view starts with PUBLIC SELECT and nothing more; creating one
+// needs SELECT on its base; and reads through a view are decided against its base as well, so
+// revoking SELECT on the base closes the view too.
+func TestACLViewReadsFollowBase(t *testing.T) {
+	svc := aclService(t)
+	a := svc.ACLs()
+	ctx := context.Background()
+	d := dialPeer(t, svc, LevelDaemon, authed(daemonID))
+	if err := putAd(ctx, d, "unowned", "k1"); err != nil {
+		t.Fatal(err)
+	}
+	spec := db.ViewSpec{BaseTable: "unowned", Groups: []db.ViewGroupCol{{Attr: "Owner"}},
+		Metrics: []db.ViewMetric{{Func: db.ViewCount, Arg: "*", Alias: "n"}}, Cardinality: 100}
+	bob := dialPeer(t, svc, LevelWrite, authed(bobUser))
+	if err := bob.CreateView(ctx, "bobview", spec); err != nil {
+		t.Fatalf("CreateView over a readable base: %v", err)
+	}
+	if g := a.Effective("bobview").Grants; len(g) != 1 || g[PrincipalPublic].Privileges != PrivSelect {
+		t.Errorf("a new view's ACL = %v, want PUBLIC SELECT only", g)
+	}
+	if acc := a.AccessFor(LevelWrite, authed(bobUser))("bobview"); !acc.Select || acc.Insert || acc.Update || acc.Delete {
+		t.Errorf("a new view's access for a WRITE session = %+v, want SELECT only", acc)
+	}
+	if _, err := bob.QueryTable(ctx, "bobview", "true", 0); err != nil {
+		t.Fatalf("reading the view: %v", err)
+	}
+	mustApply(t, a, revoke(PrivSelect, "unowned", PrincipalPublic), as(LevelDaemon, daemonID))
+	if _, err := bob.QueryTable(ctx, "bobview", "true", 0); !errors.Is(err, dbrpc.ErrTableNotReadable) {
+		t.Errorf("reading a view whose base bob may no longer read: err = %v", err)
+	}
+	spec.Groups = []db.ViewGroupCol{{Attr: "Other"}}
+	if err := bob.CreateView(ctx, "bobview2", spec); !errors.Is(err, dbrpc.ErrTableNotReadable) {
+		t.Errorf("CreateView over a base bob may not read: err = %v", err)
 	}
 }

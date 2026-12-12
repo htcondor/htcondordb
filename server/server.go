@@ -382,7 +382,10 @@ func New(cfg Config) (*Service, error) {
 		onClosePhase:      cfg.OnClosePhase,
 	}
 	svc.acls = NewTableACLs(svc.owners)
-	svc.acls.SetCatalog(svc.tableExists, svc.allTables)
+	svc.acls.SetCatalog(svc.tableExists, svc.allTables, func(name string) bool {
+		_, ok := svc.cat.View(name)
+		return ok
+	})
 	// The table ACLs' own table belongs to the daemon from the start, whatever it holds: no
 	// session writes, creates or drops it.
 	if err := svc.owners.Claim(OwnerACL, []string{TableACLsTable}); err != nil {

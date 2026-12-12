@@ -210,6 +210,7 @@ before table privileges existed:
 | unowned | `PUBLIC`: `SELECT, INSERT, UPDATE, DELETE` |
 | owned through `HTCONDORDB_TABLE_<NAME>_OWNER` or a stored owner | owner: all; `PUBLIC`: `SELECT` |
 | owned by a writer inside the daemon | `PUBLIC`: `SELECT`; no session writes rows |
+| unowned materialized view | `PUBLIC`: `SELECT` |
 
 The first `GRANT` or `REVOKE` on a table stores the default with the change
 applied. `REVOKE ALL ON t FROM PUBLIC` makes a table private.
@@ -221,9 +222,12 @@ applied. `REVOKE ALL ON t FROM PUBLIC` makes a table private.
 | any read of the table | `SELECT` (DAEMON reads every table) |
 | writing a key that does not exist; archive append | `INSERT` |
 | replacing or changing an existing key | `UPDATE` |
-| destroying a key; `DELETE ... WHERE` | `DELETE` |
+| destroying a key; `DELETE` with no `WHERE` | `DELETE` |
+| `DELETE ... WHERE` | `DELETE` and `SELECT` |
 | `INSERT ... SELECT` | `INSERT` and `UPDATE` on the target, `SELECT` on the source |
-| private and encrypted attributes in what the session may read | `DECRYPT` |
+| `CREATE VIEW` | `SELECT` on the base table |
+| any read through a view | `SELECT` on the view and on its base table |
+| private and encrypted attributes in what the session may read | `DECRYPT` (through a view, on both) |
 
 The REPL's `UPDATE` and `DELETE` read the matching keys first, so they also
 need `SELECT`. Creating, dropping, truncating, rotating, retention and primary
