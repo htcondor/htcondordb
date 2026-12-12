@@ -151,6 +151,10 @@ DELETE FROM jobs WHERE JobStatus == 4;
   To have the daemon rerun one on an interval, see
   [Scheduled roll-ups](schedules.md): `CREATE SCHEDULE <name> EVERY '1h' AS INSERT
   INTO … SELECT …`, `DROP SCHEDULE <name>`, and `.schedules` to list them.
+- **Table privileges**: `GRANT`/`REVOKE {SELECT|INSERT|UPDATE|DELETE|DECRYPT|ALL} ON t
+  {TO|FROM} {PUBLIC|'<identity>'}` and `ALTER TABLE t OWNER TO {'<identity>'|SESSION_USER|NONE}`;
+  `.acl t` prints a table's ACL, `.access explain <identity>[/host] t [op]` explains it. See
+  [Table privileges](authorization.md#table-privileges).
 - **`DISTINCT`** over explicit columns is `GROUP BY` those columns. Plain columns
   de-duplicate server-side (only the distinct values cross the wire), and so does a
   computed column, which the server evaluates as it does a computed `GROUP BY` key.

@@ -1,6 +1,6 @@
 # Design sketch: table privileges and row-level security, managed in SQL
 
-**Status:** draft for review. Nothing here is built.
+**Status:** phases 0 and 1 (§15) are built; phases 2 and 3 are not.
 **Problem owner:** "setting table owners and read/write/decrypt permissions programmatically in
 addition to config file. Seems like all these rules are going to be fiddly for a human to get
 right." Review direction: lay the ACLs out the way PostgreSQL does.

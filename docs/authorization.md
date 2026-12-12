@@ -139,6 +139,163 @@ the direct action is refused:
   archive the configured size cap (`HTCONDORDB_*_MAX_BYTES`) is re-applied when
   the daemon restarts or a reconfigure changes it.
 
+## Table privileges
+
+Each table has an owner and privileges, managed in SQL as in PostgreSQL. The
+design is [docs/design/table-acl.md](design/table-acl.md); row-level security
+and acting for another user are not built yet.
+
+The level from `ALLOW_*` comes first, and the privileges only narrow it: a
+`SELECT` grant to an identity without `ALLOW_READ` reads nothing, an `INSERT`
+grant to one without `ALLOW_WRITE` writes nothing. `DECRYPT` is the exception:
+it shows private and encrypted attributes on one table, which otherwise only
+DAEMON sees.
+
+### Statements
+
+```sql
+GRANT  privilege[, ...] ON [TABLE] <table>[, ...] TO   principal[, ...]
+REVOKE privilege[, ...] ON [TABLE] <table>[, ...] FROM principal[, ...]
+    privilege := SELECT | INSERT | UPDATE | DELETE | DECRYPT | ALL [PRIVILEGES]
+    principal := PUBLIC | '<identity entry>' | CURRENT_USER | SESSION_USER
+
+ALTER TABLE <table> OWNER TO '<identity entry>'[, ...]
+ALTER TABLE <table> OWNER TO SESSION_USER     -- claim an unowned table
+ALTER TABLE <table> OWNER TO NONE             -- release
+```
+
+`ALL` is `SELECT, INSERT, UPDATE, DELETE`; `DECRYPT` is never part of it. An
+identity entry matches as an `ALLOW_WRITE` user entry does. `PUBLIC` is every
+session `ALLOW_*` admits; a named entry never matches a session that did not
+authenticate. The REPL sends each statement to the daemon on `DBTableACL`; a
+statement is refused inside `BEGIN ... COMMIT`.
+
+| Statement | Who |
+|-----------|-----|
+| `GRANT`/`REVOKE` `SELECT INSERT UPDATE DELETE` | the table's owner at WRITE, ADMINISTRATOR, DAEMON |
+| `GRANT`/`REVOKE DECRYPT` | DAEMON |
+| `ALTER TABLE ... OWNER TO '<entry>'` | ADMINISTRATOR, DAEMON |
+| `ALTER TABLE ... OWNER TO SESSION_USER` on an unowned name | WRITE, as `HTCONDORDB_ACL_CLAIM` and `HTCONDORDB_ACL_CLAIM_TABLES` allow |
+| `ALTER TABLE ... OWNER TO NONE` | the table's owner, ADMINISTRATOR, DAEMON |
+
+With `HTCONDORDB_TABLE_<NAME>_ACL_LOCKED = true` only ADMINISTRATOR and DAEMON
+change the table's ACL. A DAEMON session, and an FS session from this host as
+root or as the daemon's own user, may run every statement on every table.
+
+A claim records the session's exact identity as owner. The first claim wins; a
+repeated claim by the owner changes nothing. A claim works on a name no table
+has yet; only the owner may then create it.
+
+A refusal carries a code: `NotOwner`, `ConfigControlled`, `DaemonOwned`,
+`Locked`, `RevisionMismatch`, `ClaimNotAllowed`, `NotAdopted`, `NotLeader`,
+`MemberNotReady`, `EnforcementOff` or `BadRequest`.
+
+### The default
+
+A table with no stored privileges has the default, which is the behaviour
+before table privileges existed:
+
+| Table | Default |
+|-------|---------|
+| unowned | `PUBLIC`: `SELECT, INSERT, UPDATE, DELETE` |
+| owned through `HTCONDORDB_TABLE_<NAME>_OWNER` or a stored owner | owner: all; `PUBLIC`: `SELECT` |
+| owned by a writer inside the daemon | `PUBLIC`: `SELECT`; no session writes rows |
+
+The first `GRANT` or `REVOKE` on a table stores the default with the change
+applied. `REVOKE ALL ON t FROM PUBLIC` makes a table private.
+
+### What each privilege covers
+
+| Operation | Privilege |
+|-----------|-----------|
+| any read of the table | `SELECT` (DAEMON reads every table) |
+| writing a key that does not exist; archive append | `INSERT` |
+| replacing or changing an existing key | `UPDATE` |
+| destroying a key; `DELETE ... WHERE` | `DELETE` |
+| `INSERT ... SELECT` | `INSERT` and `UPDATE` on the target, `SELECT` on the source |
+| private and encrypted attributes in what the session may read | `DECRYPT` |
+
+The REPL's `UPDATE` and `DELETE` read the matching keys first, so they also
+need `SELECT`. Creating, dropping, truncating, rotating, retention and primary
+key changes are not grantable: they need the level they always did, and on an
+owned table the owner.
+
+A refused read is `not readable table "<name>": … not permitted`
+(`dbrpc.ErrTableNotReadable`); a refused write keeps the `read-only table`
+prefix (`dbrpc.ErrTableReadOnly`). A change applies to the next request on an
+open connection; a `WATCH` on a table whose ACL changed ends with
+`access to table "<name>" changed`.
+
+### Precedence
+
+| Source | Owns | Changed by SQL |
+|--------|------|----------------|
+| a writer inside the daemon | the tables it maintains | owner: no (`DaemonOwned`); `SELECT` and `DECRYPT`: yes |
+| `HTCONDORDB_TABLE_<NAME>_OWNER`, `_ACL_LOCKED` | the owner, the lock | no (`ConfigControlled`) |
+| stored (`table_acls`) | the rest | yes |
+
+A stored owner under a config owner is kept and applies again once the setting
+is removed.
+
+### Storage
+
+The records are rows of `table_acls`, one per table. The daemon owns the table:
+no session writes, creates or drops it, and only DAEMON reads it directly.
+Leader-follower followers replicate it before every other table; in consistent
+mode a statement is a raft batch proposed by the leader. Other nodes refuse
+statements with `NotLeader` and the leader's address.
+
+The daemon trusts a `table_acls` only when it holds the adoption token kept in
+`table_acls.trust` under the database directory. A `table_acls` with rows and no
+trusted token is not adopted: the daemon logs it at Error, applies no stored
+record, refuses every statement with `NotAdopted`, and reports it in
+`htcondordb_acl_lint`. Drop or rename the table to recover.
+
+New tables may not take a name beginning `htcondordb_`, or `table_acls`.
+Existing tables with such a name keep working and are listed by lint.
+
+### Catalog tables
+
+| Table | One row per | Columns |
+|-------|-------------|---------|
+| `htcondordb_acl` | (table, principal, privilege), `OWNER` included | `Table`, `Principal`, `Privilege`, `Source` (`default`, `stored`, `config`, `daemon`), `GrantedBy`, `GrantedAt` |
+| `htcondordb_acl_lint` | finding | `Table`, `Check`, `Message`, `Fix` |
+| `htcondordb_policies`, `htcondordb_rls`, `htcondordb_impersonation` | (empty until row-level security exists) | |
+
+They are computed on each read from this node's registry, and read-only.
+`htcondordb_acl_lint` is served at ADMINISTRATOR and DAEMON only.
+
+In the REPL, `.acl <table>` prints a table's ACL as the statements that
+recreate it, with the config and daemon parts as comments, and
+`.access explain <identity>[/host] <table> [op]` reports what an identity may do
+and the rule that decides it. Explaining another identity needs ADMINISTRATOR.
+
+### Turning enforcement off
+
+`HTCONDORDB_ACL_ENFORCE = false` ignores every stored owner and privilege and
+serves config owners and in-process writers only. It takes effect on
+`condor_reconfig` in both directions, is logged at Error on every reconfigure
+and every hour while off, and shows as `ACLEnforcement = "off"` in the
+collector ad and the `DBSyncStatus` reply. The stored records are kept. While
+it is off, only DAEMON and local root sessions run ACL statements.
+
+### Mixed versions in HA
+
+A follower states its ACL support to the leader on `DBTableACL` before each
+replication session, and a consistent member to the raft leader on `DBControl`.
+While a connected member has not, the leader refuses `REVOKE SELECT` and
+`GRANT DECRYPT` with `MemberNotReady`, naming it. Once such rules exist, a
+leader-follower follower that has not stated support is refused replication,
+logged at Error on the leader.
+
+### Audit
+
+Every change is an `app.htcondordb.acl.changed` journal event, every refusal
+`app.htcondordb.acl.refused`, and turning enforcement on or off
+`app.htcondordb.acl.enforcement`. Each carries the statement, the session and
+acting identities, the level, and for a change the record before and after.
+The daemon log gets the same facts at Info.
+
 ## Commands (from the retired transferd block)
 
 | Command | Int | Level | Purpose |
@@ -152,6 +309,7 @@ the direct action is refused:
 | `DBUserFuncControl` | 74006 | DAEMON or ADMINISTRATOR | Register, replace, remove and list stored user functions. |
 | `DBBackupControl` | 74007 | DAEMON | Take a snapshot now; verify snapshots. |
 | `DBScheduleControl` | 74008 | ADMINISTRATOR | `CREATE SCHEDULE` / `DROP SCHEDULE` ([scheduled roll-ups](schedules.md)). |
+| `DBTableACL` | 74009 | READ (each statement decides) | `GRANT`, `REVOKE`, `ALTER TABLE ... OWNER TO`, `.acl`, `.access explain` ([table privileges](#table-privileges)). |
 | `AUDIT_READ` | 74500 | DAEMON | Read the daemon's audit journal. Served only while the journal is on (`HTCONDORDB_AUDIT_LOG`). |
 
 ## Getting WRITE
