@@ -104,8 +104,19 @@ type Sessions struct {
 	authz  Authorizer
 	derive arrowtype.Options
 
+	// optionsFor, when set, gives the options a session is served with in place of levelOptions'
+	// answer alone: the daemon's own ServeOptionsFor, so table privileges and DECRYPT apply here
+	// as over CEDAR. It is given levelOptions' answer and the identity; ReadOnly is forced after.
+	optionsFor func(base dbrpc.ServeOptions, addr, user string) dbrpc.ServeOptions
+
 	mu   sync.Mutex
 	open map[*session]struct{}
+}
+
+// SetOptionsFor makes sessions take their ServeOptions from f (see Sessions.optionsFor). Set
+// before serving.
+func (s *Sessions) SetOptionsFor(f func(base dbrpc.ServeOptions, addr, user string) dbrpc.ServeOptions) {
+	s.optionsFor = f
 }
 
 type session struct {
@@ -218,6 +229,11 @@ func (s *Sessions) openSession(ctx context.Context) (*dbrpc.Client, *dbrpc.Local
 
 	cc, sc := net.Pipe()
 	opts := levelOptions(s.authz, addr, user, limits)
+	if s.optionsFor != nil {
+		opts = s.optionsFor(opts, addr, user)
+		// Flight is read-only whatever the daemon's options say.
+		opts.ReadOnly = true
+	}
 	go func() { _ = s.cat.ServeConnOpts(dbrpc.NewStreamConn(sc), opts) }()
 
 	// Carry the peer's advertisement, as every dbrpc client must. A client built without it

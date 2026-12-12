@@ -402,6 +402,7 @@ func run() error {
 	if rerr := scheduleTrust.RecoverSetAside(svc.Catalog()); rerr != nil {
 		return rerr
 	}
+	didRestore := false
 	if restoreFile := getStr(cfg, "HTCONDORDB_RESTORE_FILE"); restoreFile != "" && fileExists(restoreFile) {
 		// The schedule_meta record is set aside first, so a record present after the restore is
 		// the snapshot's: the administrator chose it, so its schedules are this daemon's. Without
@@ -410,6 +411,7 @@ func run() error {
 			return herr
 		}
 		restored, rerr := svc.RestoreOnStartup(restoreFile)
+		didRestore = restored
 		if verr := scheduleTrust.FinishRestore(svc.Catalog()); verr != nil {
 			log.Warn(logging.DestinationGeneral, "restored schedules are not adopted", "err", verr.Error())
 		}
@@ -419,6 +421,32 @@ func run() error {
 			log.Info(logging.DestinationGeneral, "restored database from snapshot", "file", restoreFile)
 		}
 	}
+
+	// Table ACLs: table_acls is the daemon's from start-up, whatever it holds, so no session
+	// writes it; its records apply only when its adoption token is this daemon's.
+	aclStore := newACLStore(svc.Catalog(), svc.ACLs(), dbDir, d.Slog())
+	ha.aclStore = aclStore
+	if oerr := claimACLTable(svc.Owners()); oerr != nil {
+		return oerr
+	}
+	aclStore.restored = didRestore
+	aclStore.finishRestore()
+	aclEnf := &aclEnforcement{acls: svc.ACLs(), audit: d.Audit(), log: d.Slog()}
+	if aerr := aclEnf.apply(cfg); aerr != nil {
+		return aerr
+	}
+	d.OnReconfig(func(newCfg *config.Config) {
+		if aerr := aclEnf.apply(newCfg); aerr != nil {
+			log.Error(logging.DestinationGeneral, "reconfigure: table ACL settings not reapplied", "err", aerr.Error())
+		}
+	})
+	if ha.writesLocally() {
+		aclStore.ensure()
+	}
+	aclStore.reload()
+	aclMembersReg := newACLMembers(svc.ACLs(), d.Slog())
+	svc.SetAccessHook(aclMembersReg.wrap)
+	svc.SetSessionHook(aclMembersReg.sessionHook)
 
 	boot.mark("restore-snapshot")
 
@@ -642,6 +670,14 @@ func run() error {
 	defer sched.Close()
 	registerScheduleControl(srv, &scheduleController{sched: sched})
 
+	// ACL statements and questions (DBTableACL). The registry follows table_acls from here on.
+	go aclStore.run(ctx)
+	go aclEnf.remind(ctx)
+	aclCtl := &aclController{svc: svc, store: aclStore, audit: d.Audit(), log: d.Slog(), members: aclMembersReg,
+		now: time.Now, daemonUser: currentUserName()}
+	aclCtl.narrowGate = ha.aclNarrowGate(aclMembersReg)
+	registerACLControl(srv, aclCtl)
+
 	// Last: the managers refused above because another one still held a table it has now let go.
 	d.OnReconfig(func(newCfg *config.Config) {
 		for name, err := range ownerRetry.flush(newCfg) {
@@ -688,6 +724,9 @@ func run() error {
 	// client that found this daemon through its address file has no collector to read the
 	// advertisement from, and a reader that must not trust a mirror which has fallen behind needs
 	// that health before it queries. Same ad, so one parser serves both paths.
+	// The collector ad and DBSyncStatus say this daemon takes ACL statements, and whether it
+	// enforces them.
+	dbAugment = aclAugment(svc.ACLs(), dbAugment)
 	registerSyncStatus(srv, d.PublishAd, dbAugment)
 
 	// Start any background HA machinery (a follower's replicator, or the raft
@@ -715,7 +754,7 @@ func run() error {
 	// because unlike /metrics it serves ad CONTENTS and "bind it to a trusted interface"
 	// is not an adequate control for those. Reads go through per-identity dbrpc sessions,
 	// so a Flight caller gets exactly what the same identity gets over CEDAR.
-	if stopFlight, ferr := startFlightSQL(ctx, cfg, log, svc.RPC(), authorize); ferr != nil {
+	if stopFlight, ferr := startFlightSQL(ctx, cfg, log, svc.RPC(), authorize, flightOptionsFor(svc)); ferr != nil {
 		log.Error(logging.DestinationGeneral, "Arrow Flight SQL did not start", "err", ferr.Error())
 		return ferr
 	} else if stopFlight != nil {

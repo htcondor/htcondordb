@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"github.com/PelicanPlatform/classad/dbrpc"
+	"github.com/htcondor/htcondordb/server"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -50,7 +52,8 @@ import (
 
 // startFlightSQL starts the Flight SQL endpoint if HTCONDORDB_FLIGHT_ADDRESS is set. It
 // returns a stop function, or nil if the endpoint is not configured.
-func startFlightSQL(ctx context.Context, cfg *config.Config, log *logging.Logger, cat flightsvc.Catalog, authorize flightsvc.Authorizer) (func(), error) {
+func startFlightSQL(ctx context.Context, cfg *config.Config, log *logging.Logger, cat flightsvc.Catalog, authorize flightsvc.Authorizer,
+	optionsFor func(base dbrpc.ServeOptions, addr, user string) dbrpc.ServeOptions) (func(), error) {
 	addr := getStr(cfg, "HTCONDORDB_FLIGHT_ADDRESS")
 	if addr == "" {
 		return nil, nil
@@ -64,6 +67,9 @@ func startFlightSQL(ctx context.Context, cfg *config.Config, log *logging.Logger
 	sessions, err := flightsvc.NewSessions(cat, authn, authorize, flightDeriveOptions(cfg, log))
 	if err != nil {
 		return nil, err
+	}
+	if optionsFor != nil {
+		sessions.SetOptionsFor(optionsFor)
 	}
 
 	ln, err := net.Listen("tcp", addr)
@@ -386,4 +392,17 @@ func flightCount(cfg *config.Config, log *logging.Logger, key string) int {
 		return 0
 	}
 	return n
+}
+
+// flightOptionsFor serves a Flight session through the daemon's own ServeOptionsFor, so table
+// privileges, DECRYPT and the catalog tables apply to Flight readers as over CEDAR. Flight's level
+// is DAEMON or READ (flightsvc's levelOptions), and it stays read-only.
+func flightOptionsFor(svc *server.Service) func(dbrpc.ServeOptions, string, string) dbrpc.ServeOptions {
+	return func(base dbrpc.ServeOptions, addr, user string) dbrpc.ServeOptions {
+		level := server.LevelRead
+		if base.Privileged {
+			level = server.LevelDaemon
+		}
+		return svc.ServeOptionsFor(level, server.NewPeer("", user, addr, user != ""))
+	}
 }

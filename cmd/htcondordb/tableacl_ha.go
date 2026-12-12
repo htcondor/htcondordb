@@ -1,0 +1,237 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"github.com/htcondor/golang-htcondor/config"
+	"github.com/htcondor/htcondordb/command"
+	"log/slog"
+	"net"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/PelicanPlatform/classad/dbrpc"
+
+	"github.com/htcondor/htcondordb/ha/consistent"
+	"github.com/htcondor/htcondordb/server"
+)
+
+// Mixed-version HA (docs/design/table-acl.md §14).
+//
+// A replica that does not enforce table ACLs serves every row it holds to everyone. So a member
+// states its ACL support, and the leader:
+//
+//   - refuses a statement that narrows reads (REVOKE SELECT, GRANT DECRYPT) while a connected
+//     member has not stated it, naming the member;
+//   - once read-narrowing rules exist, refuses replication to a follower that has not stated it.
+//
+// A leader-follower follower announces on DBTableACL before it opens each replication session.
+// The leader recognises a replication session by its reading table_acls at DAEMON level: every
+// follower, of any version, replicates every table, and no other session reads table_acls
+// directly. A consistent member announces over DBControl (OpRegister and OpAnnounce).
+
+// announceTTL is how long a follower's announcement covers sessions it opens.
+const announceTTL = 10 * time.Minute
+
+// aclMembers tracks the replication members a leader-follower leader serves.
+type aclMembers struct {
+	acls *server.TableACLs
+	log  *slog.Logger
+	now  func() time.Time
+
+	mu        sync.Mutex
+	announced map[string]time.Time // memberKey -> when it announced
+	active    map[string]*replConn // connection address -> a replication session
+}
+
+// replConn is one replication session.
+type replConn struct {
+	peer      server.Peer
+	announced bool
+	refused   atomic.Bool
+}
+
+func newACLMembers(acls *server.TableACLs, log *slog.Logger) *aclMembers {
+	return &aclMembers{acls: acls, log: log, now: time.Now,
+		announced: map[string]time.Time{}, active: map[string]*replConn{}}
+}
+
+// memberKey names a member by its authenticated identity and host.
+func memberKey(p server.Peer) string {
+	host, _, err := net.SplitHostPort(p.Addr)
+	if err != nil {
+		host = p.Addr
+	}
+	return p.Session.User + "@" + host
+}
+
+func (m *aclMembers) announce(p server.Peer, version int) {
+	if version < server.ACLProtocolVersion {
+		return
+	}
+	m.mu.Lock()
+	m.announced[memberKey(p)] = m.now()
+	m.mu.Unlock()
+}
+
+func (m *aclMembers) isAnnounced(p server.Peer) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	at, ok := m.announced[memberKey(p)]
+	return ok && m.now().Sub(at) < announceTTL
+}
+
+// wrap is the access hook for one connection (server.Service.SetAccessHook).
+func (m *aclMembers) wrap(level server.Level, peer server.Peer, inner func(string) dbrpc.TableAccess) func(string) dbrpc.TableAccess {
+	if level != server.LevelDaemon {
+		return inner
+	}
+	var once sync.Once
+	var rc *replConn
+	return func(table string) dbrpc.TableAccess {
+		if strings.EqualFold(table, server.TableACLsTable) {
+			once.Do(func() { rc = m.register(peer) })
+		}
+		acc := inner(table)
+		if rc != nil && rc.refused.Load() {
+			acc.Select = false
+			acc.Version ^= 0x5eed // ends the session's open watches
+		}
+		return acc
+	}
+}
+
+// register records a replication session, refusing it when it did not announce and read-narrowing
+// rules exist.
+func (m *aclMembers) register(peer server.Peer) *replConn {
+	rc := &replConn{peer: peer, announced: m.isAnnounced(peer)}
+	if !rc.announced && m.acls.ReadNarrowed() {
+		rc.refused.Store(true)
+		m.log.Error("table ACLs: refusing replication to a follower that does not enforce table ACLs, because "+
+			"read-narrowing rules exist; upgrade it", "member", memberKey(peer))
+	}
+	m.mu.Lock()
+	m.active[peer.Addr] = rc
+	m.mu.Unlock()
+	return rc
+}
+
+// sessionHook removes a connection's replication session when it closes.
+func (m *aclMembers) sessionHook(peer server.Peer, _ server.Level) func() {
+	return func() {
+		m.mu.Lock()
+		delete(m.active, peer.Addr)
+		m.mu.Unlock()
+	}
+}
+
+// narrowGate refuses a read-narrowing statement while a connected replication member has not
+// announced ACL support.
+func (m *aclMembers) narrowGate() error {
+	m.mu.Lock()
+	var missing []string
+	for _, rc := range m.active {
+		if !rc.announced {
+			missing = append(missing, memberKey(rc.peer))
+		}
+	}
+	m.mu.Unlock()
+	if len(missing) == 0 {
+		return nil
+	}
+	sort.Strings(missing)
+	return &server.ACLError{Code: server.CodeMemberNotReady, Msg: fmt.Sprintf(
+		"a replication member does not enforce table ACLs, so a statement that narrows reads is refused: %s; "+
+			"upgrade it first", strings.Join(missing, ", "))}
+}
+
+// consistentNarrowGate refuses a read-narrowing statement while a raft voter has not announced
+// ACL support to this (leader) node.
+func consistentNarrowGate(coord *consistent.Coordinator) func() error {
+	return func() error {
+		var missing []string
+		for _, id := range coord.Voters() {
+			if id == coord.NodeID() {
+				continue
+			}
+			if v, ok := coord.AnnouncedTableACL(id); !ok || v < server.ACLProtocolVersion {
+				missing = append(missing, id)
+			}
+		}
+		if len(missing) == 0 {
+			return nil
+		}
+		sort.Strings(missing)
+		return &server.ACLError{Code: server.CodeMemberNotReady, Msg: fmt.Sprintf(
+			"a cluster member has not announced table-ACL support, so a statement that narrows reads is "+
+				"refused: %s; upgrade it, or wait for its announcement", strings.Join(missing, ", "))}
+	}
+}
+
+// announceInterval is how often a consistent member re-announces its table-ACL support.
+const announceInterval = 30 * time.Second
+
+// announceLoop announces this node's table-ACL support to the raft leader until ctx ends.
+func (h *haRuntime) announceLoop(ctx context.Context, cfg *config.Config, coord *consistent.Coordinator) {
+	t := time.NewTicker(announceInterval)
+	defer t.Stop()
+	for {
+		req := consistent.BuildAnnounceRequest(coord.NodeID(), consistent.TableACLVersion)
+		if coord.IsLeader() {
+			coord.HandleControl(req)
+		} else if addr, _ := coord.LeaderAddr(); addr != "" {
+			actx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			if _, err := exchangeAd(actx, cfg, addr, command.DBControl, req); err != nil {
+				slog.Debug("table ACLs: announcing to the raft leader failed", "leader", addr, "err", err.Error())
+			}
+			cancel()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// batchPrivilegeGate decides a DBControl write batch by the table privileges, as dbrpc decides a
+// session's row writes: a new key needs INSERT, a changed one UPDATE, a destroyed one DELETE.
+//
+// Whether a key exists is read from this node's store, which on the leader holds every committed
+// entry; a key created by another writer between this check and the batch's apply is written
+// without UPDATE having been checked.
+func batchPrivilegeGate(svc *server.Service, level server.Level, peer server.Peer) func(*consistent.Batch) error {
+	access := svc.ACLs().AccessFor(level, peer)
+	return func(b *consistent.Batch) error {
+		for _, op := range b.Ops {
+			table := op.Table
+			if table == "" {
+				table = dbrpc.DefaultTable
+			}
+			acc := access(table)
+			exists := false
+			if d, ok := svc.Catalog().Table(table); ok {
+				_, exists = d.LookupClassAd(op.Key)
+			}
+			var need, have bool
+			var what string
+			switch op.Kind {
+			case consistent.OpDestroyClassAd:
+				need, have, what = true, acc.Delete, "delete"
+			default:
+				if exists {
+					need, have, what = true, acc.Update, "update"
+				} else {
+					need, have, what = true, acc.Insert, "insert"
+				}
+			}
+			if need && !have {
+				return fmt.Errorf("read-only table %q: %s of key %q not permitted", table, what, op.Key)
+			}
+		}
+		return nil
+	}
+}

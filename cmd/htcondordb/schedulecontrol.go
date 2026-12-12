@@ -83,6 +83,10 @@ func newScheduler(svc *server.Service, trust *schedule.TrustStore, active func()
 func scheduleServeOptions(svc *server.Service) dbrpc.ServeOptions {
 	opts := svc.ServeOptions(server.LevelWrite, "")
 	opts.IncludePrivate = false
+	// A run reads its source as the daemon, not as a session subject to table privileges; the
+	// owner gate (TableWritable) still decides what it may write, as before table ACLs.
+	opts.TableAccess = nil
+	opts.Virtual = nil
 	return opts
 }
 
