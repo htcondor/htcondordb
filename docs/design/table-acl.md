@@ -1,17 +1,18 @@
-# Design sketch: per-table access control stored in the database
+# Design sketch: table privileges and row-level security, managed in SQL
 
 **Status:** draft for review. Nothing here is built.
 **Problem owner:** "setting table owners and read/write/decrypt permissions programmatically in
 addition to config file. Seems like all these rules are going to be fiddly for a human to get
-right."
+right." Review direction: lay the ACLs out the way PostgreSQL does.
 **Grounded in** `server/owners.go`, `server/owner_identity.go`, `server/server.go`
-(`ServeOptionsFor`, `serveOptionsFor`), `cmd/htcondordb/tableowners.go`,
-`cmd/htcondordb/userfunccontrol.go`, `schedule/trust.go`, `ha/consistent/{control,fsm}.go`,
-`ha/leaderfollower/replicator.go`, and classad's `dbrpc/{server,table_gate,authz}.go` and
-`db/encrypt.go` at v0.54.1.
+(`ServeOptionsFor`, `serveOptionsFor`), `cmd/htcondordb/{tableowners,schedulecontrol,
+userfunccontrol}.go`, `schedule/trust.go`, `repl/{sql,schedule,exec}.go`,
+`flightsvc/{session,analytic}.go`, `ha/consistent/{control,fsm}.go`,
+`ha/leaderfollower/replicator.go`, and classad's `dbrpc/{server,table_gate,authz,errors,frameext,
+protocol_version}.go` and `db/encrypt.go` at v0.54.1.
 **Siblings:** [authorization.md](../authorization.md) (what exists),
-[stored-user-functions.md](stored-user-functions.md) (the same "a daemon-owned table, written
-through an administrative command" shape), [ha.md](../ha.md), [federation.md](../federation.md).
+[stored-user-functions.md](stored-user-functions.md), [ha.md](../ha.md),
+[federation.md](../federation.md).
 
 ## 1. What exists, and what is missing
 
@@ -26,107 +27,639 @@ is per connection: every table, every ad, the same answer.
 `ServeOptions.TableWritable`, which `dbrpc` consults through `tableWriteTarget` for every
 mutating opcode. An owner is either an in-process writer (schedd sync, federation, replication,
 schedules, history import) or, through `HTCONDORDB_TABLE_<NAME>_OWNER`, a list of identities
-matched as `ALLOW_WRITE` user entries.
+matched as `ALLOW_WRITE` user entries. A refusal carries the `read-only table "<T>"` prefix, which
+every client maps to `dbrpc.ErrTableReadOnly`.
+
+**Where SQL runs.** The SQL dialect is parsed by the client: `repl` (htcondordb-cli, capi, the
+Grafana plugin) translates each statement into `dbrpc` operations whose filters are ClassAd
+expressions. `dbrpc` carries no SQL text. The one server-side parser is the Arrow Flight SQL
+endpoint, which accepts only `SELECT` (`flightsvc/analytic.go`). Statements that the daemon must
+decide rather than the store already exist: `CREATE SCHEDULE`/`DROP SCHEDULE` are parsed by
+`repl` and carried to the daemon on `DBScheduleControl` through `ExecConfig.ScheduleControl`.
+There is no `CREATE FUNCTION`; stored user functions are managed by `htcondordb-cli function`
+over `DBUserFuncControl`. `ALTER TABLE` today supports only `ADD`/`DROP PRIMARY KEY`.
 
 Missing:
 
 - any per-table read rule: every READ session reads every table;
-- row-level read scoping;
+- row-level scoping, for reads or writes;
 - per-table private-attribute visibility (`encrypt.set` chooses *what* is sealed, DAEMON-only;
   *who* sees sealed values is fixed at DAEMON);
 - any way to set ownership except a config line on the htcondordb host;
-- any way to ask "what can identity X do to table Y, and why".
+- any way to ask "what can identity X do to table Y, and why";
+- any way for a service to read on behalf of an end user and be confined to that user's rows.
 
-**The driving case.** htcondor-iri keeps eight `iri_*` tables. Its package ships
+**The driving cases.** htcondor-iri keeps eight `iri_*` tables. Its package ships
 `HTCONDORDB_TABLE_IRI_*_OWNER = condor@$(UID_DOMAIN)` for each. A host whose config was written by
 hand, or whose htcondordb runs on a different machine from the package, misses them, and the
-tables are writable by any WRITE identity. `iri_metrics` holds per-user upload/download rows
-(`Kind == "userhour"`, `User`) beside instance totals, and every READ identity reads all of them.
+tables are writable by any WRITE identity. `iri_metrics` holds per-user rows (`Kind ==
+"userhour"`, `User`) beside instance totals, and every READ identity reads all of them. Second,
+web portals (htcondor-api, htcondor-iri's web UI, Grafana) read as one service identity and
+must answer each end user with only that user's rows.
 
-## 2. The model
+## 2. The model, after PostgreSQL
 
-### 2.1 The ACL record
+| PostgreSQL | htcondordb |
+|------------|------------|
+| role | a principal: an identity entry matched like an `ALLOW_*` user entry (§3), or `PUBLIC` |
+| table owner | `Owner`: an entry list; from config, an in-process writer, or SQL |
+| `GRANT`/`REVOKE` table privileges | the same statements, privileges `SELECT INSERT UPDATE DELETE` plus `DECRYPT` |
+| superuser / `BYPASSRLS` | a DAEMON-level session (not acting for anyone, §7) |
+| row-level security, `CREATE POLICY` | the same statements; expressions are ClassAd (§5.2) |
+| `SET ROLE`, `current_user`/`session_user` | the same, phase 2 (§7) |
+| `pg_class.relacl`, `pg_policies` | virtual tables `htcondordb_acl`, `htcondordb_policies` (§10) |
 
-Every table has an *effective ACL*. Fields:
+Two layers decide every request, in this order:
 
-| Field | Meaning | Default (no record, no config) |
-|-------|---------|-------------------------------|
-| `Owner` | Identity entries that own the table: write rows, `CREATE`/`DROP`, data-removing admin actions, edit the ACL's owner-editable fields. | none (unowned) |
-| `Writers` | Identity entries that may write rows (ad writes, commits, `DELETE`, archive appends). Not `CREATE`/`DROP`/`truncate`/`rotate`/`retention.set`/restore/`ALTER ... PRIMARY KEY`, and not ACL edits. | none |
-| `Readers` | Identity entries that read every row. | absent = every session that may open `DBSession` |
-| `RowScope` | An attribute name and a match form (§7). When set, a session admitted at READ that is not a full reader sees only rows whose attribute names it. | none |
-| `Decrypt` | Identity entries that see private and encrypted attributes of this table's rows. | none (DAEMON only, as today) |
-| `Locked` | When true, only ADMINISTRATOR or DAEMON may change the ACL; claim and release are refused. | false |
+1. **The level** from `ALLOW_*`, unchanged. The ACL only narrows it: a privilege never raises a
+   session's level. A `SELECT` grant to an identity without `ALLOW_READ` reads nothing; an
+   `INSERT` grant to one without `ALLOW_WRITE` writes nothing; an owner still needs
+   ADMINISTRATOR for `truncate`. The one exception is `DECRYPT`, which grants what only DAEMON has
+   today and so only DAEMON may grant it.
+2. **The table's ACL**: ownership, privileges, row-level security.
 
-`Readers` present and empty means only the owner, writers and DAEMON read the table. Each field
-carries a **source**: `default`, `stored` (from the database), `config`, or `daemon`
-(an in-process writer). Stored records also carry `Revision` (incremented on every change),
-`ChangedBy` and `ChangedAt`.
+### 2.1 The default ACL
+
+A table with no stored ACL has a *default* one, and it is today's behaviour expressed as grants,
+the way PostgreSQL's `acldefault` stands in for a null `relacl`:
+
+| Table | Default |
+|-------|---------|
+| unowned | `PUBLIC`: `SELECT, INSERT, UPDATE, DELETE` |
+| owned through config or SQL | owner: all; `PUBLIC`: `SELECT` |
+| owned by an in-process writer | `PUBLIC`: `SELECT`; no session writes rows (unchanged) |
+
+PostgreSQL's default gives `PUBLIC` nothing; here it gives `PUBLIC` what every session has now,
+so nothing changes until someone acts. The first `GRANT` or `REVOKE` on a table stores its ACL by
+copying the default and applying the change. To make a table private:
+`REVOKE ALL ON iri_secrets FROM PUBLIC`.
+
+`PUBLIC` means every session `ALLOW_*` admits, authenticated or not. A named entry never matches
+an unauthenticated session.
 
 ### 2.2 How a request is decided
 
-For a session at level L with authenticated identity I, on table T:
+For a session at level L, connected as S, acting as A (A = S unless §7 applies), on table T:
 
 **Read.**
-1. L is DAEMON: every row, private attributes included. (Followers, raft members and the
-   replication surface depend on this; it is not configurable.)
-2. `Readers` and `RowScope` both absent: every row (today's behaviour).
-3. I matches `Owner`, `Writers` or `Readers`: every row.
-4. `RowScope` set: the rows I's identity selects (§7).
-5. Otherwise: refused, `not readable table "<T>"`.
+1. L is DAEMON and A = S: every row, private attributes included. Followers, raft members and
+   the replication surface depend on this.
+2. A holds no `SELECT` on T: refused, `not readable table "<T>"`.
+3. Row-level security is on for T and A is subject to it (§5.5): the rows the `SELECT` policies
+   admit.
+4. Otherwise every row.
 
-**Private attributes.** Visible if L is DAEMON, or I matches `Decrypt` and step 1–4 admitted the
-read. A `Decrypt` identity under a row scope sees private attributes of its visible rows only.
+**Private attributes.** Visible when step 1 applies, or A holds `DECRYPT` on T, on the rows step
+3 or 4 admitted.
 
-**Row writes.** L ≥ WRITE (unchanged), then:
-- T has an in-process owner: only through that writer (unchanged).
-- T has `Owner` or `Writers`: I must match one of them.
-- Neither: allowed (today's behaviour).
+**Row writes.** L ≥ WRITE (unchanged). An in-process-owned table refuses as today. Otherwise A
+needs the privilege for the operation (§4.3), and row-level security checks the rows (§5.4).
 
 **DDL and data removal** (`CREATE`/`DROP`, `truncate`, `rotate`, `retention.set`, restore,
-convert-to-memory, `ALTER ... PRIMARY KEY`): L as today, and when T is owned, I must match `Owner`.
+convert-to-memory, `ALTER ... PRIMARY KEY`): not grantable, as in PostgreSQL. L as today, and on
+an owned table A must match `Owner`.
 
-**Invariant: the ACL only narrows.** No field raises a session's level. A `Readers` entry whose
-identity lacks `ALLOW_READ` reads nothing; an `Owner` entry without `ALLOW_WRITE` writes nothing;
-an `Owner` still needs ADMINISTRATOR for `truncate`. The single exception is `Decrypt`, which
-grants something only DAEMON has today, and is therefore settable only at DAEMON (the level of
-`encrypt.set`, which decides what is sealed).
-
-**ADMINISTRATOR is subject to `Readers` and `RowScope`** like any non-DAEMON session. An
-administrator can change the ACL, and every change is audited (§6.4), so access is never silent.
+**ADMINISTRATOR** is not a superuser. It is subject to privileges and policies like any
+non-DAEMON session, and it may change any table's ACL (§4.2), so its access is always explicit
+and audited.
 
 ### 2.3 When a change applies
 
 Levels are decided at connect time. ACL decisions are not: the gates read a lock-free snapshot of
-the registry on every request, as `TableOwners.WriteGate` does now. So an ACL change applies to
-the next request on an existing connection. A query already streaming finishes under the rights it
-started with. A running watch on a table whose rights changed for that session ends with an
-error (`access to table "<T>" changed`); the client re-opens it and gets the new rights.
+the registry on every request, as `TableOwners.WriteGate` does now. A change applies to the next
+request on an existing connection. A query already streaming finishes under the rights it started
+with. A watch on a table whose ACL or policies changed ends with the error
+`access to table "<T>" changed`; the client re-opens it under the new rules.
 
-## 3. Identity matching
+## 3. Principals and identity matching
 
-`Owner`, `Writers`, `Readers` and `Decrypt` entries are matched exactly as
-`HTCONDORDB_TABLE_<NAME>_OWNER` entries are now, by the existing `identityMatcher`
-(`server/owner_identity.go`): an `authz.Policy` whose only setting is `ALLOW_WRITE = <entries>`.
-So: `user@domain`, `*` globs, the domain case-insensitive, an optional `/host` part. A session
-that did not authenticate matches no entry, `*` included. The per-connection match cache the
-write gate keeps is shared by all four fields.
+A principal in a statement is one of:
 
-Entries never name levels (`DAEMON`, `ADMINISTRATOR`): levels come from `ALLOW_*`, and §2.2
-already says what each level gets.
+- a single-quoted identity entry, matched exactly as `HTCONDORDB_TABLE_<NAME>_OWNER` entries are
+  now, by `identityMatcher` (`server/owner_identity.go`): an `authz.Policy` whose only setting is
+  `ALLOW_WRITE = <entry>`. So `'user@domain'`, `*` globs, the domain case-insensitive, an
+  optional `/host` part;
+- `PUBLIC`;
+- `CURRENT_USER` or `SESSION_USER`, resolved to the exact identity when the statement runs;
+- `GROUP '<name>'`, reserved for phase 3 (§15). The AP's SCIM groups are placementd projects
+  (golang-htcondor `design_notes/AP_SCIM.md`); a group principal would match an identity whose
+  account lists that project.
 
-`RowScope` matching is different, because it compares a value in a row with the session's
-identity rather than an identity with a pattern; §7.2 gives its rules.
+Entries never name levels (`DAEMON`, `ADMINISTRATOR`): levels come from `ALLOW_*`. The
+per-connection match cache the write gate keeps is shared by every privilege.
 
-## 4. Storage, replication, backup
+## 4. Privileges and ownership in SQL
 
-### 4.1 A daemon-owned system table
+### 4.1 Statements
 
-ACL records live in a mutable table, `table_acls`, one row per table that has a stored ACL, keyed
-by the folded table name. It is owned by an in-process writer (owner name `acl`, alongside
-`schedd-sync`, `federation`, …), so no session writes it directly; records change only through
-the command in §5. Direct reads of `table_acls` are DAEMON-only (a built-in rule, not a
-record); everyone else reads ACLs through `acl.get`.
+```sql
+GRANT  privilege[, ...] ON [TABLE] <table>[, ...] TO   principal[, ...]
+REVOKE privilege[, ...] ON [TABLE] <table>[, ...] FROM principal[, ...]
+    privilege := SELECT | INSERT | UPDATE | DELETE | DECRYPT | ALL [PRIVILEGES]
+
+ALTER TABLE <table> OWNER TO principal[, ...]
+ALTER TABLE <table> OWNER TO SESSION_USER          -- the claim, §8
+ALTER TABLE <table> OWNER TO NONE                  -- release
+```
+
+`ALL` is `SELECT, INSERT, UPDATE, DELETE`; `DECRYPT` is always named on its own. `GRANT` and
+`REVOKE` are new top-level keywords for `repl`'s `parseStatement`; `OWNER` is a new action beside
+`ADD`/`DROP` in `parseAlter`. Table names are identifiers as elsewhere.
+
+### 4.2 Who may run them
+
+| Statement | Who |
+|-----------|-----|
+| `GRANT`/`REVOKE` `SELECT INSERT UPDATE DELETE` | T's owner, ADMINISTRATOR, DAEMON |
+| `GRANT`/`REVOKE DECRYPT` | DAEMON (the level of `encrypt.set`) |
+| `ALTER TABLE ... OWNER TO <principal>` | ADMINISTRATOR, DAEMON |
+| `ALTER TABLE ... OWNER TO SESSION_USER` on an unowned name | WRITE, allowed by the claim knobs (§8) |
+| `ALTER TABLE ... OWNER TO NONE` | T's owner, ADMINISTRATOR, DAEMON |
+| RLS and policy statements (§5) | T's owner, ADMINISTRATOR, DAEMON |
+
+An owner must also be at WRITE. With `HTCONDORDB_TABLE_<NAME>_ACL_LOCKED = true` only
+ADMINISTRATOR and DAEMON may change T's ACL. A DAEMON-level session, and a session authenticated
+by FS on the htcondordb host as root or the daemon's own user, may always run every ACL statement
+on every table, locked or not. No `WITH GRANT OPTION`: only owners and operators grant.
+
+A refused statement changes nothing. Errors carry a stable code (`NotOwner`, `ConfigControlled`,
+`DaemonOwned`, `Locked`, `RevisionMismatch`, `ClaimNotAllowed`, `NotAdopted`, `BadPolicy`,
+`Unsupported`) beside the text.
+
+### 4.3 What each privilege covers
+
+`dbrpc` writes are per key, inside a transaction bound to one table. At `Commit` the server knows
+each key's pre-image, so:
+
+| Operation | Privilege |
+|-----------|-----------|
+| a key that does not exist is written (`NewClassAd`, batch and wire forms), `ArchiveAppend` | `INSERT` |
+| an existing key is replaced or changed (`NewClassAd`, `SetAttribute`, `DeleteAttribute`) | `UPDATE` |
+| `DestroyClassAd`, `DeleteWhere` | `DELETE` |
+| server-side `INSERT ... SELECT` | `INSERT`, plus `UPDATE` when its `PRIMARY KEY` replaces rows |
+| every read opcode | `SELECT` |
+
+`repl`'s `UPDATE` and `DELETE` first read the matching keys, so through SQL they also need
+`SELECT`, as in PostgreSQL when a `WHERE` clause reads the table.
+
+## 5. Row-level security
+
+### 5.1 Statements
+
+```sql
+ALTER TABLE <table> {ENABLE | DISABLE} ROW LEVEL SECURITY
+ALTER TABLE <table> [NO] FORCE ROW LEVEL SECURITY
+
+CREATE POLICY <name> ON <table>
+    [AS {PERMISSIVE | RESTRICTIVE}]
+    [FOR {ALL | SELECT | INSERT | UPDATE | DELETE}]
+    [TO principal[, ...]]
+    [USING (<expr>)]
+    [WITH CHECK (<expr>)]
+ALTER POLICY <name> ON <table> [TO principal[, ...]] [USING (<expr>)] [WITH CHECK (<expr>)]
+DROP POLICY <name> ON <table>
+```
+
+Defaults are PostgreSQL's: `PERMISSIVE`, `FOR ALL`, `TO PUBLIC`. `FOR SELECT` and `FOR DELETE`
+take only `USING`; `FOR INSERT` only `WITH CHECK`. A policy name follows the schedule-name rule
+(letters, digits, `_`) and is unique per table. `ALTER POLICY` replaces in one step, so there is
+no window between a `DROP` and a `CREATE`.
+
+Example, iri's per-user rows:
+
+```sql
+-- iri owns iri_metrics after its claim (§8), so PUBLIC already holds only SELECT
+ALTER TABLE iri_metrics ENABLE ROW LEVEL SECURITY;
+CREATE POLICY instance_totals ON iri_metrics FOR SELECT USING (Kind != "userhour");
+CREATE POLICY own_rows ON iri_metrics FOR SELECT USING (same_user(User, current_user()));
+```
+
+### 5.2 Policy expressions are ClassAd expressions
+
+A policy expression is a ClassAd expression, evaluated by the store's engine against the row.
+Reasons:
+
+- the server only ever evaluates ClassAd: every filter `dbrpc` carries is one, and the planner's
+  index extraction works on ClassAd conjuncts, so a policy joins the request's constraint with
+  no translation on the server;
+- `WHERE` in this dialect is already ClassAd by default, so a policy reads like a query;
+- an SQL expression language on the server would mean a second evaluator to keep identical.
+
+The expression is parsed by the same `parseWhere` path as a `WHERE` clause, in the session's
+`.dialect`: an `ansi` session's SQL spellings (`=`, `<>`, `AND`, `IS NULL`, single-quoted strings,
+`CASE`) are translated as in a query. `parseWhere` already refuses subqueries outside a `SELECT`.
+The record stores the canonical ClassAd text, the text as written, and the dialect, as a schedule
+records its dialect. The daemon re-parses the ClassAd text and validates it (§5.6); the client's
+parse is a convenience.
+
+A row is admitted when the expression evaluates to boolean `true`. `undefined`, `error` and
+non-booleans admit nothing, as in a `WHERE`.
+
+### 5.3 Identity functions
+
+| Function | Value |
+|----------|-------|
+| `current_user()` | the acting identity `user@domain` (§7), no host part; `undefined` if unauthenticated |
+| `session_user()` | the connected identity; equal to `current_user()` until phase 2 |
+| `current_user_name()`, `current_user_domain()` | the two parts of `current_user()` |
+| `same_user(a, b)` | HTCondor's comparison (`authz.SameUser`): user part case-sensitive, domain case-insensitive; `false` unless both are strings of that form |
+| `in_group('<name>')` | reserved, phase 3 |
+
+ClassAd string `==` ignores case, and `=?=` compares both parts case-sensitively; `same_user` is
+the comparison HTCondor uses for fully qualified users and is the one to write.
+
+**Binding.** When the server binds a policy for a request it substitutes the identity values as
+literals, so `same_user(User, current_user())` reaches the planner as
+`same_user(User, "alice@example.org")`. The bound form is cached per (policy revision, acting
+identity). The scalar registry's append-only rule (stored-user-functions.md §3) is untouched:
+these are built-ins resolved at bind time, not registered functions.
+
+### 5.4 Combination and what each command checks
+
+Policies combine as in PostgreSQL: for each command, the permissive policies that apply to A are
+OR'd, the restrictive ones AND'd, and a row needs at least one permissive policy to pass. With
+row-level security on and no permissive policy for a command, that command sees or changes no
+rows. We keep both kinds: restrictive policies are how a site layers a rule ("never rows with
+`Hidden`") over a service's own policies, and the combination is one boolean expression.
+
+For a write the server judges each key at `Commit`, pre-image O, post-image N:
+
+| Operation | Rows it may touch (`USING`) | Rows it may produce (`WITH CHECK`) |
+|-----------|-----------------------------|------------------------------------|
+| read | O passes `SELECT` policies | — |
+| insert | — | N passes `INSERT` policies |
+| update | O passes `UPDATE` and `SELECT` policies | N passes `UPDATE` `WITH CHECK` (its `USING` when omitted) |
+| delete | O passes `DELETE` and `SELECT` policies | — |
+
+`DeleteWhere` and server-side `INSERT ... SELECT` conjoin the `USING` side into their constraint,
+so rows that fail it are skipped, as PostgreSQL skips rows its `UPDATE` cannot see. An explicit
+key write whose O fails `USING`, or whose N fails `WITH CHECK`, fails the whole commit; nothing in
+it is applied. The refusal uses the `read-only table "<T>"` prefix with the sub-reason
+`row-level security: policy "<name>"`, so existing clients see `ErrTableReadOnly` and new clients
+can tell it apart (`ErrRowPolicy`).
+
+### 5.5 Who is subject
+
+- **DAEMON** (not acting) bypasses row-level security, as a PostgreSQL superuser or `BYPASSRLS`
+  role does. Replication, raft and in-process writers are unaffected.
+- **The table owner bypasses its own policies unless `FORCE ROW LEVEL SECURITY`**, as in
+  PostgreSQL. A service that owns a table writes and reads every row of it without a policy
+  naming itself; `FORCE` is there for an owner that wants to be held to its own rules. A service
+  acting for a user (§7) is not the owner for that request: `current_user()` is the user.
+- **Everyone else**, ADMINISTRATOR included.
+
+### 5.6 Rules for a policy expression
+
+Checked at `CREATE`/`ALTER POLICY`, and again when a stored policy is loaded:
+
+- **Pure and deterministic.** Built-in ClassAd functions that depend only on their arguments,
+  plus §5.3. Refused: `time()` and other clock or random functions; `eval()` (the expression it
+  runs is not known when the policy is checked); stored and configured user functions (the code
+  behind a name can be replaced; stored-user-functions.md §3); references outside the row
+  (`TARGET.`, `parent`).
+- **No subqueries** in phase 2. A policy reads one row.
+- **Bounded.** At most 4 KiB of text and the store's existing expression depth cap.
+
+A stored policy that fails the load-time check (for example a function the running build no
+longer has) makes T admit nothing for sessions subject to that command, logged at Error and
+listed in `htcondordb_acl_lint`. It fails closed; safe mode (§11.2) is the repair path.
+
+### 5.7 Planner and explain
+
+For (T, command, A) the server builds `(p1 || p2 || ...) && r1 && ...` from the bound policies and
+ANDs it with the request's constraint before planning. The planner's existing conjunct extraction
+then applies: an equality between an attribute and a literal is an index probe.
+`same_user(Attr, "lit")` is rewritten to the probe `Attr == "lit"` (case-insensitive, a superset)
+plus `same_user` as a residual on the candidates. A disjunction of permissive policies is an index
+probe only when each arm is; otherwise it is a filter. Fast paths that answer from table-wide
+counts are not taken.
+
+On a mutable table, a policy that compares an attribute with an identity function adds a
+categorical index on it with provenance `policy`, which the auto-tuner's trimmer and unused-index
+drop leave alone; it is dropped with the last policy that needs it. On an archive, segment pruning
+is whatever the attribute already has; lint reports a policy attribute with no per-segment filter.
+
+`EXPLAIN` shows the contribution:
+
+```
+row security on jobs FOR SELECT, acting as alice@example.org (not owner, RLS enabled)
+  permissive  own_jobs     same_user(User, "alice@example.org")   index User (categorical) + residual
+  restrictive hide_hidden  Hidden =!= true                         filter
+```
+
+### 5.8 Read paths
+
+| Path | Behaviour under policies |
+|------|--------------------------|
+| Query, projected or raw, any wire form | Admitted rows only. `LIMIT` counts admitted rows. |
+| Aggregates, `GROUP BY`, user aggregates | Over admitted rows. |
+| TopK | Ranked among admitted rows. |
+| Joins | Each side under its own table's privileges, policies and `DECRYPT`. `priv` becomes one decision per table read, so `BeginRedacted`/`WatchRedacted` are chosen per table. |
+| `AS OF` / time travel | Today's policies applied to the historical rows. Policies are not versioned. |
+| Transactions (`LookupAd`, txn query) | An admitted-nothing key reads as not found. Writes are checked at `Commit`, which already re-checks `TableWritable`. |
+| `INSERT ... SELECT`, sub-selects, derived tables | The source is read under A's `SELECT` policies; the target checks `INSERT` policies. |
+| Watch | §5.9. |
+| Snapshot of T | Refused unless A is not subject to policies on T. |
+| `ListTables`, Flight `GetTables` | Tables A holds `SELECT` on. |
+| Diagnostics that return values (`analyze`, value distributions, index suggestions with values, slow-query exemplars) | Refused when A is subject to policies on T. Counts and sizes (`.stats`) stay. |
+| Schema (attribute names and types, Flight schema inference) | Table-wide. |
+
+**Daemon-maintained derivatives** (materialized views, continuous aggregates, schedule outputs)
+read their base as the daemon and are separate tables with their own ACL, as a PostgreSQL
+materialized view is. Created over a base with row-level security on, a derivative starts with it
+on and a copy of each base `SELECT` policy whose referenced attributes are all group columns; if
+any policy cannot be copied, `SELECT` on the derivative is revoked from `PUBLIC` instead. Lint
+reports derivatives readable more widely than their base.
+
+### 5.9 Watch streams
+
+A watch binds its policies when it opens, per subscriber. Per event the server evaluates the
+bound `SELECT` expression on the post-image: admitted, the upsert is delivered; not admitted, it
+is delivered as a delete of the key, so a row that leaves the client's view disappears from its
+copy. A row that becomes visible arrives as an upsert. Deletes are delivered for every key
+(§16 Q1). The cost is one more conjunct per event per watch, the same as a watch's own `WHERE`;
+N subscribers with N identities cost N evaluations per event. A policy or privilege change ends
+the watch (§2.3).
+
+## 6. DECRYPT
+
+Today private attributes (always sealed) and `encrypt.set` attributes are visible only to DAEMON
+sessions. `GRANT DECRYPT ON T TO p` lets sessions acting as p see them in T, on the rows they
+may read. DAEMON always does. Without a grant nothing changes. Only DAEMON grants it (§4.2). Lint
+reports `DECRYPT` on a table with nothing sealed. `DECRYPT` alone reads nothing; it needs
+`SELECT`.
+
+## 7. Impersonation: designed now, shipped in phase 2
+
+### 7.1 Model
+
+PostgreSQL's `SET ROLE`: the connected identity (`session_user`) stays the service; the *acting*
+identity (`current_user`) is the user, and privileges and policies are checked against it.
+
+```sql
+GRANT  IMPERSONATE ON USERS '<entry>'[, ...] TO   '<service identity>'
+REVOKE IMPERSONATE ON USERS '<entry>'[, ...] FROM '<service identity>'
+SET [LOCAL] ROLE '<user@domain>'
+RESET ROLE
+```
+
+- `IMPERSONATE` is daemon-wide, granted by ADMINISTRATOR or DAEMON only. Its entries say which
+  users the service may act as (`'*@example.org'`).
+- `SET ROLE` names one exact identity covered by a grant to the connected identity. `SET LOCAL
+  ROLE` lasts until the transaction ends. `RESET ROLE` returns to the service.
+- There is no `SET SESSION AUTHORIZATION`: `session_user()` is always the connected identity.
+- **An acting session can do no more than the service could and no more than the user could.**
+  Its level is the lower of the service's and the user's (`ALLOW_*` user entries evaluated for
+  the user, with the service's host). It never bypasses row-level security and never sees
+  private attributes unless the user holds `DECRYPT`. It may not run ACL statements.
+- A service that is the table's owner gets no owner bypass while acting: owner checks use
+  `current_user()`.
+
+The portal case: htcondor-api, iri's web UI and Grafana connect as their service identity and act
+as the signed-in user per request. Every query they build, however it is written, runs under the
+user's privileges and policies, so a badly built query returns at most that user's rows.
+
+### 7.2 Wire
+
+`SET ROLE` changes what the connection's reads return, so it rides the `DBSession` connection,
+not the ACL transport (§9). `dbrpc` request extensions are advisory by contract: an older server
+skips an unknown one (`frameext.go`: "Anything that changes results is an opcode or a request
+flag, which a server refuses when it does not know them"). The acting identity is therefore:
+
+- a new opcode that sets or clears the connection's acting identity (`SET ROLE`/`RESET ROLE`);
+- a per-request field for the client libraries' `WithActingUser(ctx, user)`, carried as a request
+  flag plus field, so a pooled connection serves concurrent requests for different users;
+- advertised as the feature `actinguser`. The client refuses to send either to a server that did
+  not advertise it, and an older server refuses the opcode, so an acting request never runs
+  unconfined.
+
+### 7.3 Data model from phase 1
+
+`server.Peer` carries both identities from phase 1: `Session` (from the CEDAR session) and `Acting`
+(equal to `Session` until phase 2). Every ACL decision reads `Acting`; `session_user()` reads
+`Session`; `QueryLog` and the audit journal record both. Phase 2 then only adds the ways to set
+`Acting`.
+
+### 7.4 Audit
+
+`SET ROLE`, a per-request acting identity first seen on a connection, and every refusal of either
+are journal events (`app.htcondordb.role.set`, `app.htcondordb.role.refused`) with both
+identities. Queries are recorded in `QueryLog` with `User` (session) and `ActingUser`, not
+journalled one by one.
+
+## 8. Service self-registration
+
+### 8.1 The claim
+
+`ALTER TABLE T OWNER TO SESSION_USER` is the claim. For a session without ADMINISTRATOR or DAEMON
+it succeeds only when T has no owner of any source and the session passes `HTCONDORDB_ACL_CLAIM`
+and `_CLAIM_TABLES`. It records `Owner` = the session's exact authenticated identity (no globs,
+no host part); privileges stay at the owned-table default (§2.1). First claim wins.
+
+It works on a name with no table, which reserves it (only the owner may then create it; a
+deliberate extension of PostgreSQL's `ALTER TABLE`), and on an existing unowned table, which gives
+the claimer nothing WRITE did not already give it: any WRITE session can drop and re-create an
+unowned table today. `CREATE TABLE` does not confer ownership, because today any WRITE session
+creates tables and must not start locking others out.
+
+Outcomes:
+- claimed: the record is written and audited;
+- already owned by the caller (stored or config): success, no write, no audit record;
+- owned by anyone else, or by an in-process writer: `NotOwner` / `DaemonOwned`, naming the owner's
+  source but, for a non-admin caller, not its identities;
+- locked, or not allowed by the claim knobs: refused.
+
+### 8.2 Atomicity
+
+- **standalone and leader-follower leader:** `TableACLs` serializes ACL writes under one mutex;
+  the check and the row write happen inside it. Followers refuse with the leader's address.
+- **consistent:** the leader takes the same mutex, calls raft `Barrier()` so every committed entry
+  is applied to its FSM (and therefore to its registry), checks, and proposes the batch. A leader
+  change between check and propose fails the propose (not leader), and the new leader's
+  `Barrier()` includes anything the old leader committed. No new raft op kind is needed; a
+  conditional op applied in the FSM would change the raft log format and need the
+  `HTCONDORDB_RAFT_WIRE_WRITES`-style upgrade dance.
+
+Every ACL statement takes the same path and bumps the record's `Revision`, so two
+administrators editing at once serialize rather than lose an update.
+
+### 8.3 What a service does
+
+htcondor-iri at startup, for each `iri_*` table:
+
+```sql
+ALTER TABLE iri_jobs OWNER TO SESSION_USER;   -- no-op if already ours; NotOwner is fatal
+CREATE TABLE iri_jobs PRIMARY KEY (Id);        -- if absent
+```
+
+then its grants and policies (§5.1), which are idempotent to re-run when written as `REVOKE` /
+`GRANT` / `ALTER POLICY`. The Go side is a thin helper that parses with `repl` and sends over the
+ACL transport. The packaged `HTCONDORDB_TABLE_IRI_*_OWNER` lines stay valid and become redundant
+once every supported htcondordb accepts the claim (lint reports "config owner agrees with stored
+owner").
+
+## 9. Transport and surfaces
+
+**ACL statements ride a CEDAR command, `DBTableACL` (74009), as transport only.** This is the
+`CREATE SCHEDULE` pattern: `repl` parses the statement, `ExecConfig.ACLControl` carries a
+structured ClassAd request (kind, table, principals, privileges, policy with ClassAd text, text
+as written and dialect) to the daemon, and the daemon re-validates everything and decides. There
+are no new `htcondordb-cli` subcommands; htcondordb-cli runs SQL and wires `ACLControl` as it wires
+`ScheduleControl`. capi wires it the same way.
+
+Why not the `DBSession` path: `dbrpc` carries no SQL, so "the query path" would mean new admin
+actions in `dbrpc`. Their levels are static per action (`requestLevels`), while these decisions
+depend on ownership, `ALLOW_*` identity matching, the audit journal and the adoption token, all
+of which live in htcondordb; and they would add to a protocol other people's clients speak. The
+cost is that the REPL dials a second connection for an ACL statement, as it does for
+`CREATE SCHEDULE`. `SET ROLE` is the exception (§7.2).
+
+ACL statements are refused inside `BEGIN ... COMMIT`: each is its own atomic change.
+
+| Surface | ACL statements | Enforcement |
+|---------|----------------|-------------|
+| REPL / htcondordb-cli | yes, via `DBTableACL` | server-side |
+| capi | yes, via `DBTableACL` | server-side |
+| Arrow Flight SQL | no: the endpoint is read-only (`flightsvc/analytic.go`) | must build options through the server's `ServeOptionsFor` (today `flightsvc/session.go` builds its own in `levelOptions`), so privileges, policies and `DECRYPT` apply, including to the in-process `LocalSession` reader |
+| Grafana plugin | no (read-only) | server-side |
+
+**REPL dot-commands**, for convenience only:
+
+- `.acl <table>` prints owner, privileges, row-level security flags and policies, each with its
+  source. The stored part is printed as the SQL statements that recreate it, and config or
+  daemon parts as comments, including the equivalent `HTCONDORDB_TABLE_<NAME>_OWNER` line. This
+  is also the export format.
+- `.access explain <identity>[/host] <table> [select|insert|update|delete|decrypt|ddl|acl]` asks
+  the daemon (only it has the `ALLOW_*` policy and the registry), over `DBTableACL`.
+
+When a statement is refused or row-filtered, the REPL prints one line saying so, as it does today
+for an owned table's write refusal.
+
+**Discovery.** The daemon advertises `HTCondorDBTableACL = <version>` in its collector ad and its
+`DBSyncStatus` reply, and the `dbrpc` feature `actinguser` from phase 2. A client facing a daemon
+that advertises nothing reports "ACL statements are not supported by this server"; "command not
+found" means the same.
+
+## 10. Introspection
+
+### 10.1 Catalog tables
+
+Virtual, read-only tables built from the node's effective registry snapshot on each read, never
+stored or replicated, so each node shows its own config overlay. They are ordinary `SELECT`
+targets (served through a `dbrpc` catalog hook over an in-memory collection):
+
+| Table | One row per | Columns |
+|-------|-------------|---------|
+| `htcondordb_acl` | (table, principal, privilege), `OWNER` included | `Table`, `Principal`, `Privilege`, `Source` (`default`, `stored`, `config`, `daemon`), `GrantedBy`, `GrantedAt` |
+| `htcondordb_policies` | policy | `Table`, `Name`, `Kind`, `Command`, `Roles`, `Using`, `WithCheck`, `Written`, `Dialect`, `GrantedBy`, `GrantedAt`, `Valid` |
+| `htcondordb_rls` | table with RLS settings | `Table`, `Enabled`, `Forced`, `Revision`, `ChangedBy`, `ChangedAt` |
+| `htcondordb_impersonation` | grant (phase 2) | `Grantee`, `Users`, `GrantedBy`, `GrantedAt` |
+| `htcondordb_acl_lint` | finding | `Table`, `Check`, `Message`, `Fix` |
+
+The first four are readable by every session, as PostgreSQL's catalogs are;
+`htcondordb_acl_lint` only at ADMINISTRATOR and DAEMON.
+
+### 10.2 Explain
+
+```
+identity  iri@ap1.example.org   level (ALLOW_*): WRITE   (a token's scopes can lower this)
+table     iri_metrics           owner: condor@example.org (stored, claimed 2026-12-01)
+
+select    ROWS    granted to PUBLIC (default); RLS on; policies instance_totals, own_rows
+decrypt   NO      no DECRYPT grant
+insert    NO      revoked from PUBLIC (stored, rev 4)
+ddl       NO      not owner
+acl       NO      not owner, not ADMINISTRATOR/DAEMON
+```
+
+Each line names the rule and its source. With a `/host` part the host entries are evaluated;
+without one, entries with a host part are reported as "depends on host".
+
+### 10.3 Lint checks
+
+- an unowned table written by exactly one non-administrative identity since start (the registry
+  counts writer identities per unowned table in memory): "claim it, or set the `_OWNER` knob";
+- a config knob naming a table that does not exist and has no stored record (likely a typo);
+- a grant to an entry no `ALLOW_*` entry at the needed level admits;
+- a stored owner shadowed by config or an in-process writer;
+- RLS enabled with no permissive policy for some command (that command sees nothing);
+- a policy that failed its load-time check;
+- a policy attribute absent from sampled rows, or with no index or segment filter;
+- a whole-table watch held by a session subject to policies (a hub or replicator that should
+  have its own permissive policy);
+- a derivative readable more widely than its base;
+- `DECRYPT` on a table with nothing sealed;
+- `table_acls` not adopted;
+- HA members whose effective-ACL digest differs (each node reports its digest in `DBSyncStatus`);
+- enforcement off (§11.2).
+
+## 11. Config and safe mode
+
+### 11.1 Config and SQL together
+
+Config decides who owns a table and whether its ACL may be changed by its owner; SQL decides what
+owners and operators grant. Per-table knobs:
+
+```
+HTCONDORDB_TABLE_<NAME>_OWNER       = <entries>          # existing; unchanged meaning
+HTCONDORDB_TABLE_<NAME>_ACL_LOCKED  = true|false         # only ADMINISTRATOR/DAEMON change T's ACL
+```
+
+**A config-set owner locks the owner.** `ALTER TABLE ... OWNER TO` on T is refused with
+`ConfigControlled` and the knob's name. A stored owner underneath is kept, not overwritten;
+`.acl` and explain show both; unset the knob and reconfigure, and the stored owner applies again.
+Privileges and policies have no config knobs: config is per node, and grants and policies must be
+the same on every node of a cluster.
+
+The earlier draft's `_WRITERS`, `_READERS`, `_ROW_SCOPE` and `_DECRYPT` knobs are dropped; each
+is a `GRANT` or a policy now. No suffix is a suffix of another, so
+`HTCONDORDB_TABLE_FOO_ACL_LOCKED_OWNER` is unambiguously the owner of `foo_acl_locked`.
+
+Alternatives considered for config versus stored records:
+
+- *Config seeds the stored record at startup, then SQL wins.* A reconfigure would not be
+  authoritative. Rejected.
+- *Config overwrites the stored record.* With HA, nodes with different config would rewrite a
+  replicated row against each other. Rejected.
+- *The stored record wins over config.* An owner would override the site's config file. Rejected:
+  the site decides.
+
+Daemon-wide knobs:
+
+| Knob | Default | Meaning |
+|------|---------|---------|
+| `HTCONDORDB_ACL_ENFORCE` | `true` | §11.2. |
+| `HTCONDORDB_ACL_CLAIM` | `*` | Identity entries that may claim. Empty disables claims. |
+| `HTCONDORDB_ACL_CLAIM_TABLES` | `*` | Table-name globs that may be claimed. |
+
+### 11.2 Safe mode
+
+`HTCONDORDB_ACL_ENFORCE = false` ignores every stored owner, grant, policy, RLS flag and
+impersonation grant, and serves today's behaviour: config owners and in-process writers only. It:
+
+- takes effect on reconfigure, in both directions;
+- is logged at Error on every reconfigure and every hour while off, and shown as
+  `ACLEnforcement = "off"` in the `DBSyncStatus` reply and the collector ad;
+- keeps the stored records, untouched, so turning it back on restores them;
+- refuses `SET ROLE` and acting requests, so a portal that confines itself through them stops
+  answering rather than answering for its service identity;
+- still lets DAEMON and local root (§4.2) run ACL statements, to repair what made it necessary.
+
+The knob is per node. Lint and the HA digest report a cluster whose members disagree.
+
+## 12. Storage, replication, backup
+
+### 12.1 A daemon-owned table
+
+ACL records live in a mutable table, `table_acls`, owned by an in-process writer (owner name
+`acl`, alongside `schedd-sync`, `federation`, …), so no session writes it; records change only
+through `DBTableACL`. Direct reads of `table_acls` are DAEMON-only; everyone else reads the
+catalog tables (§10.1).
+
+One row per table, keyed `t:<folded name>`: `Owner`, the privilege map (principal → set),
+`RLSEnabled`, `RLSForced`, the policy list, `Revision`, `ChangedBy` (session and acting
+identities) and `ChangedAt`. Impersonation grants are rows keyed `i:<grantee>`. A row per table,
+not per grant, so one statement is one row write and needs no multi-row transaction in any mode.
 
 Why a table rather than per-table metadata files (`indexcfg.json`, `archiveconfig.json`):
 
@@ -135,500 +668,176 @@ Why a table rather than per-table metadata files (`indexcfg.json`, `archiveconfi
   `PRIMARY KEY` declaration is polled out of band every 5 s, see [ha.md](../ha.md)).
 - **Backup comes free.** A snapshot covers mutable tables and not per-table config files
   ([backup-restore.md](../backup-restore.md)).
-- **An ACL must exist before its table does** (claiming a name, §6), and must survive `DROP`.
-  Metadata in a table's directory does neither.
-
-A row per table, not a row per grant, so one change is one row write and needs no multi-row
-transaction in any mode.
+- **An ACL must exist before its table does** (the claim, §8), and must survive `DROP`. Metadata
+  in a table's directory does neither.
 
 **Adoption.** A `table_acls` a client created before the daemon claimed the name looks the same as
 the daemon's. The scheduler solved this for `schedule_meta` (`schedule/trust.go`): a meta record
 carries a random token, and the daemon trusts the table only when the token matches the one in a
 file under `HTCONDORDB_DIR`. `table_acls` uses the same `TrustStore`. A `table_acls` holding rows
 and no trusted token is not adopted: the daemon logs it at Error, serves config-only ACLs, reports
-it in `access lint`, and refuses every ACL write until an administrator drops or renames the table.
-It does not stop the daemon (the same reasoning as a bad stored user function: a daemon that will
-not start cannot be used to repair what stops it).
+it in lint, and refuses every ACL statement until an administrator drops or renames the table. It
+does not stop the daemon: a daemon that will not start cannot be used to repair what stops it.
 
-### 4.2 The registry
+### 12.2 The registry
 
-`TableOwners` grows into `TableACLs`: it holds the effective ACL per folded table name, published
-as an immutable snapshot. Inputs, in increasing precedence: stored records, config fields,
-in-process owners (§4.4). The stored input is maintained by a local `Watch` on `table_acls`, not
-by the code path that wrote the row. So the same code is correct in every mode: on a standalone
-daemon or a leader the row came from `acl.set`; on a follower it arrived by replication; in
-consistent mode the raft FSM applied it. Each node's registry follows its own copy of the table.
+`TableOwners` grows into `TableACLs`: the effective ACL per folded table name, published as an
+immutable snapshot. Inputs, in increasing precedence: stored records, config, in-process owners.
+The stored input is maintained by a local `Watch` on `table_acls`, not by the code path that wrote
+the row, so the same code is correct in every mode: standalone or leader (the row came from
+`DBTableACL`), follower (replication), consistent (the raft FSM). Each node's registry follows its
+own copy.
 
-### 4.3 HA and federation
+### 12.3 Precedence with existing owners
 
-- **leader-follower.** ACL writes go to the leader (followers are read-only, so `acl.set` on a
-  follower is refused with the leader's address). Followers enforce the replicated records.
-  `table_acls` joins `schedule_meta` in `ReplicatorConfig.Order` ahead of every other table and
-  in `Replay`, so a follower never serves a table's rows before it holds the table's ACL, and an
-  upgraded follower sees records that arrived before it ran an ACL-aware build. A narrowing takes
-  effect on a follower when its row replicates (normally under a second).
-- **consistent.** An ACL change is a raft batch on `table_acls`, proposed by the leader. Every
-  node applies it and its registry picks it up through the local watch. §6.2 covers the
-  check-then-write that claim needs.
-- **Config differs per node.** Config overlays are per node; stored records are cluster-wide. Two
-  nodes with different `HTCONDORDB_TABLE_*` settings enforce different effective ACLs. `access
-  lint` (§9) compares a digest of the effective ACL across members.
-- **Federation.** ACLs are not federated. A hub's tables are owned by the hub, and `Readers`,
-  `RowScope` and `Decrypt` on them are set on the hub. `table_acls` is refused as a value in
-  `HTCONDORDB_FEDERATE_TABLES` and `HTCONDORDB_REPLICATE_SOURCES`. A spoke that row-scopes a
-  federated table must list the hub's identity in `Readers`, or the hub mirrors only the rows that
-  name the hub; lint flags a whole-table watch from a scoped session for this reason.
+| Source | Owns | Can SQL change it? |
+|--------|------|--------------------|
+| In-process writer (schedd sync, federation, replication, schedules, history import, `user_functions`, `table_acls`) | the tables it maintains; no session writes rows | owner: no (`DaemonOwned`); `SELECT`, `DECRYPT`, RLS and policies: yes |
+| Config (`_OWNER`, `_ACL_LOCKED`) | the owner, the lock | no (`ConfigControlled`) |
+| Stored (`table_acls`) | the rest | yes |
 
-### 4.4 Precedence with existing owners
-
-| Source | Owns | ACL fields it controls | Can the API change it? |
-|--------|------|------------------------|------------------------|
-| In-process writer (schedd sync, federation, replication, schedules, history import, `user_functions`, `table_acls`) | the tables it maintains | `Owner` (`daemon:<writer>`); `Writers` is empty | no; claim refused |
-| Config (`HTCONDORDB_TABLE_<NAME>_*`) | the fields it sets | each field set in config | no for those fields (§5.4) |
-| Stored (`table_acls`) | the remaining fields | the rest | yes |
-
-`Readers`, `RowScope` and `Decrypt` are settable on tables an in-process writer owns. That is the
-main use outside iri: `RowScope` on `jobs` and `history` lets users see their own jobs.
-
-A stored `Owner` for a table that later gets an in-process writer (a table claimed, then made a
-replication target) is shadowed, not an error; explain and lint report it. Config-vs-in-process
+Grants and policies on in-process-owned tables are the main use outside iri: a policy on `jobs`
+and `history` lets users read their own jobs. A stored owner for a table that later gets an
+in-process writer is shadowed, not an error; explain and lint report it. Config-versus-in-process
 conflicts keep today's behaviour (refused: at startup the daemon exits, on reconfigure the running
-writer keeps the table).
-
-Audit tables written by an audit collector keep working unchanged:
-`HTCONDORDB_TABLE_AUDIT_OWNER` stays the owner. Adding `HTCONDORDB_TABLE_AUDIT_READERS` restricts
-who reads them.
-
-### 4.5 Backup and restore
-
-Snapshots include `table_acls`, so restoring a snapshot at startup restores stored ACLs; config
-overlays apply on top as usual. A restore of `table_acls` over `dbrpc` into a running daemon is
-refused (it is daemon-owned). For moving ACLs between deployments or keeping them in version
-control: `htcondordb-cli table acl export` writes the stored records as ClassAds, and `table acl
-import` applies them through `acl.set` (ADMINISTRATOR or DAEMON, each record audited).
-
-## 5. API
-
-### 5.1 A command, not dbrpc admin actions
-
-ACL operations travel on a new CEDAR command, `DBTableACL` (74009), a ClassAd request/response like
-`DBUserFuncControl`. It is registered at READ; the handler checks the level and identity each
-action needs. Reasons for a command rather than `AdminTable` actions in `dbrpc`:
-
-- the decision depends on identity matching, `ALLOW_*` policy, the audit journal and the adoption
-  token, which all live in htcondordb, not in classad;
-- `dbrpc`'s `requestLevels` is a static level per action, and `acl.set`'s requirement depends on
-  who owns the table;
-- it adds no opcode to a protocol other people's clients speak.
-
-The read-side enforcement does need `dbrpc` changes (§7.4, §8), but those are server-side
-`ServeOptions` hooks with no wire change.
-
-### 5.2 Actions
-
-| Action | Who | What |
-|--------|-----|------|
-| `get` | any session that may read T | Owner, the session's own rights and whether a row scope applies to it. The full record, with sources, to ADMINISTRATOR, DAEMON and T's owner. |
-| `list` | ADMINISTRATOR, DAEMON | Every effective ACL that differs from the default, with sources. |
-| `claim` | WRITE, authenticated, allowed by `HTCONDORDB_ACL_CLAIM` / `_CLAIM_TABLES` | §6. |
-| `set` | ADMINISTRATOR or DAEMON for any field except `Decrypt`; DAEMON for `Decrypt`; T's owner for `Writers`, `Readers`, `RowScope` when not `Locked` | Replace the named fields. Optional `IfRevision` makes it compare-and-set. |
-| `release` | T's owner when not `Locked`; ADMINISTRATOR, DAEMON | Clear `Owner` and `Writers`. Read-side fields stay. |
-| `lock` / `unlock` | ADMINISTRATOR, DAEMON | Set `Locked`. |
-| `reset` | ADMINISTRATOR, DAEMON | Delete the stored record (config and in-process fields remain). |
-| `explain` | ADMINISTRATOR, DAEMON for any identity; any session for itself | §9. |
-| `lint` | ADMINISTRATOR, DAEMON | §9. |
-
-Every field set through `set` is validated before anything is written: identity entries parse as
-`ALLOW_WRITE` entries, `RowScope` names one attribute (no expression) and a known form, and no
-field controlled by config or an in-process writer is named. A refused request changes nothing.
-
-Responses carry `Result`, `ErrorString`, a stable `ErrorCode` (`NotOwner`, `Locked`,
-`ConfigControlled`, `DaemonOwned`, `RevisionMismatch`, `ClaimNotAllowed`, `NotAdopted`) and the
-record after the change.
-
-### 5.3 Surfaces
-
-**CLI.**
-
-```
-htcondordb-cli table acl show [<table>]
-htcondordb-cli table acl set <table> [-owner E] [-writers E] [-readers E|-readers-any]
-                                     [-row-scope Attr[:fqu|:user]|-no-row-scope] [-decrypt E]
-                                     [-if-revision N]
-htcondordb-cli table acl claim <table> [-readers E] [-row-scope ...] [-create mutable|archive]
-htcondordb-cli table acl release|lock|unlock|reset <table>
-htcondordb-cli table acl export [-as-config] > acls.ad
-htcondordb-cli table acl import acls.ad
-htcondordb-cli access explain <identity>[/host] <table> [read|write|ddl|private|acl]
-htcondordb-cli access lint
-```
-
-`E` is a comma- or space-separated entry list as in config. `export -as-config` prints the
-equivalent `HTCONDORDB_TABLE_*` lines (§10.3 uses it for rollback).
-
-**Go client.** A small package (`tableacl`) wraps the command for the CLI and for services such as
-htcondor-iri, with `Claim(ctx, table, opts)` returning the effective record.
-
-**REPL.** `.acl [table]` shows; `.acl set|claim|release ...` mirror the CLI and dial
-`DBTableACL` the way `.resync` dials `DBSyncControl`. No `GRANT`/`REVOKE` SQL: the REPL's SQL runs
-over `dbrpc`, and the ACL is not a `dbrpc` concept (§5.1). When a query is refused or row-scoped,
-the REPL prints one line saying so, as it does today for an owned table's write refusal.
-
-**Arrow Flight SQL.** Read-only, so no ACL surface. The endpoint must build its `ServeOptions`
-through the server's `ServeOptionsFor` (today `flightsvc/session.go` builds its own in
-`levelOptions`), so the read gate, row scope and per-table private visibility apply, including to
-the in-process `LocalSession` reader. `CommandGetTables` omits tables the session may not read.
-
-**Discovery.** A client asks before calling: the daemon advertises `HTCondorDBTableACL = 1` in its
-collector ad and `DBSyncStatus` reply. A daemon that advertises nothing is `SupportUnknown`; the
-client may try the command and treats "command not found" as unsupported.
-
-### 5.4 Config
-
-Per-table knobs, all optional, each controlling one field:
-
-```
-HTCONDORDB_TABLE_<NAME>_OWNER       = <entries>          # existing
-HTCONDORDB_TABLE_<NAME>_WRITERS     = <entries>
-HTCONDORDB_TABLE_<NAME>_READERS     = <entries>
-HTCONDORDB_TABLE_<NAME>_ROW_SCOPE   = <Attr>[:fqu|:user]
-HTCONDORDB_TABLE_<NAME>_DECRYPT     = <entries>
-HTCONDORDB_TABLE_<NAME>_ACL_LOCKED  = true|false
-```
-
-No suffix is a suffix of another, so `HTCONDORDB_TABLE_FOO_READERS_OWNER` is unambiguously the
-owner of `foo_readers`. (A knob ending `_ROW_OWNER` would have parsed as the owner of table
-`<name>_row` under today's parser, which is why the field is `ROW_SCOPE`.)
-
-Daemon-wide knobs:
-
-| Knob | Default | Meaning |
-|------|---------|---------|
-| `HTCONDORDB_ACL_CLAIM` | `*` | Identity entries that may `claim`. Empty disables claims. |
-| `HTCONDORDB_ACL_CLAIM_TABLES` | `*` | Table-name globs that may be claimed. |
-| `HTCONDORDB_ACL_ROW_SCOPE_DOMAINS` | `$(UID_DOMAIN)` | Domains accepted by the `user` row-scope form (§7.2). |
-
-**A config-set field locks that field.** `set` naming it is refused with `ConfigControlled` and
-the knob's name. The stored value underneath is kept, not overwritten; explain shows both; unset
-the knob and reconfigure, and the stored value applies again.
-
-Alternatives considered:
-
-- *Config seeds the stored record at startup, then the API wins.* A reconfigure would not be
-  authoritative, and a host's config would silently stop meaning anything after the first API
-  edit. Rejected.
-- *Config overwrites the stored record.* With HA, nodes with different config would rewrite a
-  replicated row against each other on every restart. Rejected.
-- *The stored record wins over config.* An administrator's config file would be overridden by any
-  owner. Rejected: Brian's stance is that the site decides.
-
-**Startup.** Open or adopt `table_acls`; build the stored input from its rows; overlay config;
-overlay in-process owners as each manager claims its tables; publish. Config fields that name a
-table with no stored record and no live table are kept (the table is owned before it exists, as
-today) and reported by lint, which catches typos such as `IRI_INCIDENT` for `iri_incidents`.
-
-**Reconfigure.** Re-read the config overlay, re-publish. Stored records are untouched. The new
-snapshot applies to the next request on every connection (§2.3).
-
-## 6. Service self-registration
-
-### 6.1 Claim
-
-`claim T` succeeds when T has no owner of any source and the session passes
-`HTCONDORDB_ACL_CLAIM`/`_CLAIM_TABLES`. It writes a record with `Owner` = the session's exact
-authenticated identity (no globs, no host part), `Writers` empty, `Readers` and `RowScope` as the
-request gives them (absent = default), `Decrypt` empty, `Locked` false. With `-create`, the daemon
-also creates T as a mutable table or archive if it does not exist.
-
-A claim works on a name that does not exist (the table is then owned before it exists, and only the
-owner may create it) and on an existing unowned table. Claiming an existing unowned table gives
-the claimer nothing WRITE did not already give it: any WRITE session can drop and re-create an
-unowned table today.
-
-Outcomes:
-- claimed: the record is written and audited;
-- already owned by the caller (stored or config): success, no write, no audit record;
-- owned by anyone else, or by an in-process writer: `NotOwner` / `DaemonOwned`, naming the owner's
-  source but not, for a non-admin caller, its identities;
-- `Locked` or not allowed by the claim knobs: refused.
-
-### 6.2 Atomicity: first claim wins
-
-- **standalone and leader-follower leader:** `TableACLs` serializes ACL writes under one mutex;
-  the check and the row write happen inside it. Followers refuse.
-- **consistent:** the leader takes the same mutex, calls raft `Barrier()` so every committed entry
-  is applied to its FSM (and therefore to its registry), checks, and proposes the batch. A leader
-  change between check and propose fails the propose (not leader), and the new leader's
-  `Barrier()` includes anything the old leader committed. No new raft op kind is needed. The
-  alternative, a conditional op applied in the FSM, changes the raft log format and needs the
-  `HTCONDORDB_RAFT_WIRE_WRITES`-style upgrade dance; not worth it for this.
-
-`set` with `IfRevision` uses the same path, so two administrators editing at once get
-`RevisionMismatch` rather than a lost update.
-
-### 6.3 What a service does
-
-htcondor-iri at startup, for each `iri_*` table:
-
-```go
-rec, err := tableacl.Claim(ctx, t, tableacl.ClaimOptions{Create: kindOf(t)})
-```
-
-with `iri_metrics` (or a split-out per-user table, §12 Q4) claimed with `RowScope: "User:fqu"`.
-`err == nil` whether it claimed now, claimed before, or is the owner by config. `NotOwner` is
-fatal for that table and logged with the owner's source. The packaged
-`HTCONDORDB_TABLE_IRI_*_OWNER` lines remain valid and are redundant once every supported htcondordb claims (lint reports "config owner
-agrees with stored owner").
-
-### 6.4 Audit
-
-Every `claim`, `set`, `release`, `lock`, `unlock`, `reset` and `import` that changes a record, and
-every refusal of one, is recorded in the daemon's journal with `RecordApp` (golang-htcondor
-`audit.AppEvent`, readable over `AUDIT_READ`), as `app.htcondordb.acl.changed` or
-`app.htcondordb.acl.refused`. Details: table, action, actor identity, actor level, the fields
-before and after, revision, and the refusal code. The same facts go to the daemon log at Info. The
-record itself keeps `ChangedBy`/`ChangedAt`/`Revision`. With no journal configured
-(`HTCONDORDB_AUDIT_LOG` empty) only the log line and the record remain.
-
-An administrator takes a table back with `set -owner`, `reset`, or `lock`.
-
-## 7. Row-level read scoping
-
-### 7.1 Declaration
-
-`RowScope = <Attr>[:<form>]`, one attribute, no expression: an attribute keeps the predicate
-pushable into the planner (§7.5) and explainable in one line. Forms:
-
-- `fqu` (default): the attribute holds `user@domain`. HTCondor's `User` job attribute has this
-  form.
-- `user`: the attribute holds a bare user name, like HTCondor's `Owner`. It matches a session only
-  when the session's domain is in `HTCONDORDB_ACL_ROW_SCOPE_DOMAINS`.
-
-### 7.2 Matching
-
-For a session authenticated as `u@d`:
-
-- `fqu`: a row is visible when its attribute is a string `u'@d'` with `u'` identical to `u`
-  (case-sensitive) and `d'` equal to `d` ignoring case. This is `authz.SameUser`, the comparison
-  HTCondor uses for fully qualified users.
-- `user`: a row is visible when `d` is in the configured domains (case-insensitive) and the
-  attribute is a string identical to `u`.
-- A row whose attribute is missing, undefined, an error or not a string is not visible to a scoped
-  session.
-- An unauthenticated session sees no rows.
-
-No host part, no globs: a scope compares a row with one identity.
-
-### 7.3 What each read path does
-
-The scope is a predicate the server conjoins to whatever the request reads from T, before
-anything else happens to the rows.
-
-| Path | Behaviour under a scope |
-|------|-------------------------|
-| Query, projected or raw, any wire form | Only visible rows. `LIMIT` counts visible rows. |
-| Aggregates, `GROUP BY`, `COUNT`/`SUM`/…, user aggregates | Over visible rows only. Fast paths that answer from table-wide counts are not taken, because the constraint is no longer empty. |
-| TopK | Ranked among visible rows. |
-| Joins | Each side gets its own table's scope and private visibility. |
-| `AS OF` / time travel | The current ACL applied to the historical rows. |
-| Transaction reads (`LookupAd`, txn query) | An invisible key reads as not found. |
-| `INSERT ... SELECT`, sub-selects, derived tables | The source side is read under the session's scope. |
-| Watch | Upserts of visible rows are delivered. An upsert of a row that is not visible is delivered as a delete of its key, so a row that leaves the scope disappears from the client's copy. Deletes are delivered for every key. |
-| Snapshot of T | Refused unless the session is a full reader. |
-| `ListTables`, Flight `GetTables` | T listed (the session may read part of it). |
-| Diagnostics that return values (`analyze`, value distributions, index suggestions with values, slow-query exemplars) | Refused unless full reader. Counts and sizes (`.stats`) stay visible. |
-| `EXPLAIN` | Shows the injected predicate as `row scope: User = <you>`. |
-| Schema (attribute names and types, Flight schema inference) | Table-wide: a scoped session sees which attributes exist. |
-
-**Daemon-maintained derivatives** (materialized views, continuous aggregates, schedule outputs)
-read their base as the daemon and are separate tables with their own ACL. Creating one over a
-table with `Readers` or `RowScope` copies `Readers` to it, and copies `RowScope` when the scope
-attribute is a group column or projected; otherwise its readers are the base's full readers. Lint
-reports derivatives readable more widely than their base.
-
-### 7.4 Where it is implemented
-
-In classad's `dbrpc`, as server-side hooks with no wire change:
-
-- `ServeOptions.TableAccess func(table string) TableAccess` returning `{Read: None|Scoped|Full,
-  Private bool, Scope *RowScope}`, replacing the per-connection `IncludePrivate` decision on every
-  path that names a table (`priv` today is one boolean per connection; it becomes one per table
-  read, so a join reads each side with its own answer, and `BeginRedacted`/`WatchRedacted` are
-  chosen per table).
-- A read inventory, `tableReadTargets(o, body)`, parallel to `tableWriteTarget`: every opcode
-  that reads a table names the tables it reads. An opcode with no entry is refused for a session
-  with any non-`Full` answer, so a new opcode fails closed, as an unclassified admin action does
-  in `authz.go`.
-- `TableWritable` gains the write kind (`rows` vs `ddl`), which `tableWriteTarget` already knows,
-  so `Writers` can write rows but not drop the table.
-- A refusal is an error response with the text `not readable table "<T>": ...`, and a new
-  `dbrpc.ErrTableNotReadable` sentinel, introduced the way `ErrTableReadOnly` was.
-
-htcondordb builds `TableAccess` from the registry snapshot and the per-connection identity match
-cache.
-
-### 7.5 Cost
-
-For full readers and unscoped tables: one atomic load and a map lookup per request, as the write
-gate costs today.
-
-For scoped reads the predicate is an equality the planner already handles. It is pushed as
-`Attr == "<value>"` (ClassAd string `==` ignores case, so this is a superset that an index serves)
-plus a residual exact check of the user part (§7.2) on the candidates. On a mutable table, setting
-`RowScope` adds a categorical index on the attribute, recorded with provenance `acl` so the
-auto-tuner's trimmer and unused-index drop leave it alone; removing the scope drops it. On an
-archive, segment pruning is whatever the attribute already has; lint reports a scoped archive
-whose attribute has no per-segment filter, since a scoped read of it scans every segment in the
-time range.
-
-A scoped watch evaluates the residual check per event; the cost is the per-event match only.
-
-## 8. Decrypt
-
-Today: private attributes (always sealed) and `encrypt.set` attributes are visible only to DAEMON
-sessions. With `Decrypt` set on T, sessions matching it also see them, in T only. DAEMON always
-does. With `Decrypt` unset nothing changes. `Decrypt` is DAEMON-only to set (§2.2) and may be
-config-controlled (`HTCONDORDB_TABLE_<NAME>_DECRYPT`). Lint reports `Decrypt` on a table with no
-encrypted attributes.
-
-## 9. Explain and lint
-
-**`access explain <identity> <table> [op]`** runs on the daemon, because only it has the `ALLOW_*`
-policy and the registry. It reports, for each of `read`, `private`, `write`, `ddl`, `acl`:
-
-```
-identity  iri@ap1.example.org   level (ALLOW_*): WRITE   (a token's scopes can lower this)
-table     iri_metrics           owner: condor@example.org (stored, claimed 2026-12-01 by condor@example.org)
-
-read      SCOPED  RowScope User:fqu (config HTCONDORDB_TABLE_IRI_METRICS_ROW_SCOPE); not in Readers
-private   NO      not DAEMON; Decrypt unset
-write     NO      not Owner, Writers unset
-ddl       NO      not Owner
-acl       NO      not Owner, not ADMINISTRATOR/DAEMON
-```
-
-Each line names the rule and the source that decided it. With a `/host` part the host entries
-are evaluated; without one, entries with a host part are reported as "depends on host".
-
-**`access lint`** checks, each a warning with the fix:
-
-- an unowned table written by exactly one non-administrative identity since start (the registry
-  counts writer identities per unowned table in memory) — "claim it, or set
-  `HTCONDORDB_TABLE_<NAME>_OWNER`";
-- a config knob naming a table that does not exist and has no stored record (likely a typo);
-- an `Owner`/`Writers` entry no `ALLOW_WRITE` entry admits; a `Readers` entry no `ALLOW_READ`
-  entry admits;
-- a stored owner shadowed by config or an in-process writer;
-- a row-scoped table whose attribute is absent from sampled rows, or has no index/segment filter;
-- a whole-table watch held by a scoped session (a hub or replicator that should be in `Readers`);
-- a derivative readable more widely than its base;
-- `Decrypt` on a table with nothing sealed;
-- `table_acls` not adopted;
-- HA members whose effective-ACL digest differs (each node reports its digest in `DBSyncStatus`).
-
-## 10. Migration and compatibility
-
-### 10.1 Defaults
-
-With no stored record and no new knob, every effective ACL is today's: `Readers` absent, no
-scope, `Decrypt` empty, owners from config and in-process writers. The `ServeOptions` a session
-gets are equivalent to today's; a test asserts it (§11). Nothing changes until someone claims,
-sets, or configures.
-
-### 10.2 Mixed versions
-
-- **Old clients** keep working. On tables with read-side fields they see either a refusal (an
-  error string) or fewer rows. They cannot call `DBTableACL`; they do not need to.
-- **New clients, old daemon.** No advertisement, and the command is not found; the client treats
-  that as unsupported. htcondor-iri keeps its packaged `_OWNER` lines until its minimum
-  htcondordb version claims.
-- **leader-follower, mixed.** An old follower replicates `table_acls` as an ordinary table and
-  enforces none of it, so its reads are unscoped. Upgrade followers before setting any read-side
-  field. To enforce that rather than document it, a follower would announce ACL support when it
-  opens its replication session (a new client-side session attribute; today the server learns
-  nothing about a client's version), and the leader would refuse `set` of `Readers`, `RowScope`
-  or `Decrypt` while a connected follower has not (§12 Q7).
-- **consistent, mixed.** The same rule, with members announcing support when they register
-  (`DBControl`): read-side fields are refused until every member has.
+writer keeps the table). Audit tables written by an audit collector keep
+`HTCONDORDB_TABLE_AUDIT_OWNER`; `REVOKE SELECT ON audit FROM PUBLIC` restricts who reads them.
+
+### 12.4 HA and federation
+
+- **leader-follower.** ACL statements go to the leader. Followers enforce the replicated records.
+  `table_acls` joins `schedule_meta` in `ReplicatorConfig.Order` ahead of every other table and in
+  `Replay`, so a follower never serves a table's rows before it holds the table's ACL, and an
+  upgraded follower sees records that arrived before it ran an ACL-aware build. A change takes
+  effect on a follower when its row replicates (normally under a second).
+- **consistent.** An ACL statement is a raft batch on `table_acls`, proposed by the leader.
+- **Config differs per node.** Owners and locks from config are per node; stored records are
+  cluster-wide. Lint compares a digest of the effective ACL across members.
+- **Federation.** ACLs are not federated. A hub's tables are owned by the hub, and their grants
+  and policies are set on the hub. `table_acls` is refused in `HTCONDORDB_FEDERATE_TABLES` and
+  `HTCONDORDB_REPLICATE_SOURCES`. A spoke with policies on a federated table must give the hub's
+  identity `SELECT` and a permissive policy `USING (true)`, or the hub mirrors only the rows the
+  hub may see.
+
+## 13. Audit
+
+Every ACL statement that changes a record, and every refusal of one, is a journal event recorded
+with `RecordApp` (golang-htcondor `audit.AppEvent`, readable over `AUDIT_READ`):
+`app.htcondordb.acl.changed` or `app.htcondordb.acl.refused`. Details: table, the statement as
+written, session and acting identities, level, the record before and after, revision, and the
+refusal code. Turning safe mode on or off is `app.htcondordb.acl.enforcement`. The same facts go
+to the daemon log at Info. With no journal configured (`HTCONDORDB_AUDIT_LOG` empty) the log line
+and the record's `ChangedBy`/`ChangedAt`/`Revision` remain.
+
+## 14. Backward compatibility
+
+- **Nothing changes until configured.** With no stored record, no new knob and enforcement on,
+  every table's ACL is the default (§2.1), and the `ServeOptions` each level gets equal today's. A
+  golden parity test asserts it (§15).
+- **Older clients.** A refused write carries the `read-only table "<T>"` prefix, which every client
+  maps to `ErrTableReadOnly`. A refused read is a `*ServerError` with a new prefix,
+  `not readable table "<T>"`; older clients see a deterministic server error (not retried), newer
+  ones also get `ErrTableNotReadable`. Row filtering needs nothing from a client. An older REPL
+  reports ACL statements as unsupported. Nothing an older client sends gains or loses meaning.
+- **Readers that assumed full visibility.** Grafana, Flight SQL clients and htcondor-api's mirror
+  cache read as one identity today and get whole tables. Once a table has policies, answers
+  differ per identity: a service sees what its own identity may see. Any cache shared across users
+  must key on the acting identity, or on nothing finer than what every user may see. Per-viewer
+  answers through a shared service identity need impersonation (§7).
+- **Mixed-version HA.** A follower or consistent member states its ACL support when it opens its
+  replication session or registers (`DBControl`): a new session attribute, since today the server
+  learns nothing about a peer's version. Read-side enforcement switches on only once every member
+  has: while any connected member has not, the leader refuses the statements that narrow reads
+  (`REVOKE SELECT`, `GRANT DECRYPT`, `ENABLE ROW LEVEL SECURITY`, policies on a table with RLS on)
+  with an error naming the member. Once read-side rules exist, a follower that does not announce
+  support is refused replication, with the reason logged on both sides, because it would serve
+  those rows to everyone. Write-side rules need no gate: writes go to the leader.
 - **Federation.** ACLs are per daemon, so hub and spokes upgrade independently.
+- **Backup and restore to an older version.** A snapshot includes `table_acls`. A release without
+  ACL support treats it as a table and enforces only config owners; read-side rules have no older
+  equivalent. Before rolling back, `.acl` prints the `_OWNER` lines that keep owners enforced.
+- **Reserved names one release ahead.** Phase 0 makes `table_acls` daemon-owned (created with its
+  adoption token) and reserves the catalog names (`htcondordb_acl`, `htcondordb_policies`,
+  `htcondordb_rls`, `htcondordb_impersonation`, `htcondordb_acl_lint`) and the `htcondordb_` prefix
+  for new tables, one release before anything reads `table_acls`. Rows clients wrote into it under
+  an older release would otherwise be trusted on re-upgrade, because the adoption token is per
+  table. Existing tables with the prefix keep working and are listed by lint.
+- **`HTCONDORDB_TABLE_<NAME>_OWNER`** keeps its meaning and becomes the config source of `Owner`.
 
-### 10.3 Rollback
+## 15. Phased plan and tests
 
-A release without ACL support treats `table_acls` as an unowned table and enforces only config
-owners. Before rolling back, `table acl export -as-config` prints `_OWNER` lines (the field old
-releases understand) to keep owners enforced; read-side fields have no older equivalent.
+**Phase 0 — reserve and explain (htcondordb only).** `table_acls` daemon-owned with its adoption
+token; catalog names and prefix reserved; `server.Peer` split into `Session`/`Acting` (§7.3);
+catalog tables over today's config and in-process owners; `.acl`, `.access explain`; `repl` parses
+the new statements and reports them unsupported. No behaviour change.
 
-Rows written to `table_acls` by clients while an older release ran would be trusted on
-re-upgrade, because the adoption token is per table, not per row. Phase 0 therefore ships the
-name reservation (daemon owns `table_acls`) one release before anything reads its rows, so a
-rollback inside the supported window never leaves the table writable.
+**Phase 1 — ownership and table privileges.** `TableOwners` becomes `TableACLs`; `DBTableACL`;
+`ALTER TABLE ... OWNER`, claims, `GRANT`/`REVOKE` including `DECRYPT`; `_ACL_LOCKED`, claim knobs,
+`HTCONDORDB_ACL_ENFORCE`; audit. classad `dbrpc`: `ServeOptions.TableAccess` (per-table read,
+`DECRYPT` and write-kind decisions, replacing the per-connection `IncludePrivate` on every path
+that names a table), a read inventory `tableReadTargets` beside `tableWriteTarget` (an opcode in
+neither, nor in an explicit "names no table" list, is refused for a session with any non-full
+answer), `ErrTableNotReadable`, watch termination on change, the catalog hook. Flight builds
+options through the server. HA ordering, replay and the member announcement. htcondor-iri claims
+its tables.
 
-## 11. Phased plan
+**Phase 2 — row-level security and impersonation.** RLS flags, policies, identity functions,
+bind-time substitution, pushdown and the `policy` index, explain, watch filtering, commit-time
+`USING`/`WITH CHECK`, derivative inheritance, diagnostics gating. `IMPERSONATE`, `SET ROLE`, the
+`dbrpc` acting-identity opcode, request flag and `actinguser` feature; `WithActingUser` in the Go
+client; htcondor-api and iri adopt it.
 
-**Phase 0 — reserve and explain (htcondordb only).** The daemon owns `table_acls` and creates it
-with its adoption token. `DBTableACL` with `get`, `list`, `explain`, `lint` over today's
-config and in-process owners. CLI `table acl show`, `access explain`, `access lint`. No behaviour
-change.
+**Phase 3 — groups and lint depth.** `GROUP` principals and `in_group()` from SCIM/placementd
+projects; writer counting, HA digests, derivative and archive-filter checks.
 
-**Phase 1 — stored ownership and claim.** `TableOwners` becomes `TableACLs` with stored and config
-inputs; `Owner`, `Writers`, `Locked`; `claim`, `set`, `release`, `lock`, `unlock`, `reset`,
-`export`, `import`; audit events; the `_WRITERS` and `_ACL_LOCKED` knobs; the claim knobs.
-classad `dbrpc`: write kind in `TableWritable`. HA ordering and replay. htcondor-iri claims its
-tables.
+**Tests.**
 
-**Phase 2 — table-level reads and Decrypt.** classad `dbrpc`: `TableAccess`, the read inventory,
-per-table private visibility, `ErrTableNotReadable`, watch termination on change. `_READERS` and
-`_DECRYPT` knobs. Flight builds options through the server. Mixed-version refusal (§10.2).
-
-**Phase 3 — row scope.** Predicate injection and residual check, watch filtering, diagnostics
-gating, `acl`-provenance index, derivative ACL inheritance, `_ROW_SCOPE` knob.
-
-**Phase 4 — lint depth.** Writer counting, HA digests, derivative checks, archive filter checks.
-
-### Tests
-
-- **Parity.** With no ACL configured, `ServeOptionsFor` for every level equals today's (golden),
-  and the existing authorization and owner suites pass unchanged.
-- **Precedence matrix.** Every combination of in-process / config / stored for each field, the
-  resulting effective ACL and its sources; table-driven, like `owners_test.go`.
+- **Parity.** With nothing configured, `ServeOptionsFor` for every level equals today's (golden),
+  and the existing authorization and owner suites pass unchanged. Safe mode on with stored records
+  present gives the same golden answers.
+- **Grammar.** Round trip: every statement `.acl` prints re-parses to the record it came from.
+  Fuzz the parser with the new statements, and the `HTCONDORDB_TABLE_*` suffix parser (every
+  generated knob maps to exactly one table and field).
+- **Precedence matrix.** Every combination of in-process, config and stored sources for owner,
+  lock and privileges; table-driven, like `owners_test.go`.
 - **Identity matching.** Entries against identities and hosts, checked against `authz.Policy`
-  directly, as `owner_identity_test.go` does; `SameUser` cases for row scope (user case, domain
-  case, missing `@`, non-string values).
-- **Config parser.** Fuzz the `HTCONDORDB_TABLE_*` suffix parser: every generated knob maps to
-  exactly one (table, field).
-- **Inventory.** A test enumerates every `dbrpc` opcode and fails if one is in neither the read
-  nor the write inventory nor an explicit "names no table" list.
-- **Differential (row scope).** For random tables, identities and requests, the answer a scoped
-  session gets equals the answer a full reader gets from a copy of the table holding only the
-  visible rows. Drive it with classad's `aggfuzz` generators for aggregates, `GROUP BY` and TopK,
-  and the repl join-arm suites for joins. The same harness checks `Decrypt` against a redacted
-  copy.
-- **Watch.** Random upsert/delete sequences that move rows in and out of scope; the client's
-  materialized copy must equal a scoped query at the end.
+  directly, as `owner_identity_test.go` does; `same_user` cases (user case, domain case, missing
+  `@`, non-strings).
+- **Inventory.** Enumerates every `dbrpc` opcode and fails if one is in neither inventory nor the
+  "names no table" list.
+- **Differential.** For random tables, identities, policies and requests, a session's answer
+  equals a full reader's answer on a copy of the table holding only the rows the bound policies
+  admit, with private attributes redacted unless `DECRYPT`. classad's `aggfuzz` generators drive
+  aggregates, `GROUP BY` and TopK; the repl join-arm suites drive joins.
+- **Policy fuzzing.** Random policy expressions from the allowed grammar over random rows: the
+  pushed-down plan (index probe plus residual) admits exactly the rows a per-row evaluation does;
+  refused constructs (`time()`, `eval()`, user functions, `TARGET.`) are always refused; write
+  sequences never leave a row that fails `WITH CHECK` for the writer.
+- **Watch.** Random upsert/delete sequences that move rows in and out of view; the client's copy
+  equals a policy-bound query at the end.
+- **Impersonation.** For random query texts issued as a service acting for U, results are a
+  subset of U's differential answer; an older server refuses the acting opcode; safe mode refuses
+  `SET ROLE`.
 - **Claim races.** N concurrent claims, standalone and in a 3-node consistent cluster with a forced
   leader change mid-claim: exactly one owner, one `acl.changed` event.
-- **HA.** Set on the leader, enforced on the follower after replication; a promoted follower keeps
-  the ACLs; an old-version follower blocks read-side `set`.
+- **HA mixed-version.** A change on the leader is enforced on the follower after replication; a
+  promoted follower keeps it; a non-announcing member blocks read-narrowing statements; a
+  non-announcing follower is refused replication once read-side rules exist.
 - **Adoption.** A pre-existing foreign `table_acls` is not adopted and the daemon still starts.
-- **Audit.** Every mutation and refusal yields exactly one journal record with before/after.
+- **Audit.** Every change and refusal yields exactly one journal record with both identities.
 
-## 12. Open questions for Brian
+## 16. Open questions for Brian
 
-1. **May an owner set `Readers` and `RowScope`?** Recommended yes, unless `Locked`: the default is
-   already "every READ identity", so an owner can only narrow it, and `lock` takes it away. The
-   alternative is ADMINISTRATOR-only, which makes a service unable to protect its own per-user rows
-   without a human.
-2. **Claim existing unowned tables by default?** Recommended yes (§6.1: no power beyond WRITE).
-   The alternative is new names only, which forces iri's existing deployments through an admin.
-3. **Watch under a scope:** deliver deletes for every key (recommended, stateless) or keep a
-   per-watch set of delivered keys so deletes of never-visible rows are suppressed (costs memory
-   per watch and loses its state on resume).
-4. **Rows without the scope attribute** are hidden from scoped sessions. `iri_metrics` mixes
-   per-user and instance rows; recommended: iri moves per-user rows to their own table rather than
-   adding a "missing attribute is public" option.
-5. **ADMINISTRATOR subject to `Readers`?** Recommended yes (§2.2).
-6. **`jobs`/`history` scope attribute:** `User:fqu` (recommended) or `Owner:user`.
-7. **Mixed-version HA:** add the follower/member announcement and refuse read-side `set` while an
-   old member is connected (recommended), or document the upgrade order only.
-8. **Command vs `dbrpc` admin actions:** a separate command (recommended, §5.1), at the cost of the
-   REPL dialing a second connection for `.acl`.
+1. **Watch deletes under policies:** deliver deletes for every key (stateless; a subscriber sees
+   the keys of deleted rows it never saw) or keep a per-watch set of delivered keys (memory per
+   watch, lost on resume).
+2. **A stock policy for `jobs` and `history`:** ship `same_user(User, current_user())` as a
+   documented template only, or as a one-statement opt-in (`ALTER TABLE jobs ENABLE ROW LEVEL
+   SECURITY` with a built-in policy present but inert until enabled).
+3. **Clock functions in policies:** refused in phase 2; a "visible for 30 days" rule would need
+   them, and would make rows leave a watch's view with no event to carry it.
+4. **User functions in policies:** allow later if a policy pins the function's instance checksum
+   (stored-user-functions.md §2), or keep them out.
+5. **`DECRYPT` at ADMINISTRATOR:** DAEMON-only as proposed, or also ADMINISTRATOR.
+6. **One connection for ACL statements:** keep `DBTableACL` (proposed) or later route them through
+   a `dbrpc` extension hook to save the REPL's second dial.
