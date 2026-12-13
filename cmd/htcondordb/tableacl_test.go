@@ -461,8 +461,12 @@ func TestACLLeaderFollowerReplication(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() { _ = r.Run(ctx) }()
+	// An unverified follower also refuses bob, so wait for the finalized state itself, not
+	// only for the refusal.
 	aclWaitUntil(t, 20*time.Second, "the follower enforces the replicated ACL", func() bool {
-		return !follower.svc.ACLs().AccessFor(server.LevelWrite, peerOf(aclBob))("unowned").Select
+		mode, _ := follower.svc.ACLs().Finalization()
+		return mode == server.StoredFinalized &&
+			!follower.svc.ACLs().AccessFor(server.LevelWrite, peerOf(aclBob))("unowned").Select
 	})
 	if mode, _ := follower.svc.ACLs().Finalization(); mode != server.StoredFinalized {
 		t.Errorf("the follower is %s, not finalized", mode)
