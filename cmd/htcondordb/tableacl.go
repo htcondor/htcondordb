@@ -176,6 +176,31 @@ func dropStrayCatalogTables(cat *db.Catalog, log *slog.Logger) {
 	}
 }
 
+// forgetRestoredACLs empties table_acls after HTCONDORDB_RESTORE_FILE loaded the catalog of a
+// consistent member, before raft starts. table_acls there is raft state -- the rows of Finalize
+// entries and ACL statement batches -- which raft's start-up restore and log replay rebuild, so the
+// backup's rows, whoever wrote them, never become this member's rules.
+func forgetRestoredACLs(cat *db.Catalog, log *slog.Logger) error {
+	d, ok := cat.Table(server.TableACLsTable)
+	if !ok {
+		return nil
+	}
+	keys := d.Keys()
+	if len(keys) == 0 {
+		return nil
+	}
+	tx := d.Begin()
+	for _, k := range keys {
+		tx.DestroyClassAd(k)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("table ACLs: emptying the restored %s: %w", server.TableACLsTable, err)
+	}
+	log.Warn("table ACLs: a consistent member takes "+server.TableACLsTable+" from raft, not from a restore file; "+
+		"its restored rows were removed", "rows", len(keys))
+	return nil
+}
+
 // claimACLTable makes table_acls the daemon's: no session writes its rows, creates or drops it.
 func claimACLTable(owners *server.TableOwners) error {
 	return owners.Claim(server.OwnerACL, []string{server.TableACLsTable})

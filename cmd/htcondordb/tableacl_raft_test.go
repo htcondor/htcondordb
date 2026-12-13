@@ -287,3 +287,59 @@ func TestACLRaftRestartNoWideWindow(t *testing.T) {
 		t.Error("a table no rule names is refused after the replay")
 	}
 }
+
+// TestACLRaftRestoreFileRowsNotAdopted: a restore file loaded into a consistent member before raft
+// starts (HTCONDORDB_RESTORE_FILE) does not bring its table_acls rows into the member's rules, even
+// though the member has finalized: raft rebuilds table_acls, and the member's own rules return.
+func TestACLRaftRestoreFileRowsNotAdopted(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), false)
+	dataDir := t.TempDir()
+	h := &haRuntime{aclStore: n.store, members: haMembersOf(t, aclDmn)}
+	coord := startRaftNode(t, n, h, dataDir, nil)
+	if _, err := coord.WaitForLeader(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	h.attachCoordinator(coord)
+	h.raftACLRound(coord, noVoters)
+	writeRow(t, n.svc, "secrets", "k", `Owner = "alice"`)
+	n.mustRun(t, "REVOKE SELECT ON secrets FROM PUBLIC", aclDmn, server.LevelDaemon)
+	_ = coord.Close()
+
+	// A backup from a daemon without table ACLs, whose table_acls a client wrote.
+	other := newACLNode(t, t.TempDir(), false)
+	rec := &server.ACLRecord{Table: "loot", Grants: map[string]server.Grant{aclBob: {Privileges: server.PrivAll | server.PrivDecrypt}}}
+	writeRow(t, other.svc, server.TableACLsTable, server.ACLKey("loot"), rec.Ad().MarshalOld())
+	writeRow(t, other.svc, "loot", "k", `A = 1`)
+	var buf bytes.Buffer
+	if err := other.svc.Catalog().Snapshot(&buf); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start-up of a new process: the restore file, then raft.
+	n.store.fsmRecord, n.store.caughtUp = nil, nil
+	n.store.coord = func() *consistent.Coordinator { return nil }
+	if err := n.svc.Catalog().Restore(bytes.NewReader(buf.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	if err := forgetRestoredACLs(n.svc.Catalog(), quietLog()); err != nil {
+		t.Fatal(err)
+	}
+	replayed := make(chan struct{}, 1)
+	coord = startRaftNode(t, n, h, dataDir, func() { replayed <- struct{}{} })
+	h.attachCoordinator(coord)
+	select {
+	case <-replayed:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the restarted node did not replay its log")
+	}
+	wantMode(t, "after the restart", n, server.StoredFinalized)
+	if acc := n.svc.ACLs().AccessFor(server.LevelRead, peerOf(aclBob))("loot"); acc.Decrypt {
+		t.Errorf("a grant from the restore file applied: %+v", acc)
+	}
+	if n.svc.ACLs().Record("loot") != nil {
+		t.Error("the restore file's record is in the registry")
+	}
+	if bobSelects(n, "secrets") {
+		t.Error("the member's own rule did not come back from raft")
+	}
+}

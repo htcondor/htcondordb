@@ -417,6 +417,11 @@ func run() error {
 			return fmt.Errorf("restore-on-startup from %s: %w", restoreFile, rerr)
 		} else if restored {
 			log.Info(logging.DestinationGeneral, "restored database from snapshot", "file", restoreFile)
+			if ha.mode == modeConsistent {
+				if ferr := forgetRestoredACLs(svc.Catalog(), d.Slog()); ferr != nil {
+					return ferr
+				}
+			}
 		}
 	}
 
@@ -429,8 +434,9 @@ func run() error {
 	if oerr := claimACLTable(svc.Owners()); oerr != nil {
 		return oerr
 	}
-	// A restored table_acls applies only when its meta row carries this daemon's finalization: a
-	// snapshot from before table ACLs, or from another daemon, does not.
+	// A restored table_acls applies, on standalone and leader-follower, only when its meta row
+	// carries this node's finalization: a snapshot from before table ACLs, or from another daemon,
+	// does not. A consistent member removed it above; raft rebuilds it.
 	aclEnf := &aclEnforcement{acls: svc.ACLs(), audit: d.Audit(), log: d.Slog()}
 	if aerr := aclEnf.apply(cfg); aerr != nil {
 		return aerr

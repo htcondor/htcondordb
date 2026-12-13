@@ -740,7 +740,8 @@ finalization:
   until the log replays a table's rows can be present without its rule. A member that cannot reach
   a quorum stays closed until it does; one whose last entry was never committed (a crashed leader's
   tail that the next leader overwrote) stays closed until the cluster commits a write at or past
-  that index. Finalization needs
+  that index. `HTCONDORDB_RESTORE_FILE` on a member, which loads the catalog before raft starts,
+  does not load `table_acls`: it is emptied after the restore, and raft rebuilds it. Finalization needs
   `HTCONDORDB_HA_MEMBERS` (§14).
 
   The FSM does not re-check the voter set when it applies Finalize: raft hands an FSM its
