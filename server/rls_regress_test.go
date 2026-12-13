@@ -143,7 +143,7 @@ func TestPolicyClockThroughRecords(t *testing.T) {
 	for _, e := range []string{
 		`[a = 1].CurrentTime > 5`, `[a = 1]["CurrentTime"] > 5`, `[a = 1].currenttime > 5`,
 		`{[a = 1]}[0].CurrentTime > 5`, `Rec.CurrentTime > 5`, `Rec["CurrentTime"] > 5`, `Rec[Name] > 5`,
-		`1e999 > 0`, `X > -1e999`, `[a = 1].a == 1`,
+		`1e999 > 0`, `X > -1e999`, `[a = 1].a == 1`, `X == [a = 1]`, `size([a = 1]) > 0`,
 	} {
 		if c, err := CheckPolicyExpr(e); err == nil {
 			t.Errorf("%q accepted as %q", e, c)

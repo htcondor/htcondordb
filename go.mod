@@ -16,11 +16,11 @@ go 1.26.0
 toolchain go1.27.0
 
 require (
-	github.com/PelicanPlatform/classad v0.54.2-0.20261213151837-0bf810eeacdb
+	github.com/PelicanPlatform/classad v0.54.2-0.20261213160203-0192b90a2abf
 	github.com/PelicanPlatform/classad/changefeed v0.54.1
 	github.com/PelicanPlatform/classad/collections v0.54.1
 	github.com/PelicanPlatform/classad/db v0.54.1
-	github.com/PelicanPlatform/classad/dbrpc v0.54.2-0.20261213151837-0bf810eeacdb
+	github.com/PelicanPlatform/classad/dbrpc v0.54.2-0.20261213160203-0192b90a2abf
 	github.com/PelicanPlatform/classad/wasmudf v0.54.1
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/chzyer/readline v1.5.1
