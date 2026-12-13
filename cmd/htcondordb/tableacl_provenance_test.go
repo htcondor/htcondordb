@@ -74,7 +74,7 @@ func TestACLFollowerIgnoresClientWrittenACLs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cat.Close()
+	defer func() { _ = cat.Close() }()
 	writeRowCat(t, cat, "secrets", "k", "Owner = \"alice\"")
 	clientWrittenACLs(t, cat)
 	old := dbrpc.NewServerCatalog(cat)
@@ -255,6 +255,6 @@ func (n *aclNode) client(t *testing.T, level server.Level, user string) *dbrpc.C
 	opts := n.svc.ServeOptionsFor(level, peerOf(user))
 	go func() { _ = n.svc.RPC().ServeConnOpts(dbrpc.NewStreamConn(sp), opts) }()
 	c := dbrpc.NewClient(dbrpc.NewStreamConn(cp), dbrpc.WithPeerSessionAttrs(dbrpc.ServerSessionAttrs()))
-	t.Cleanup(func() { c.Close() })
+	t.Cleanup(func() { _ = c.Close() })
 	return c
 }

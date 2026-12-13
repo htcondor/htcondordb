@@ -764,7 +764,7 @@ func (n *aclNode) sessionClient(t *testing.T, level server.Level, peer server.Pe
 		_ = n.svc.RPC().ServeConnOpts(dbrpc.NewStreamConn(sp), opts)
 	}()
 	c := dbrpc.NewClient(dbrpc.NewStreamConn(cp), dbrpc.WithPeerSessionAttrs(dbrpc.ServerSessionAttrs()))
-	t.Cleanup(func() { c.Close() })
+	t.Cleanup(func() { _ = c.Close() })
 	return c
 }
 
@@ -809,7 +809,7 @@ func TestACLReplicationMembersAreReplicas(t *testing.T) {
 	cancel()
 	for range ch {
 	}
-	replica.Close()
+	_ = replica.Close()
 	aclWaitUntil(t, 10*time.Second, "the replica is forgotten once it closes", func() bool { return m.narrowGate() == nil })
 }
 

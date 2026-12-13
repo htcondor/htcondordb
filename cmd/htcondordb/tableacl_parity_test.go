@@ -53,7 +53,7 @@ func (n *aclNode) legacyClient(t *testing.T, level server.Level, peer server.Pee
 	cp, sp := net.Pipe()
 	go func() { _ = n.svc.RPC().ServeConnOpts(dbrpc.NewStreamConn(sp), opts) }()
 	c := dbrpc.NewClient(dbrpc.NewStreamConn(cp), dbrpc.WithPeerSessionAttrs(dbrpc.ServerSessionAttrs()))
-	t.Cleanup(func() { c.Close() })
+	t.Cleanup(func() { _ = c.Close() })
 	return c
 }
 
@@ -86,7 +86,7 @@ func TestACLParityWireNothingConfigured(t *testing.T) {
 				t.Errorf("%s %s = %v, before table ACLs %v", level, list.name, got, want)
 			}
 			if list.name == "Tables" && slices.Contains(got, server.TableACLsTable) != (level == server.LevelDaemon) {
-				t.Errorf("%s Tables = %v: table_acls listed %v", level, got, !(level == server.LevelDaemon))
+				t.Errorf("%s Tables = %v: table_acls listed %v", level, got, level != server.LevelDaemon)
 			}
 		}
 		for _, table := range []string{"unowned", "mirror", "hist", "byowner"} {
