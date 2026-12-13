@@ -9,7 +9,6 @@ import (
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/hashicorp/raft"
 	"github.com/htcondor/golang-htcondor/audit"
-	"github.com/htcondor/htcondordb/ha/consistent"
 	"github.com/htcondor/htcondordb/server"
 )
 
@@ -130,7 +129,7 @@ func (ac *aclController) executeImpersonation(st server.ACLStatement, caller ser
 	if ch.After == nil {
 		return ch, nil
 	}
-	if err := ac.store.writeRows(map[string]*classad.ClassAd{server.ImpersonationKey(ch.Grantee): ch.After.Ad()}); err != nil {
+	if err := ac.store.write(nil, ch.After); err != nil {
 		if errors.Is(err, raft.ErrNotLeader) || errors.Is(err, raft.ErrLeadershipLost) {
 			return nil, &server.ACLError{Code: server.CodeNotLeader, Msg: "leadership changed while storing the grant (" +
 				err.Error() + "); send the statement to the new leader"}
@@ -138,38 +137,6 @@ func (ac *aclController) executeImpersonation(st server.ACLStatement, caller ser
 		return nil, fmt.Errorf("storing the grant: %w", err)
 	}
 	return ch, nil
-}
-
-// writeRows stores rows of table_acls by key in one step, as write does records, and waits for the
-// registry to show them.
-func (s *aclStore) writeRows(rows map[string]*classad.ClassAd) error {
-	if len(rows) == 0 {
-		return nil
-	}
-	d, have := s.cat.Table(server.TableACLsTable)
-	if !have {
-		return errors.New(server.TableACLsTable + " does not exist; table ACLs are not finalized")
-	}
-	if coord := s.coord(); coord != nil {
-		b := &consistent.Batch{}
-		for k, ad := range rows {
-			b.Ops = append(b.Ops, consistent.Op{Kind: consistent.OpNewClassAd, Table: server.TableACLsTable,
-				Key: k, Value: ad.MarshalOld()})
-		}
-		if err := coord.Apply(b); err != nil {
-			return err
-		}
-	} else {
-		tx := d.Begin()
-		for k, ad := range rows {
-			tx.NewClassAd(k, ad)
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-	}
-	s.reload()
-	return nil
 }
 
 // roleAuditor records acting decisions (server.RoleEvent) in the audit journal and the log.

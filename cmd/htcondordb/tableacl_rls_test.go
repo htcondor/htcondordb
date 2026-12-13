@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/htcondor/htcondordb/ha/consistent"
 	"github.com/htcondor/htcondordb/server"
 )
 
@@ -73,5 +74,36 @@ func TestRLSOverDBTableACL(t *testing.T) {
 		if ok, code, _ := u.run(t, sql, aclDmn, server.LevelDaemon); ok || code != server.CodeNotFinalized {
 			t.Errorf("%s before finalization: ok=%v code=%s", sql, ok, code)
 		}
+	}
+}
+
+// TestRLSRaft: on a consistent member, policies and IMPERSONATE grants land through the ACL
+// statement path, and an impersonation row a client writes into table_acls outside it does not.
+func TestRLSRaft(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), false)
+	coord, h := singleRaftNode(t, n)
+	h.raftACLRound(coord, noVoters)
+	wantMode(t, "finalized", n, server.StoredFinalized)
+	writeRow(t, n.svc, "jobs", "k", `User = "bob@ap.example"`)
+	n.mustRun(t, "ALTER TABLE jobs ENABLE ROW LEVEL SECURITY", aclDmn, server.LevelDaemon)
+	n.mustRun(t, `CREATE POLICY own ON jobs USING (same_user(User, current_user()))`, aclDmn, server.LevelDaemon)
+	n.mustRun(t, `GRANT IMPERSONATE ON USERS '*@ap.example' TO 'portal@ap.example'`, aclDmn, server.LevelDaemon)
+	n.store.reload()
+	if r := n.svc.ACLs().Record("jobs"); r == nil || !r.RLSEnabled || len(r.Policies) != 1 {
+		t.Fatalf("the policy did not land through raft: %+v", r)
+	}
+	portal := server.Identity{User: "portal@ap.example", Authenticated: true}
+	if err := n.svc.ACLs().MayImpersonate(portal, aclBob); err != nil {
+		t.Fatalf("the grant did not land through raft: %v", err)
+	}
+	// A client-proposed impersonation row is skipped.
+	rogue := &server.ImpersonationRecord{Grantee: "rogue@ap.example", Users: []string{"*@ap.example"}}
+	b := consistent.NewBatch().NewClassAdIn(server.TableACLsTable, server.ImpersonationKey(rogue.Grantee), rogue.Ad().MarshalOld())
+	if err := coord.Apply(b); err != nil {
+		t.Fatal(err)
+	}
+	n.store.reload()
+	if err := n.svc.ACLs().MayImpersonate(server.Identity{User: rogue.Grantee, Authenticated: true}, aclBob); err == nil {
+		t.Error("an impersonation row written outside the ACL statement path took effect")
 	}
 }

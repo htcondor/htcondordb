@@ -1027,8 +1027,8 @@ template; §17 records each.
    - `same_user(A, B)` with neither side known checks both forms and compares the user parts with
      `split`.
    - Bound sets are cached per record revision and identity, up to 4096 per record.
-10. **Fail closed.** A stored policy that fails the expression rules when it is loaded stays in the
-    record, marked invalid. Every command it covers then admits nothing for the sessions it
+10. **Fail closed.** A stored policy that fails the expression rules when it is loaded, or names
+    a role that is not `PUBLIC` or one identity, stays in the record, marked invalid. Every command it covers then admits nothing for the sessions it
     applies to. Lint reports it, and `htcondordb_policies.Valid` is false.
 11. **Paths.**
     - Every read opcode takes the `SELECT` expression into its constraint or filters per row.
@@ -1064,7 +1064,9 @@ template; §17 records each.
       before a transaction's first statement, and ends with it.
 14. **`IMPERSONATE` grants.**
     - Each is a row `i:<grantee>` of `table_acls`, under the same finalization as table records.
-      Statements before finalization are refused with `NotFinalized`.
+      It is written only by the ACL statement path (`aclStore.write`, an ACL batch in consistent
+      mode, which the FSM requires of any change to `table_acls`). Statements before
+      finalization are refused with `NotFinalized`.
     - The grantee is one `user@domain`. Entries are `user@domain` where either part may be a glob,
       with no host part or list separator.
     - Revoking every user keeps the row, so its revision carries on.

@@ -358,7 +358,7 @@ func (s *aclStore) readMember(c aclContents) server.StoredInput {
 	if c.unreadable {
 		s.log.Error("table ACLs: " + server.TableACLsTable + " holds a row that is not a record of the table its key names; it is ignored")
 	}
-	return server.StoredInput{Mode: server.StoredFinalized, Records: c.recs}
+	return server.StoredInput{Mode: server.StoredFinalized, Records: c.recs, Impersonations: c.imps}
 }
 
 // ensure finalizes table ACLs on a node that writes table_acls itself (standalone, a
@@ -550,12 +550,19 @@ func (s *aclStore) run(ctx context.Context) {
 }
 
 // write stores the After record of every change in one step and waits for the registry to show it.
-func (s *aclStore) write(changes []server.ACLChange) error {
-	var rows []*server.ACLRecord
+func (s *aclStore) write(changes []server.ACLChange, imps ...*server.ImpersonationRecord) error {
+	type row struct {
+		key string
+		ad  *classad.ClassAd
+	}
+	var rows []row
 	for _, c := range changes {
 		if c.After != nil {
-			rows = append(rows, c.After)
+			rows = append(rows, row{server.ACLKey(c.After.Table), c.After.Ad()})
 		}
+	}
+	for _, r := range imps { // IMPERSONATE grants: rows of their own, on the same path
+		rows = append(rows, row{server.ImpersonationKey(r.Grantee), r.Ad()})
 	}
 	if len(rows) == 0 {
 		return nil
@@ -568,7 +575,7 @@ func (s *aclStore) write(changes []server.ACLChange) error {
 		b := &consistent.Batch{ACL: true}
 		for _, r := range rows {
 			b.Ops = append(b.Ops, consistent.Op{Kind: consistent.OpNewClassAd, Table: server.TableACLsTable,
-				Key: server.ACLKey(r.Table), Value: r.Ad().MarshalOld()})
+				Key: r.key, Value: r.ad.MarshalOld()})
 		}
 		if err := coord.Apply(b); err != nil {
 			return err
@@ -576,7 +583,7 @@ func (s *aclStore) write(changes []server.ACLChange) error {
 	} else {
 		tx := d.Begin()
 		for _, r := range rows {
-			tx.NewClassAd(server.ACLKey(r.Table), r.Ad())
+			tx.NewClassAd(r.key, r.ad)
 		}
 		if err := tx.Commit(); err != nil {
 			return err
