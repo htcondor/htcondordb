@@ -752,6 +752,14 @@ writer keeps the table). Audit tables written by an audit collector keep
   upgraded follower sees records that arrived before it ran an ACL-aware build. A change takes
   effect on a follower when its row replicates (normally under a second).
 - **consistent.** An ACL statement is a raft batch on `table_acls`, proposed by the leader.
+  Known limit: row writes are decided on the leader before their batch is proposed, against the
+  leader's store at that moment (dbrpc `refuseCommitAccess`, the `DBControl` batch gate). A key
+  read as absent there can be created by another writer before the batch applies, and the batch
+  then replaces it, so a writer holding `INSERT` but not `UPDATE` can overwrite a row created in
+  that window. Closing it needs the decision in the FSM's apply, as an insert-if-absent op: a raft
+  log change that every member must understand before a leader emits it, so it waits for an
+  announced member capability (follow-up). Leader-follower and standalone commits are exact: the
+  store's optimistic commit refuses a key changed since the transaction read it.
 - **Config differs per node.** Owners and locks from config are per node; stored records are
   cluster-wide. Lint compares a digest of the effective ACL across members.
 - **Federation.** ACLs are not federated. A hub's tables are owned by the hub, and their grants
