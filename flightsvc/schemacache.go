@@ -52,6 +52,9 @@ type schemaKey struct {
 	table string
 	// private is whether the deriving session saw private attributes.
 	private bool
+	// who is the identity and host of the deriving session when its reads are decided per table
+	// (Scope); "" when they are decided by level alone, which private already captures.
+	who string
 }
 
 type schemaEntry struct {

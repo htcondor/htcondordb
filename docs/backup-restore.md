@@ -532,6 +532,8 @@ What a restore does, precisely:
   the new state. Expect a burst of downstream re-ingest after a restore.
 - If the snapshot names a table that exists on the target as an *archive*, the
   restore of that section fails.
+- On a `consistent` member, `table_acls` is not taken from the snapshot: it is
+  emptied after the restore, and raft rebuilds it from its own snapshot and log.
 
 ### Restoring archives
 

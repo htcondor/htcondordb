@@ -157,18 +157,27 @@ func project(decisions []arrowtype.Decision, cols []string) ([]arrowtype.Decisio
 // tableSchema derives a table's Arrow schema from a measurement of what its attributes hold.
 // It returns the decisions too, so a caller can report which attributes got no column.
 func (s *Server) tableSchema(ctx context.Context, table string) (*arrow.Schema, []arrowtype.Decision, error) {
-	db, _, private, release, err := s.dbFor(ctx)
+	db, _, scope, release, err := s.dbFor(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer release()
-	return s.tableSchemaWith(ctx, db, table, private)
+	return s.tableSchemaWith(ctx, db, table, scope)
 }
 
 // tableSchemaWith is tableSchema on a client the caller already holds, so a handler that makes
 // several calls on one session does not open a session per call.
-func (s *Server) tableSchemaWith(ctx context.Context, db *dbrpc.Client, table string, private bool) (*arrow.Schema, []arrowtype.Decision, error) {
-	key := schemaKey{table: table, private: private}
+func (s *Server) tableSchemaWith(ctx context.Context, db *dbrpc.Client, table string, scope Scope) (*arrow.Schema, []arrowtype.Decision, error) {
+	if scope.perTable() {
+		// Whether this session may read the table is the server's to say, a cache hit or not: a
+		// schema names what the table holds. A primary-key lookup is the cheapest read the server
+		// decides exactly as it decides a query, views' base tables included.
+		if _, err := db.PrimaryKey(ctx, table); errors.Is(err, dbrpc.ErrTableNotReadable) {
+			return nil, nil, err
+		}
+	}
+	private := scope.private(table)
+	key := scope.key(table)
 	if schema, decisions, ok := s.schemas.get(key); ok {
 		return schema, decisions, nil
 	}
@@ -553,12 +562,12 @@ func (s *Server) doGetQuery(ctx context.Context, stmt string, bound *args, pinne
 		return nil, nil, status.Errorf(codes.ResourceExhausted,
 			"too many concurrent Flight streams (limit %d); retry shortly", cap(s.streams))
 	}
-	db, local, private, release, err := s.dbFor(ctx)
+	db, local, scope, release, err := s.dbFor(ctx)
 	if err != nil {
 		slot()
 		return nil, nil, err
 	}
-	_, allDecisions, err := s.tableSchemaWith(ctx, db, table, private)
+	_, allDecisions, err := s.tableSchemaWith(ctx, db, table, scope)
 	if err != nil {
 		release()
 		slot()

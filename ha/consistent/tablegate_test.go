@@ -26,7 +26,7 @@ func TestApplyRefusesReadOnlyTable(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp := classad.New()
-		c.handleApply(req, resp, c.cfg.TableWritable) // a nil raft would panic if the batch got as far as Apply
+		c.handleApply(req, resp, c.cfg.TableWritable, nil) // a nil raft would panic if the batch got as far as Apply
 		if ok, _ := resp.EvaluateAttrBool(AttrResult); ok {
 			t.Fatalf("%s: batch applied, want refused", name)
 		}
@@ -49,7 +49,7 @@ func TestApplyPerConnectionGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	other := owners.WriteGate(server.Peer{User: "alice@pool.example", Authenticated: true})
+	other := owners.WriteGate(server.NewPeer("", "alice@pool.example", "", true))
 	resp := c.HandleControlAs(req, other) // a nil raft would panic if the batch got as far as Apply
 	if ok, _ := resp.EvaluateAttrBool(AttrResult); ok {
 		t.Fatal("batch from another identity applied, want refused")
@@ -57,11 +57,11 @@ func TestApplyPerConnectionGate(t *testing.T) {
 	if e, _ := resp.EvaluateAttrString(AttrErrorString); !strings.Contains(e, `read-only table "audit"`) {
 		t.Errorf("error = %q", e)
 	}
-	unauth := owners.WriteGate(server.Peer{User: "auditd@pool.example"})
+	unauth := owners.WriteGate(server.NewPeer("", "auditd@pool.example", "", false))
 	if _, refused := c.firstReadOnlyTable(b, unauth); !refused {
 		t.Error("batch from an unauthenticated peer naming the owner admitted")
 	}
-	owner := owners.WriteGate(server.Peer{User: "auditd@pool.example", Authenticated: true})
+	owner := owners.WriteGate(server.NewPeer("", "auditd@pool.example", "", true))
 	if tbl, refused := c.firstReadOnlyTable(b, owner); refused {
 		t.Errorf("batch from the owner refused on %q", tbl)
 	}

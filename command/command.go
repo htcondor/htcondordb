@@ -90,6 +90,16 @@ const (
 	// status needs only READ, through the ordinary session, because both are rows of the
 	// daemon-owned schedules table.
 	DBScheduleControl = Base + 8 // 74008
+
+	// DBTableACL carries the table ACL statements (GRANT, REVOKE, ALTER TABLE ... OWNER TO) and
+	// the questions about them (`.acl`, `.access explain`), via a ClassAd request/response
+	// protocol like DBScheduleControl. The REPL parses each statement; the daemon re-validates it
+	// and decides.
+	//
+	// READ, because who may run a statement depends on the table, not on a level: a table's owner
+	// at WRITE may grant on it, ADMINISTRATOR and DAEMON on any table, and DECRYPT only DAEMON.
+	// See server.TableACLs.Decide.
+	DBTableACL = Base + 9 // 74009
 )
 
 // HTCondorDB's commands take 74000-74499. 74500 and up are cedar's audit commands

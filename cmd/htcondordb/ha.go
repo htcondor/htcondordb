@@ -2,20 +2,22 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/hashicorp/raft"
 	cedarclient "github.com/htcondor/cedar/client"
 	"github.com/htcondor/cedar/message"
+	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
 	"github.com/htcondor/cedar/stream"
 	htcondor "github.com/htcondor/golang-htcondor"
 	"github.com/htcondor/golang-htcondor/config"
 	"github.com/htcondor/golang-htcondor/daemon"
 	"github.com/htcondor/golang-htcondor/logging"
-	"github.com/hashicorp/raft"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db"
@@ -49,6 +51,71 @@ type haRuntime struct {
 	// scheduleTrust learns, on a follower, the schedule_meta record that arrived from the
 	// leader, so this node adopts the replicated schedules if it is promoted.
 	scheduleTrust *schedule.TrustStore
+	// aclStore is the table-ACL store: it follows the leader's finalization on a follower, takes
+	// the raft leader's confirmation on a member, and in consistent mode proposes ACL writes
+	// through raft.
+	aclStore *aclStore
+	// members is HTCONDORDB_HA_MEMBERS: the identities of this cluster's HTCondorDB daemons. Empty,
+	// the HA control operations admit any DAEMON peer, and table ACLs are not finalized in HA.
+	members *server.Identities
+	// askVoter asks a raft voter, at its registered address, its table-ACL state; set by
+	// raftACLLoop.
+	askVoter *voterAsker
+}
+
+// knobHAMembers names the cluster's HTCondorDB daemons.
+const knobHAMembers = "HTCONDORDB_HA_MEMBERS"
+
+// isMember reports whether a connection at level from peer is one of this cluster's HTCondorDB
+// daemons: DAEMON, and named by HTCONDORDB_HA_MEMBERS. With the knob unset, any DAEMON peer
+// (as before table ACLs), which is also why table ACLs then stay unfinalized in HA.
+func (h *haRuntime) isMember(level server.Level, peer server.Peer) bool {
+	if level != server.LevelDaemon {
+		return false
+	}
+	if h.members.Empty() {
+		return true
+	}
+	return h.members.Admits(peer)
+}
+
+// writesLocally reports whether this node writes its own store: standalone, or a leader-follower
+// leader. A follower and a consistent member do not.
+func (h *haRuntime) writesLocally() bool {
+	switch h.mode {
+	case modeStandalone:
+		return true
+	case modeLeaderFollower:
+		return h.role == "leader"
+	}
+	return false
+}
+
+// aclNarrowGate is the mixed-version gate for statements that narrow reads: the connected
+// replication members (standalone, leader-follower leader) or the raft voters (consistent).
+func (h *haRuntime) aclNarrowGate(members *aclMembers) func() error {
+	return func() error {
+		if !h.olderFollowersConnect() {
+			// Standalone serves no followers; a consistent cluster runs statements only once it
+			// has finalized, which every voter supported, and refuses older members from then on.
+			return nil
+		}
+		return members.narrowGate()
+	}
+}
+
+// olderFollowersConnect reports whether a follower that predates table ACLs can replicate from this
+// node: a leader-follower leader.
+func (h *haRuntime) olderFollowersConnect() bool {
+	return h.mode == modeLeaderFollower && h.role != "follower"
+}
+
+// installSessionHook gives svc's DBSession and DBReplicate connections the replication hooks, on a
+// node that older followers can connect to.
+func (h *haRuntime) installSessionHook(svc *server.Service, members *aclMembers) {
+	if h.olderFollowersConnect() {
+		svc.SetSessionHook(members.sessionHook)
+	}
 }
 
 // detectHA reads the HA knobs and validates them.
@@ -57,7 +124,12 @@ func detectHA(cfg *config.Config) (*haRuntime, error) {
 	if mode == "" {
 		mode = modeStandalone
 	}
-	h := &haRuntime{mode: mode}
+	h := &haRuntime{mode: mode, askVoter: &voterAsker{}}
+	members, err := server.ParseIdentities(splitEntries(getStr(cfg, knobHAMembers)))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", knobHAMembers, err)
+	}
+	h.members = members
 	switch mode {
 	case modeStandalone:
 		return h, nil
@@ -103,6 +175,9 @@ func (h *haRuntime) start(ctx context.Context, d *daemon.Daemon, cfg *config.Con
 		return h.startFollower(ctx, d, cfg, svc)
 	case h.mode == modeConsistent:
 		return h.startConsistent(ctx, d, cfg, svc, srv, advertise, nodeAddr)
+	case h.mode == modeLeaderFollower:
+		h.registerReplicate(srv, svc)
+		return nil
 	default:
 		return nil
 	}
@@ -118,15 +193,36 @@ func (h *haRuntime) close() {
 // startFollower starts the leader-follower replicator against the configured
 // leader, feeding the local database.
 func (h *haRuntime) startFollower(ctx context.Context, d *daemon.Daemon, cfg *config.Config, svc *server.Service) error {
-	dial := func(dctx context.Context) (*dbrpc.Client, error) {
-		sec, err := htcondor.GetSecurityConfig(cfg, command.DBSession, "CLIENT")
+	connect := func(dctx context.Context, cmd int) (*cedarclient.HTCondorClient, error) {
+		sec, err := htcondor.GetSecurityConfig(cfg, cmd, "CLIENT")
 		if err != nil {
 			return nil, err
 		}
-		sec.Command = command.DBSession
+		sec.Command = cmd
 		sec.WantSessionAttrs = dbrpc.ClientSessionAttrNames()
-		cl, err := cedarclient.ConnectAndAuthenticate(dctx, h.leaderAddr, sec)
-		if err != nil {
+		return cedarclient.ConnectAndAuthenticate(dctx, h.leaderAddr, sec)
+	}
+	dial := func(dctx context.Context) (*dbrpc.Client, error) {
+		// An identified replication session first: the hello states this follower's table-ACL
+		// support, and the reply carries the leader's finalization, which this follower follows.
+		// A leader that predates table ACLs, or that refuses the hello, gets a plain session, and
+		// this follower then applies no stored rule it cannot establish.
+		cl, err := connect(dctx, command.DBReplicate)
+		if err == nil {
+			var resp *classad.ClassAd
+			if resp, err = replicationHello(dctx, cl); err == nil {
+				h.takeHelloReply(resp)
+				return dbrpc.NewClient(dbrpc.NewCedarConn(ctx, cl.GetStream()),
+					dbrpc.WithPeerSessionAttrs(dbpeer.Attrs(cl))), nil
+			}
+			_ = cl.Close()
+		}
+		d.Logger().Warn(logging.DestinationGeneral, "replication hello not answered; replicating over a plain session, "+
+			"and stored table ACLs replicated from the leader are not applied", "leader", h.leaderAddr, "err", err.Error())
+		if h.aclStore != nil {
+			h.aclStore.setLeaderWord(helloFailed(err))
+		}
+		if cl, err = connect(dctx, command.DBSession); err != nil {
 			return nil, err
 		}
 		// Closing the dbrpc client closes the underlying CEDAR stream, releasing
@@ -143,10 +239,19 @@ func (h *haRuntime) startFollower(ctx context.Context, d *daemon.Daemon, cfg *co
 		// schedule_meta before schedules, so a promoted follower never holds schedule rows
 		// without the record that the scheduler created their table.
 		Order: schedule.ReplicationOrder(),
+		// table_acls ahead of every other table, so this follower never serves a table's rows
+		// before it holds the table's ACL.
+		First: []string{server.TableACLsTable},
+		// The catalog tables are computed per node; a leader does not list them, and one that
+		// did would not let them be watched.
+		Skip: server.IsCatalogTable,
 		// Trust the schedule_meta record the leader sent: only its daemon writes it there. It is
 		// re-read in every session, so a follower upgraded after the record arrived sees it too.
 		OnUpsert: h.observeReplicated,
-		Replay:   schedule.ReplicationReplay(),
+		// The table ACLs follow a change to table_acls before the replicator applies anything
+		// else: table_acls is First, so no row of a narrowed table lands before its rule does.
+		OnChange: h.aclTableChanged,
+		Replay:   append(schedule.ReplicationReplay(), server.TableACLsTable),
 	})
 	if err != nil {
 		return err
@@ -160,12 +265,114 @@ func (h *haRuntime) startFollower(ctx context.Context, d *daemon.Daemon, cfg *co
 	return nil
 }
 
+// aclTableChanged re-reads table_acls, synchronously, when replication changed it.
+func (h *haRuntime) aclTableChanged(table string) {
+	if h.aclStore != nil && strings.EqualFold(table, server.TableACLsTable) {
+		h.aclStore.reload()
+	}
+}
+
 // observeReplicated hands a replicated row to the schedule trust store.
 func (h *haRuntime) observeReplicated(table, key string, ad *classad.ClassAd) error {
 	if h.scheduleTrust == nil {
 		return nil
 	}
 	return h.scheduleTrust.ObserveReplicated(table, key, ad)
+}
+
+// helloFailed is what a follower knows of its leader when the replication hello failed with err. A
+// leader that does not know DBReplicate predates table ACLs: no stored rule of its is legitimate,
+// and the follower ignores them as the leader does. Any other failure says nothing, and the
+// follower refuses, below DAEMON, the tables replicated rules name until a hello succeeds.
+func helloFailed(err error) leaderWord {
+	var ae *security.AuthorizationError
+	if errors.As(err, &ae) && ae.ReturnCode == "CMD_NOT_FOUND" {
+		return leaderWord{known: true, mode: server.StoredUnfinalized}
+	}
+	return leaderWord{}
+}
+
+// replicationHello sends this follower's hello on a DBReplicate connection and returns the
+// leader's accepting reply.
+func replicationHello(ctx context.Context, cl *cedarclient.HTCondorClient) (*classad.ClassAd, error) {
+	req := classad.New()
+	req.InsertAttr(attrHelloVersion, server.ACLProtocolVersion)
+	s := cl.GetStream()
+	out := message.NewMessageForStream(s)
+	if err := out.PutClassAd(ctx, req); err != nil {
+		return nil, err
+	}
+	if err := out.FinishMessage(ctx); err != nil {
+		return nil, err
+	}
+	resp, err := message.NewMessageFromStream(s).GetClassAd(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if ok, _ := resp.EvaluateAttrBool("Ok"); !ok {
+		msg, _ := resp.EvaluateAttrString("Error")
+		return nil, fmt.Errorf("the leader refused the replication hello: %s", msg)
+	}
+	return resp, nil
+}
+
+// registerReplicate serves DBReplicate on a leader-follower leader: the follower's hello, then a
+// dbrpc session the HA layer knows as an identified replica.
+func (h *haRuntime) registerReplicate(srv *cedarserver.Server, svc *server.Service) {
+	srv.Handle(command.DBReplicate, func(hctx context.Context, c *cedarserver.Conn) error {
+		req, err := message.NewMessageFromStream(c.Stream).GetClassAd(hctx)
+		if err != nil {
+			return err
+		}
+		level, peer := svc.LevelAndPeer(c)
+		resp, ok := h.replicateHello(req, level, peer)
+		out := message.NewMessageForStream(c.Stream)
+		if err := out.PutClassAd(hctx, resp); err != nil {
+			return err
+		}
+		if err := out.FinishMessage(hctx); err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		v, _ := req.EvaluateAttrInt(attrHelloVersion)
+		return svc.ServeReplicaVersion(hctx, c, int(v))
+	}, "DAEMON")
+}
+
+// aclRole is how this node holds table_acls (aclStore.role).
+func (h *haRuntime) aclRole() aclRole {
+	switch {
+	case h.mode == modeConsistent:
+		return roleMember
+	case h.mode == modeLeaderFollower && h.role == "follower":
+		return roleFollower
+	}
+	return roleWriter
+}
+
+// exchangeAd sends one ClassAd request on cmd to addr and returns the response.
+func exchangeAd(ctx context.Context, cfg *config.Config, addr string, cmd int, req *classad.ClassAd) (*classad.ClassAd, error) {
+	sec, err := htcondor.GetSecurityConfig(cfg, cmd, "CLIENT")
+	if err != nil {
+		return nil, err
+	}
+	sec.Command = cmd
+	cl, err := cedarclient.ConnectAndAuthenticate(ctx, addr, sec)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = cl.Close() }()
+	s := cl.GetStream()
+	out := message.NewMessageForStream(s)
+	if err := out.PutClassAd(ctx, req); err != nil {
+		return nil, err
+	}
+	if err := out.FinishMessage(ctx); err != nil {
+		return nil, err
+	}
+	return message.NewMessageFromStream(s).GetClassAd(ctx)
 }
 
 // followerCursorFile is the directory where the follower persists its per-table stream
@@ -221,7 +428,7 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 		return cl.GetStream(), nil
 	}
 
-	coord, err := consistent.NewCoordinator(consistent.CoordinatorConfig{
+	coordCfg := consistent.CoordinatorConfig{
 		NodeID:      nodeID,
 		Advertise:   advertise,
 		Catalog:     svc.Catalog(),
@@ -231,14 +438,13 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 		Peers:       peers,
 		ClusterSize: configInt(cfg, "HTCONDORDB_RAFT_SIZE"),
 		Logger:      d.Slog(),
-		// A write batch over DBControl must not reach a table an in-process writer owns, any
-		// more than a dbrpc write may (server.Service.ServeOptions).
-		TableWritable: func(table string) bool { return svc.Owners().Writable(table, "") },
-	})
+	}
+	h.coordinatorHooks(svc, &coordCfg)
+	coord, err := consistent.NewCoordinator(coordCfg)
 	if err != nil {
 		return err
 	}
-	h.coord = coord
+	h.attachCoordinator(coord)
 
 	// Route client writes through raft: every committing transaction's ops become a
 	// table-qualified raft batch, applied by the FSM (the store's sole writer) once a
@@ -275,7 +481,11 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 		}
 		// A write batch is gated as this client's dbrpc writes are (server.Service.ServeOptionsFor):
 		// an identity-owned table admits it only when the client authenticated as an owner.
-		respAd := coord.HandleControlAs(reqAd, svc.Owners().WriteGate(server.PeerOf(c)))
+		// Row writes are decided by the table privileges, as over dbrpc (server.TableACLs).
+		peer := server.PeerOf(c)
+		level := svc.LevelOf(c)
+		caller := consistent.ControlCaller{Member: h.isMember(level, peer), Addr: c.RemoteAddr}
+		respAd := coord.HandleControlGated(reqAd, caller, nil, batchPrivilegeGate(svc, level, peer))
 		resp := message.NewMessageForStream(c.Stream)
 		if err := resp.PutClassAd(hctx, respAd); err != nil {
 			return err
@@ -293,6 +503,10 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 	// joiner. Explicit out-of-band registration (DBControl "register") still works and
 	// is complementary. Skipped on the bootstrap node and when no seed is configured
 	// (e.g. an explicit-Peers cluster, where membership is fixed at bootstrap).
+	// As leader, ask every voter its table-ACL support and finalize once all have it; confirm the
+	// finalization to voters that have not recorded it.
+	go h.raftACLLoop(ctx, cfg, coord)
+
 	if !configBool(cfg, "HTCONDORDB_RAFT_BOOTSTRAP") {
 		if seed := strings.TrimSpace(getStr(cfg, "HTCONDORDB_RAFT_SEED")); seed != "" {
 			h.startSelfJoin(ctx, d, cfg, nodeID, advertise, seed)
@@ -303,6 +517,62 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 		"node_id", nodeID, "advertise", advertise, "bootstrap", configBool(cfg, "HTCONDORDB_RAFT_BOOTSTRAP"),
 		"cluster_size", configInt(cfg, "HTCONDORDB_RAFT_SIZE"), "peers", len(peers))
 	return nil
+}
+
+// coordinatorHooks sets the parts of cc that tie the raft coordinator to this daemon's tables.
+func (h *haRuntime) coordinatorHooks(svc *server.Service, cc *consistent.CoordinatorConfig) {
+	// A write batch over DBControl must not reach a table an in-process writer owns, any
+	// more than a dbrpc write may (server.Service.ServeOptions).
+	cc.TableWritable = func(table string) bool { return svc.ACLs().Writable(table, "") }
+	if h.aclStore == nil {
+		return
+	}
+	store := h.aclStore
+	// Finalization is a raft entry: the FSM empties table_acls -- no rule written before it is
+	// legitimate -- writes its meta row, and records the finalization in its own state. Only ACL
+	// statement batches change table_acls after that. table_acls is re-read as soon as a batch or a
+	// snapshot restore changes it, and nothing below DAEMON is served while a restore runs.
+	cc.FinalizeTable, cc.FinalizeKey = server.TableACLsTable, server.ACLMetaKey
+	cc.FinalizeMeta = func(nonce string) *classad.ClassAd { return finalMetaAd(nonce, time.Time{}) }
+	cc.OnFinalize = func(string) { store.reload() }
+	cc.OnTableApplied = h.aclTableChanged
+	cc.BeforeRestore = func() {
+		store.loading.Store(true)
+		store.reload()
+	}
+	cc.AfterRestore = func() {
+		store.loading.Store(false)
+		store.reload()
+	}
+	cc.OnCaughtUp = store.reload
+	cc.ACLState = func() int { return consistent.TableACLVersion }
+}
+
+// attachCoordinator ties the ACL store to the raft coordinator: statements are proposed through
+// it on the leader, and the FSM's finalization record says whether table_acls applies.
+func (h *haRuntime) attachCoordinator(coord *consistent.Coordinator) {
+	h.coord = coord
+	if h.aclStore == nil {
+		return
+	}
+	s := h.aclStore
+	// Set under reloadMu: the FSM may already be reloading the store (OnCaughtUp, OnTableApplied).
+	s.reloadMu.Lock()
+	s.coord = func() *consistent.Coordinator { return coord }
+	s.writes = func() (bool, string) {
+		if coord.IsLeader() {
+			return true, ""
+		}
+		addr, _ := coord.LeaderAddr()
+		return false, addr
+	}
+	s.fsmRecord = func() (string, bool) {
+		r, ok := coord.FinalRecord()
+		return r.Nonce, ok
+	}
+	s.caughtUp = coord.CaughtUp
+	s.reloadMu.Unlock()
+	s.reload()
 }
 
 // startSelfJoin launches a background goroutine that registers this node as a raft

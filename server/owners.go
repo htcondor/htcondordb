@@ -50,12 +50,15 @@ type ownersSnapshot struct {
 	tables   map[string][]string // folded table name -> sorted owners
 	sessions map[string]string
 	idents   map[string]*identityMatcher // folded table name -> the identities that may write it
+	// inproc holds, per folded table name, the sorted owners that are writers inside the daemon
+	// (every owner not registered with ClaimIdentities).
+	inproc map[string][]string
 }
 
 // NewTableOwners returns an empty registry.
 func NewTableOwners() *TableOwners {
 	o := &TableOwners{byOwner: map[string][]string{}, sessions: map[string]string{}, idents: map[string]map[string]*identityMatcher{}}
-	o.snap.Store(&ownersSnapshot{tables: map[string][]string{}, sessions: map[string]string{}, idents: map[string]*identityMatcher{}})
+	o.snap.Store(&ownersSnapshot{tables: map[string][]string{}, sessions: map[string]string{}, idents: map[string]*identityMatcher{}, inproc: map[string][]string{}})
 	return o
 }
 
@@ -216,8 +219,14 @@ func (o *TableOwners) publish() {
 			}
 		}
 	}
+	s.inproc = map[string][]string{}
 	for k := range s.tables {
 		slices.Sort(s.tables[k])
+		for _, owner := range s.tables[k] {
+			if _, ident := o.idents[owner]; !ident {
+				s.inproc[k] = append(s.inproc[k], owner)
+			}
+		}
 	}
 	for id, owner := range o.sessions {
 		s.sessions[id] = owner
@@ -237,6 +246,25 @@ func (o *TableOwners) Owners(table string) []string {
 		return nil
 	}
 	return slices.Clone(o.snap.Load().tables[foldTable(table)])
+}
+
+// InProcess returns the owners of table that are writers inside the daemon (not identity owners),
+// sorted; nil when there are none.
+func (o *TableOwners) InProcess(table string) []string {
+	if o == nil {
+		return nil
+	}
+	return slices.Clone(o.snap.Load().inproc[foldTable(table)])
+}
+
+// sessionGranted reports whether a connection on CEDAR session id may write table for one of
+// its in-process owners (GrantSession).
+func (s *ownersSnapshot) sessionGranted(k, id string) bool {
+	if id == "" {
+		return false
+	}
+	grantee, ok := s.sessions[id]
+	return ok && slices.Contains(s.tables[k], grantee)
 }
 
 // Owned reports whether any in-process writer owns table.

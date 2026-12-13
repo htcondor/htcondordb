@@ -1,11 +1,15 @@
 package consistent
 
 import (
+	"errors"
 	"fmt"
+	"github.com/PelicanPlatform/classad/classad"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PelicanPlatform/classad/db"
@@ -49,6 +53,25 @@ type CoordinatorConfig struct {
 	// must not change through this path either. Must be safe for concurrent use.
 	TableWritable func(table string) bool
 
+	// ACLState, if set, answers the leader's table-ACL state request (OpACLState) with this
+	// member's table-ACL version.
+	ACLState func() (version int)
+	// FinalizeTable is the table-ACL table: only a Finalize entry and ACL batches (Batch.ACL)
+	// change it. A Finalize entry empties it and writes FinalizeMeta(nonce) under FinalizeKey,
+	// then the FSM records the finalization (FinalRecord) and calls OnFinalize(nonce).
+	FinalizeTable string
+	FinalizeKey   string
+	FinalizeMeta  func(nonce string) *classad.ClassAd
+	OnFinalize    func(nonce string)
+	// OnTableApplied is called after a batch changed a table; BeforeRestore and AfterRestore
+	// around an FSM snapshot restore.
+	OnTableApplied func(table string)
+	BeforeRestore  func()
+	AfterRestore   func()
+	// OnCaughtUp is called once this node's FSM has applied every command its raft log held when
+	// the coordinator started (CaughtUp).
+	OnCaughtUp func()
+
 	// Timeout bounds raft Apply / membership operations (default 10s).
 	Timeout time.Duration
 	// Logger receives coordinator diagnostics (raft's own logs go to hclog).
@@ -68,6 +91,15 @@ type Coordinator struct {
 	raft  *raft.Raft
 	store *raftboltdb.BoltStore // durable log + stable store
 	snaps raft.SnapshotStore
+
+	// finalizing is set while the leader prepares to finalize table ACLs (StartFinalizing).
+	finalizing atomic.Bool
+	// membership orders a registration -- its table-ACL check and the voter it adds -- against
+	// StartFinalizing, so the voter set a finalization round asks holds every voter added while
+	// finalization was not yet marked.
+	membership sync.Mutex
+	// registerChecked, when set (tests), runs after a registration's table-ACL check.
+	registerChecked func()
 
 	mu      sync.Mutex
 	members map[raft.ServerID]raft.ServerAddress // registered members (bootstrap tracking)
@@ -106,7 +138,29 @@ func NewCoordinator(cfg CoordinatorConfig) (*Coordinator, error) {
 
 	hlog := hclog.New(&hclog.LoggerOptions{Name: "raft", Level: hclog.Warn, Output: os.Stderr})
 
-	fsm := NewFSM(cfg.Catalog, cfg.DefaultTable)
+	snaps, err := raft.NewFileSnapshotStore(cfg.DataDir, 2, os.Stderr)
+	if err != nil {
+		return nil, fmt.Errorf("consistent: snapshot store: %w", err)
+	}
+	// Durable log + stable store: membership and the log survive restarts, so a
+	// node rejoins with its state intact rather than re-bootstrapping.
+	store, err := raftboltdb.NewBoltStore(filepath.Join(cfg.DataDir, "raft.db"))
+	if err != nil {
+		return nil, fmt.Errorf("consistent: bolt store: %w", err)
+	}
+	fsm, err := newFSMFor(cfg, log)
+	if err == nil {
+		err = fsm.checkRecord(store, snaps)
+	}
+	var replayTo uint64
+	if err == nil {
+		replayTo, err = lastCommandIndex(store)
+	}
+	if err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	fsm.awaitReplay(replayTo, cfg.OnCaughtUp)
 	layer := NewStreamLayer(cfg.Advertise, cfg.Dial)
 	trans := raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{
 		Stream:  layer,
@@ -114,19 +168,6 @@ func NewCoordinator(cfg CoordinatorConfig) (*Coordinator, error) {
 		Timeout: timeout,
 		Logger:  hlog,
 	})
-
-	snaps, err := raft.NewFileSnapshotStore(cfg.DataDir, 2, os.Stderr)
-	if err != nil {
-		trans.Close()
-		return nil, fmt.Errorf("consistent: snapshot store: %w", err)
-	}
-	// Durable log + stable store: membership and the log survive restarts, so a
-	// node rejoins with its state intact rather than re-bootstrapping.
-	store, err := raftboltdb.NewBoltStore(filepath.Join(cfg.DataDir, "raft.db"))
-	if err != nil {
-		trans.Close()
-		return nil, fmt.Errorf("consistent: bolt store: %w", err)
-	}
 
 	rcfg := raft.DefaultConfig()
 	rcfg.LocalID = raft.ServerID(cfg.NodeID)
@@ -137,6 +178,11 @@ func NewCoordinator(cfg CoordinatorConfig) (*Coordinator, error) {
 		_ = store.Close()
 		trans.Close()
 		return nil, fmt.Errorf("consistent: creating raft: %w", err)
+	}
+	// raft restored its latest snapshot, if any, before returning: the FSM holds every command up
+	// to that snapshot's index.
+	if idx, perr := strconv.ParseUint(r.Stats()["last_snapshot_index"], 10, 64); perr == nil {
+		fsm.noteApplied(idx)
 	}
 
 	c := &Coordinator{
@@ -225,6 +271,103 @@ func (c *Coordinator) Apply(b *Batch) error {
 	return nil
 }
 
+// Barrier waits until every entry committed before it is applied to this node's FSM. Only the
+// leader can issue one (raft.ErrNotLeader otherwise). A check made after it sees every write the
+// cluster has committed.
+func (c *Coordinator) Barrier() error {
+	return c.raft.Barrier(c.timeout).Error()
+}
+
+// TransferLeadership asks the leader to hand leadership to another voter.
+func (c *Coordinator) TransferLeadership() error {
+	return c.raft.LeadershipTransfer().Error()
+}
+
+// NodeID is this node's raft id.
+func (c *Coordinator) NodeID() string { return c.cfg.NodeID }
+
+// Voters returns the ids of the voting members in the current raft configuration.
+func (c *Coordinator) Voters() []string {
+	f := c.raft.GetConfiguration()
+	if f.Error() != nil {
+		return nil
+	}
+	var out []string
+	for _, s := range f.Configuration().Servers {
+		if s.Suffrage == raft.Voter {
+			out = append(out, string(s.ID))
+		}
+	}
+	return out
+}
+
+// VoterAddrs returns each voter's id and registered raft address.
+func (c *Coordinator) VoterAddrs() map[string]string {
+	f := c.raft.GetConfiguration()
+	if f.Error() != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for _, s := range f.Configuration().Servers {
+		if s.Suffrage == raft.Voter {
+			out[string(s.ID)] = string(s.Address)
+		}
+	}
+	return out
+}
+
+// serverAddr is the raft address of server id, of any suffrage.
+func (c *Coordinator) serverAddr(id string) (string, bool) {
+	f := c.raft.GetConfiguration()
+	if f.Error() != nil {
+		return "", false
+	}
+	for _, s := range f.Configuration().Servers {
+		if string(s.ID) == id {
+			return string(s.Address), true
+		}
+	}
+	return "", false
+}
+
+// Finalize proposes the entry that finalizes table ACLs with nonce (Batch.Finalize). The FSM
+// applies only the first one.
+func (c *Coordinator) Finalize(nonce string) error {
+	if nonce == "" {
+		return errors.New("consistent: finalizing needs a nonce")
+	}
+	return c.Apply(&Batch{Finalize: nonce})
+}
+
+// FinalRecord is the cluster's table-ACL finalization, as this node's FSM applied it.
+func (c *Coordinator) FinalRecord() (FinalRecord, bool) { return c.fsm.FinalRecord() }
+
+// StartFinalizing marks that the leader is about to propose finalization -- from then on a member
+// without table-ACL support is refused registration, as it is after finalization -- and returns
+// the voters (id to raft address) to ask. A registration already past its check is finished
+// first, so its voter is among them.
+func (c *Coordinator) StartFinalizing() map[string]string {
+	c.membership.Lock()
+	defer c.membership.Unlock()
+	c.finalizing.Store(true)
+	return c.VoterAddrs()
+}
+
+// SetFinalizing sets or clears the mark StartFinalizing sets.
+func (c *Coordinator) SetFinalizing(on bool) { c.finalizing.Store(on) }
+
+// CaughtUp reports whether this node's FSM has applied every command its raft log held when the
+// coordinator started. Until then the catalog can mix the snapshot raft restored at start-up with
+// what was applied after it: a table the snapshot lacks keeps the rows it had at shutdown, while
+// the snapshot's tables go back to the snapshot until the log replays.
+func (c *Coordinator) CaughtUp() bool { return c.fsm.CaughtUp() }
+
+// Snapshot has raft take a snapshot of the FSM now.
+func (c *Coordinator) Snapshot() error { return c.raft.Snapshot().Error() }
+
+// FSM is this node's state machine.
+func (c *Coordinator) FSM() *FSM { return c.fsm }
+
 // IsLeader reports whether this node is the current raft leader.
 func (c *Coordinator) IsLeader() bool { return c.raft.State() == raft.Leader }
 
@@ -241,6 +384,14 @@ func (c *Coordinator) LeaderAddr() (addr string, id string) {
 func (c *Coordinator) RegisterPeer(id, addr string) error {
 	if !c.IsLeader() {
 		return raft.ErrNotLeader
+	}
+	// The raft configuration, not this leader's memory, says who is a member: it survives a
+	// leader change. A known id keeps its address.
+	if have, known := c.serverAddr(id); known {
+		if have != addr {
+			return fmt.Errorf("consistent: member %s is registered at %s; refusing to move it to %s", id, have, addr)
+		}
+		return nil
 	}
 	c.mu.Lock()
 	if _, known := c.members[raft.ServerID(id)]; known {

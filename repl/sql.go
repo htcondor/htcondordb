@@ -162,6 +162,16 @@ const (
 	// StmtAdoptSchedules is ADOPT SCHEDULES: the administrator tells the daemon to take an
 	// existing schedules table as its own (see schedule.go).
 	StmtAdoptSchedules
+	// Table ACL statements: GRANT, REVOKE and ALTER TABLE ... OWNER TO. The daemon decides them;
+	// see acl.go.
+	StmtGrant
+	StmtRevoke
+	StmtAlterOwner
+	// Row-level security and impersonation: ALTER TABLE ... ROW LEVEL SECURITY, CREATE/ALTER/DROP
+	// POLICY, GRANT/REVOKE IMPERSONATE. The daemon decides them; see rls.go.
+	StmtRowSecurity
+	// SET [LOCAL] ROLE '<user>' and RESET ROLE: the connection acts for a user (rls.go).
+	StmtSetRole
 )
 
 // Statement is one parsed SQL-like statement.
@@ -199,6 +209,12 @@ type Statement struct {
 
 	// Schedule is the CREATE/DROP SCHEDULE payload (nil for every other statement).
 	Schedule *ScheduleSpec
+
+	// ACL is the payload of GRANT, REVOKE and ALTER TABLE ... OWNER TO, and of the row-level
+	// security and impersonation statements (nil otherwise).
+	ACL *ACLSpec
+	// Role is SET ROLE's payload (nil otherwise).
+	Role *RoleSpec
 
 	// MatchResource is the resource table for a MATCH statement (Table is the
 	// request table); TargetWhere is the pushed-down resource-side filter; Key,
@@ -679,6 +695,12 @@ func (p *parser) parseStatement() (*Statement, error) {
 		return p.parseCreate()
 	case p.takeKeyword("ALTER"):
 		return p.parseAlter()
+	case p.takeKeyword("GRANT"):
+		return p.parseGrant("grant")
+	case p.takeKeyword("REVOKE"):
+		return p.parseGrant("revoke")
+	case p.isKeyword("SET") || p.isKeyword("RESET"):
+		return p.parseRole()
 	case p.takeKeyword("DROP"):
 		return p.parseDrop()
 	case p.takeKeyword("MATCH"):
@@ -704,7 +726,7 @@ func (p *parser) parseStatement() (*Statement, error) {
 			"it groups or is used more than once, define it as a materialized view and select " +
 			"from that")
 	default:
-		return nil, fmt.Errorf("unsupported statement %q (expected SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, MATCH, WATCH, BEGIN, COMMIT, or ROLLBACK)", p.peek().text)
+		return nil, fmt.Errorf("unsupported statement %q (expected SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, GRANT, REVOKE, MATCH, WATCH, BEGIN, COMMIT, or ROLLBACK)", p.peek().text)
 	}
 }
 
@@ -808,6 +830,9 @@ func (p *parser) parseWatch() (*Statement, error) {
 // parseCreate parses CREATE TABLE <name> or
 // CREATE [VALUE|CATEGORICAL|TEXT|FULLTEXT] INDEX ON <table> (<attr>, ... | *).
 func (p *parser) parseCreate() (*Statement, error) {
+	if p.takeKeyword("POLICY") {
+		return p.parsePolicy("create")
+	}
 	if p.takeKeyword("SCHEDULE") {
 		return p.parseCreateSchedule()
 	}
@@ -958,6 +983,9 @@ func (p *parser) parseViewOptions() (grace, retention int64, err error) {
 // decides which writes are the same row, and replacing it in one step is the kind of change
 // that should not be a typo away from a declaration that was already right.
 func (p *parser) parseAlter() (*Statement, error) {
+	if p.takeKeyword("POLICY") {
+		return p.parsePolicy("alter")
+	}
 	if err := p.expectKeyword("TABLE"); err != nil {
 		return nil, fmt.Errorf("expected TABLE after ALTER")
 	}
@@ -967,6 +995,10 @@ func (p *parser) parseAlter() (*Statement, error) {
 	}
 	st := &Statement{Kind: StmtAlterTable, Table: name}
 	switch {
+	case p.takeKeyword("OWNER"):
+		return p.parseAlterOwner(name)
+	case p.isKeyword("ENABLE") || p.isKeyword("DISABLE") || p.isKeyword("FORCE") || p.isKeyword("NO"):
+		return p.parseAlterRLS(name)
 	case p.takeKeyword("ADD"):
 		if err := p.expectPrimaryKey(); err != nil {
 			return nil, err
@@ -990,7 +1022,7 @@ func (p *parser) parseAlter() (*Statement, error) {
 		st.AlterAction = "drop-primary-key"
 		return st, nil
 	}
-	return nil, fmt.Errorf("ALTER TABLE supports ADD PRIMARY KEY (...) and DROP PRIMARY KEY")
+	return nil, fmt.Errorf("ALTER TABLE supports ADD PRIMARY KEY (...), DROP PRIMARY KEY and OWNER TO")
 }
 
 // expectPrimaryKey consumes the two words PRIMARY KEY.
@@ -1005,6 +1037,9 @@ func (p *parser) expectPrimaryKey() error {
 }
 
 func (p *parser) parseDrop() (*Statement, error) {
+	if p.takeKeyword("POLICY") {
+		return p.parsePolicy("drop")
+	}
 	if p.takeKeyword("SCHEDULE") {
 		return p.parseDropSchedule()
 	}

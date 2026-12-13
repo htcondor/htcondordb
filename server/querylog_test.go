@@ -43,7 +43,7 @@ func (h *capturingHandler) find(msg string) (slog.Record, bool) {
 func TestQueryLogHook(t *testing.T) {
 	t.Run("disabled", func(t *testing.T) {
 		s := &Service{logQueries: false, log: slog.New(&capturingHandler{})}
-		if hook := s.queryLogHook("alice@pool", "192.0.2.1:5000"); hook != nil {
+		if hook := s.queryLogHook("alice@pool", "alice@pool", "192.0.2.1:5000"); hook != nil {
 			t.Fatal("queryLogHook must be nil when HTCONDORDB_LOG_QUERIES is off")
 		}
 	})
@@ -51,7 +51,7 @@ func TestQueryLogHook(t *testing.T) {
 	t.Run("enabled", func(t *testing.T) {
 		cap := &capturingHandler{}
 		s := &Service{logQueries: true, log: slog.New(cap)}
-		hook := s.queryLogHook("alice@pool", "192.0.2.1:5000")
+		hook := s.queryLogHook("alice@pool", "alice@pool", "192.0.2.1:5000")
 		if hook == nil {
 			t.Fatal("queryLogHook must be non-nil when HTCONDORDB_LOG_QUERIES is on")
 		}
@@ -87,7 +87,7 @@ func TestQueryLogHook(t *testing.T) {
 	t.Run("aggregate", func(t *testing.T) {
 		cap := &capturingHandler{}
 		s := &Service{logQueries: true, log: slog.New(cap)}
-		s.queryLogHook("alice@pool", "192.0.2.1:5000")(dbrpc.QueryLog{
+		s.queryLogHook("alice@pool", "alice@pool", "192.0.2.1:5000")(dbrpc.QueryLog{
 			Op: "ArchiveAggregate", Table: "history", Constraint: "EnteredHistoryTime >= 1700000000",
 			Rows: 40, Duration: 4 * time.Second,
 			Groups: []dbrpc.GroupCol{{Attr: "Owner"}, {Attr: "EnteredHistoryTime", BucketWidth: 3600}},

@@ -427,6 +427,13 @@ Notes:
     Query it like a table (SELECT ... FROM <name>); it is read-only.
   - CREATE SCHEDULE <name> EVERY '<interval>' AS INSERT INTO <t> SELECT ...: the daemon
     reruns the roll-up every interval (needs ADMINISTRATOR); DROP SCHEDULE <name> stops it.
+  - GRANT/REVOKE {SELECT|INSERT|UPDATE|DELETE|DECRYPT|ALL} ON <t> {TO|FROM} {PUBLIC|'<id>'};
+    ALTER TABLE <t> OWNER TO {'<id>'|SESSION_USER|NONE}: table privileges, decided by the daemon.
+  - ALTER TABLE <t> {ENABLE|DISABLE|[NO] FORCE} ROW LEVEL SECURITY; CREATE|ALTER|DROP POLICY
+    <name> ON <t> ... USING (<expr>) WITH CHECK (<expr>): row-level security, policies in ClassAd
+    with current_user(), session_user(), same_user(a, b).
+  - GRANT|REVOKE IMPERSONATE ON USERS '<entry>' TO|FROM '<service>'; SET [LOCAL] ROLE '<user>';
+    RESET ROLE: a service connection acting for one of its users.
     Only INSERT ... SELECT may be scheduled, and one schedule owns its target table.
 
 Meta-commands:
@@ -441,6 +448,12 @@ Meta-commands:
   .output <file>        send query output to a file; .output stdout to restore
   .views                list materialized views
   .schedules            list scheduled roll-ups and their status (CREATE SCHEDULE)
+  .acl <table>          a table's owner and privileges, as the statements that recreate them
+  .acl unverified       (DAEMON) list table_acls, with a digest of its rows
+  .acl finalize <digest> (DAEMON) keep the rows that digest names, which this daemon cannot establish
+  .acl discard          (DAEMON) remove them; see docs/authorization.md
+  .access explain <identity>[/host] <table> [op]
+                        what an identity may do to a table, and the rule that decides it
   .export [view]        Prometheus text exposition for a view (all views if omitted)
   .version              this build: release, revision, and component versions
   .quit                 exit

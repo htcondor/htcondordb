@@ -69,11 +69,25 @@ type ReplicatorConfig struct {
 	// this follower ahead of it. A named table the leader does not have is not waited for.
 	Order map[string][]string
 
+	// Skip, if set, names tables this follower never replicates, whatever the leader lists: the
+	// leader's virtual catalog tables, which are computed per node and cannot be watched.
+	Skip func(table string) bool
+
+	// First lists tables every other table waits for, as if each named them in Order: the table
+	// ACLs, so this follower never serves a table's rows before it holds the table's ACL.
+	First []string
+
 	// OnUpsert, if set, is called after each replicated row is applied, with the row as the
 	// leader sent it. It is how a follower learns that a row came from the leader rather than
 	// from local state (see schedule.TrustStore). An error is logged at ERROR and replication
 	// goes on; a table in Replay hands its rows over again in the next session.
 	OnUpsert func(table, key string, ad *classad.ClassAd) error
+
+	// OnChange, if set, is called after each change applied to a local table -- an upsert, a
+	// delete, a reset, or the rows a replay dropped -- on the replicating goroutine, before the
+	// next event of that table. It is how a follower brings what derives from a table (its
+	// table ACLs) up to date before rows that depend on it arrive.
+	OnChange func(table string)
 
 	// Replay lists tables read from the leader from the start in every session, their persisted
 	// cursors ignored, so every row passes OnUpsert again. The local copy is not cleared first:
@@ -198,7 +212,11 @@ func (r *Replicator) session(parent context.Context) error {
 		synced := syncedCh(table)
 		var waitFor []chan struct{}
 		var deps []string
-		for _, d := range r.cfg.Order[table] {
+		order := r.cfg.Order[table]
+		if !slices.Contains(r.cfg.First, table) {
+			order = append(slices.Clone(r.cfg.First), order...)
+		}
+		for _, d := range order {
 			if onLeader[d] && d != table {
 				waitFor = append(waitFor, syncedCh(d))
 				deps = append(deps, d)
@@ -230,7 +248,7 @@ func (r *Replicator) session(parent context.Context) error {
 		}()
 	}
 
-	tables, err := mutableTables(ctx, client)
+	tables, err := r.listTables(ctx, client)
 	if err != nil {
 		return err
 	}
@@ -256,7 +274,7 @@ func (r *Replicator) session(parent context.Context) error {
 			wg.Wait()
 			return sessionErr(errOnce, parent)
 		case <-ticker.C:
-			more, terr := mutableTables(ctx, client)
+			more, terr := r.listTables(ctx, client)
 			if terr != nil {
 				cancel()
 				wg.Wait()
@@ -302,6 +320,15 @@ func (r *Replicator) syncPrimaryKeys(ctx context.Context, client *dbrpc.Client, 
 		}
 		r.log.Info("replication: primary key updated", "table", t, "key", want)
 	}
+}
+
+// listTables is mutableTables less the tables Skip names.
+func (r *Replicator) listTables(ctx context.Context, client *dbrpc.Client) ([]string, error) {
+	tables, err := mutableTables(ctx, client)
+	if err != nil || r.cfg.Skip == nil {
+		return tables, err
+	}
+	return slices.DeleteFunc(tables, r.cfg.Skip), nil
 }
 
 // mutableTables is the leader's table listing with its append-only archives removed.
@@ -392,6 +419,9 @@ func (r *Replicator) watchTable(ctx context.Context, client *dbrpc.Client, table
 						return err
 					}
 					replayed = nil
+					if r.cfg.OnChange != nil {
+						r.cfg.OnChange(table)
+					}
 				}
 			}
 			if err := r.applyEvent(local, table, ev); err != nil {
@@ -437,6 +467,9 @@ func (r *Replicator) applyEvent(local *db.DB, table string, ev watchfeed.Event) 
 	}
 	r.applied.Add(1)
 	r.setCursor(table, ev.Cursor)
+	if r.cfg.OnChange != nil && (ev.Kind == wkReset || ev.Kind == wkUpsert || ev.Kind == wkDelete) {
+		r.cfg.OnChange(table)
+	}
 	return nil
 }
 

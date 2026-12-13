@@ -119,6 +119,7 @@ there.
 | `HTCONDORDB_HA_MODE` | `standalone` | `standalone` / `leader-follower` / `consistent`. See [HA](ha.md). |
 | `HTCONDORDB_ROLE` | `leader` | Leader-follower role. |
 | `HTCONDORDB_LEADER` | — | Leader address (follower). |
+| `HTCONDORDB_HA_MEMBERS` | — | Identities of this cluster's HTCondorDB daemons (`ALLOW_*` user entries). Only they open a follower's identified replication session (`DBReplicate`), register as raft voters, and answer the raft leader's table-ACL state requests. Unset, any DAEMON peer may, as before, and a consistent cluster does not finalize table ACLs. |
 | `HTCONDORDB_CURSOR_FILE` | `$(SPOOL)/htcondordb/.replica_cursor` | Follower stream cursor. |
 | `HTCONDORDB_RAFT_BOOTSTRAP` | `false` | This node initializes a fresh raft cluster. |
 | `HTCONDORDB_RAFT_PEERS` | — | Explicit `id@addr` member list. |
@@ -141,6 +142,10 @@ there.
 | `HTCONDORDB_FEDERATE_DISCOVER_INTERVAL` | `60` | Seconds between a hub's collector discovery passes. |
 | `HTCONDORDB_FEDERATE_STATE_INTERVAL` | `5` | Seconds between a hub's source-state refreshes (`federation_sources`, ad summary, metrics). |
 | `HTCONDORDB_TABLE_<NAME>_OWNER` | — | The identities that alone may write table `<name>` (`<NAME>` is the table name upper-cased), as comma- or space-separated fully qualified users (`auditd@pool.example`). Entries match as `ALLOW_WRITE` user entries do. Every other client, DAEMON included, is refused every write to the table with `read-only table "<name>"`; reads and `WATCH` are unaffected. A session that did not authenticate matches no entry, even `*`. Unset or empty, the table has no identity owner. Followed on `condor_reconfig`. A table an in-process writer also claims is refused. See [Authorization](authorization.md#tables-owned-by-identities). |
+| `HTCONDORDB_TABLE_<NAME>_ACL_LOCKED` | `false` | Only ADMINISTRATOR and DAEMON change table `<name>`'s ACL. See [Table privileges](authorization.md#table-privileges). |
+| `HTCONDORDB_ACL_ENFORCE` | `true` | `false` ignores every stored owner and privilege; logged at Error while off. Followed on `condor_reconfig`. |
+| `HTCONDORDB_ACL_CLAIM` | `*` | Identity entries that may claim an unowned table (`ALTER TABLE ... OWNER TO SESSION_USER`). Empty disables claims. |
+| `HTCONDORDB_ACL_CLAIM_TABLES` | `*` | Table-name globs that may be claimed. |
 | `HTCONDORDB_FEDERATE_TOKEN_FILE` | — | The only IDTOKEN a hub offers its spokes; unset, it uses `SEC_TOKEN_DIRECTORY` like every other connection. |
 | `HTCONDORDB_ARCHIVE_ROTATE_INTERVAL` | `3600` | Archive-table retention sweep interval (seconds; `0` disables). |
 | `HTCONDORDB_ARCHIVE_INDEX_MIN_DEMAND` | `100` | Query count at which the maintenance pass adds an index to an archive table on its own. Demand decays with a 7-day half-life, so the default asks for a sustained read pattern rather than one afternoon of ad-hoc queries. An auto-added archive index is never auto-dropped. A negative value turns archive index auto-tune off. |

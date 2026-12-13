@@ -265,6 +265,9 @@ type Config struct {
 // Service is the htcondordb database service. It serves a catalog of named
 // tables; the default table always exists.
 type Service struct {
+	// roleHook is told of every acting decision (SetRoleHook).
+	roleHook roleHookPtr
+
 	cat          *db.Catalog
 	rpc          *dbrpc.Server
 	defaultTable string
@@ -285,6 +288,9 @@ type Service struct {
 	// owners holds the tables an in-process writer owns; every client connection's
 	// TableWritable consults it, so those tables are read-only to remote peers.
 	owners *TableOwners
+	// acls is the table ACLs over owners: what each connection's TableAccess, TableWritable and
+	// catalog tables answer from.
+	acls *TableACLs
 
 	// Archive dictionary retrain scheduling (see maybeRetrainArchive). retrainMu guards
 	// lastArchiveRetrain; the interval and seed are written once before the maintenance loop starts.
@@ -298,6 +304,8 @@ type Service struct {
 	// every maintenance pass. skipMu guards it.
 	skipMu           sync.Mutex
 	lastRequireSkips map[string]string
+
+	onSession func(SessionInfo) ConnHooks
 
 	// backups records the outcome of every snapshot this daemon takes, for the metrics endpoint
 	// and for an operator asking when the last one succeeded.
@@ -374,6 +382,17 @@ func New(cfg Config) (*Service, error) {
 		owners:            NewTableOwners(),
 		onClosePhaseStart: cfg.OnClosePhaseStart,
 		onClosePhase:      cfg.OnClosePhase,
+	}
+	svc.acls = NewTableACLs(svc.owners)
+	svc.acls.SetCatalog(svc.tableExists, svc.allTables, func(name string) bool {
+		_, ok := svc.cat.View(name)
+		return ok
+	})
+	// The table ACLs' own table belongs to the daemon from the start, whatever it holds: no
+	// session writes, creates or drops it.
+	if err := svc.owners.Claim(OwnerACL, []string{TableACLsTable}); err != nil {
+		_ = cat.Close()
+		return nil, fmt.Errorf("server: %w", err)
 	}
 	// A read that panics is failed alone and reported through the server's logger; without this
 	// it goes to the process default, which only the daemon's main points at our log.
@@ -491,6 +510,38 @@ func (s *Service) DB() *db.DB {
 // tables their writers maintain; the server refuses remote writes to them.
 func (s *Service) Owners() *TableOwners { return s.owners }
 
+// ACLs returns the table ACLs every connection is served under.
+func (s *Service) ACLs() *TableACLs { return s.acls }
+
+// tableExists reports whether the catalog holds a table, archive or view named name.
+func (s *Service) tableExists(name string) bool {
+	if _, ok := s.cat.Table(name); ok {
+		return true
+	}
+	if _, ok := s.cat.ArchiveTable(name); ok {
+		return true
+	}
+	_, ok := s.cat.View(name)
+	return ok
+}
+
+// allTables lists the catalog's tables, archives and views.
+func (s *Service) allTables() []string {
+	out := append(s.cat.Tables(), s.cat.ArchiveTables()...)
+	return append(out, s.cat.Views()...)
+}
+
+// LevelOf returns the level a CEDAR connection is served at.
+func (s *Service) LevelOf(c *cedarserver.Conn) Level {
+	level, _ := s.effectiveLevel(c)
+	return level
+}
+
+// LevelFor returns the level the ALLOW_* tables give user connecting from addr.
+func (s *Service) LevelFor(addr, user string) Level {
+	return s.levelWithin(addr, user, func(string) bool { return true })
+}
+
 // RPC returns the underlying dbrpc server (for HA layers that serve replica
 // connections). Its lifetime is owned by Service.
 func (s *Service) RPC() *dbrpc.Server { return s.rpc }
@@ -505,6 +556,29 @@ func (s *Service) RegisterOn(srv *cedarserver.Server) {
 // handleSession serves one authenticated CEDAR connection as a dbrpc multiplex,
 // scoped to the connection's effective authorization level.
 func (s *Service) handleSession(ctx context.Context, c *cedarserver.Conn) error {
+	return s.serveConn(ctx, c, false, 0)
+}
+
+// ServeReplica serves c, a DBReplicate connection whose replication hello the HA layer has
+// already exchanged and accepted, as a dbrpc multiplex marked as an identified replica
+// (SessionInfo.Replica).
+func (s *Service) ServeReplica(ctx context.Context, c *cedarserver.Conn) error {
+	return s.serveConn(ctx, c, true, 0)
+}
+
+// ServeReplicaVersion is ServeReplica for a follower whose hello stated table-ACL version v
+// (SessionInfo.ReplicaACLVersion).
+func (s *Service) ServeReplicaVersion(ctx context.Context, c *cedarserver.Conn, v int) error {
+	return s.serveConn(ctx, c, true, v)
+}
+
+// LevelAndPeer returns the level a CEDAR connection is served at and who it is.
+func (s *Service) LevelAndPeer(c *cedarserver.Conn) (Level, Peer) {
+	level, _ := s.effectiveLevel(c)
+	return level, PeerOf(c)
+}
+
+func (s *Service) serveConn(ctx context.Context, c *cedarserver.Conn, replica bool, replicaVersion int) error {
 	level, allowed := s.effectiveLevel(c)
 	if level != allowed {
 		// Debug, once per connection: the Info line below already says which level the session
@@ -513,15 +587,19 @@ func (s *Service) handleSession(ctx context.Context, c *cedarserver.Conn) error 
 			"remote", c.RemoteAddr, "user", peerUser(c), "allow_level", allowed.String(),
 			"level", level.String(), "limits", c.AuthorizationLimits())
 	}
-	opts := s.ServeOptionsFor(level, PeerOf(c))
+	opts, closeHooks := s.SessionOptions(SessionInfo{Peer: PeerOf(c), Level: level, Replica: replica, ReplicaACLVersion: replicaVersion})
+	defer closeHooks()
 	// Names the connection for diagnostics only: it is what a per-query log line and a
 	// slow-query exemplar report as the user who ran the expensive query. Authorization
 	// is already decided by level.
 	opts.Peer = peerUser(c)
 	opts.TraceRequest = s.traceHookFor(c.AuthorizationUser())
-	if hook := s.queryLogHook(peerUser(c), c.RemoteAddr); hook != nil {
+	peer := PeerOf(c)
+	if hook := s.queryLogHook(peerUser(c), peer.Acting.User, c.RemoteAddr); hook != nil {
 		opts.QueryLog = hook
 	}
+	// SET ROLE and requests acting for a user (impersonate.go).
+	opts.Act = s.actFor(c, level, peer)
 
 	// Logged at Info so an operator can see, per connection, the identity that
 	// authenticated and the access level it was granted -- the answer to "why am
@@ -529,7 +607,7 @@ func (s *Service) handleSession(ctx context.Context, c *cedarserver.Conn) error 
 	// is a read-only replica).
 	s.log.Info("htcondordb session opened",
 		"remote", c.RemoteAddr, "user", peerUser(c), "level", level.String(),
-		"read_only", opts.ReadOnly, "private_visible", opts.IncludePrivate)
+		"read_only", opts.ReadOnly, "private_visible", opts.IncludePrivate, "replica", replica)
 
 	conn := dbrpc.NewCedarConn(ctx, c.Stream)
 	err := s.rpc.ServeConnOpts(conn, opts)
@@ -563,7 +641,7 @@ func (s *Service) handleSession(ctx context.Context, c *cedarserver.Conn) error 
 // through the condor logger (s.log bridges slog into it). It surfaces expensive query patterns operationally, e.g. a
 // client pulling every attribute of every ad (a full scan with a large row count)
 // instead of pushing a projection or LIMIT down.
-func (s *Service) queryLogHook(user, remote string) func(dbrpc.QueryLog) {
+func (s *Service) queryLogHook(user, acting, remote string) func(dbrpc.QueryLog) {
 	if !s.logQueries {
 		return nil
 	}
@@ -571,7 +649,7 @@ func (s *Service) queryLogHook(user, remote string) func(dbrpc.QueryLog) {
 		attrs := []any{
 			"op", q.Op, "table", q.Table, "constraint", q.Constraint,
 			"limit", q.Limit, "rows", q.Rows, "duration", q.Duration,
-			"user", user, "remote", remote,
+			"user", user, "acting_user", acting, "remote", remote,
 		}
 		// An aggregate's grouping is logged beside its constraint, because the constraint
 		// alone does not say what the query asked for: `rows` counts GROUPS for one, and
@@ -594,8 +672,9 @@ func (s *Service) ServeOptions(level Level, sessionID string) dbrpc.ServeOptions
 }
 
 // ServeOptionsFor builds the dbrpc options for one client connection from peer: its access
-// level, the daemon-wide read-only override, and the per-table write gate
-// (TableOwners.WriteGate).
+// level, the daemon-wide read-only override, the per-table gates of the table ACLs (TableACLs:
+// TableAccess for reads, row writes and DECRYPT; TableWritable for reshaping a table), and the
+// catalog tables.
 //
 // The gate applies at every level, DAEMON included: a table an in-process writer owns (a schedd
 // mirror, a replica, an importer's archive) changes only through that writer, and a table owned
@@ -607,8 +686,58 @@ func (s *Service) ServeOptionsFor(level Level, peer Peer) dbrpc.ServeOptions {
 	if s.forceReadOn {
 		opts.ReadOnly = true
 	}
-	opts.TableWritable = s.owners.WriteGate(peer)
+	opts.TableWritable = s.acls.DDLGateFor(level, peer)
+	opts.TableAccess = s.acls.AccessFor(level, peer)
+	opts.Virtual = s.acls.CatalogFor(level)
 	return opts
+}
+
+// ConnHooks attach to one DBSession connection: what SetSessionHook's function returns for it.
+// Every field is optional.
+type ConnHooks struct {
+	// Access wraps the connection's TableAccess.
+	Access func(func(string) dbrpc.TableAccess) func(string) dbrpc.TableAccess
+	// OnRead is the connection's dbrpc ServeOptions.OnRead: the tables each request reads, and
+	// the one of them, if any, it may not read.
+	OnRead func(op string, tables []string) (refused string)
+	// Close is called once the connection has closed.
+	Close func()
+}
+
+// SessionInfo describes a DBSession or DBReplicate connection to the session hook.
+type SessionInfo struct {
+	Peer  Peer
+	Level Level
+	// Replica is a DBReplicate connection: a follower that identified itself in a replication
+	// hello the HA layer accepted.
+	Replica bool
+	// ReplicaACLVersion is the table-ACL version that follower stated in its hello (0 when not
+	// known): below RLSProtocolVersion it does not enforce row-level security.
+	ReplicaACLVersion int
+}
+
+// SetSessionHook sets a function called for each DBSession and DBReplicate connection as it
+// opens; the hooks it returns apply to that connection alone. Only those connections have them:
+// the HA layer uses them to see replication sessions, which arrive there and nowhere else. Set
+// before serving.
+func (s *Service) SetSessionHook(f func(SessionInfo) ConnHooks) { s.onSession = f }
+
+// SessionOptions is ServeOptionsFor with the session hooks (SetSessionHook) applied, as a DBSession
+// or DBReplicate connection is served. Call the returned function once the connection has closed.
+func (s *Service) SessionOptions(info SessionInfo) (dbrpc.ServeOptions, func()) {
+	opts := s.ServeOptionsFor(info.Level, info.Peer)
+	if s.onSession == nil {
+		return opts, func() {}
+	}
+	h := s.onSession(info)
+	if h.Access != nil {
+		opts.TableAccess = h.Access(opts.TableAccess)
+	}
+	opts.OnRead = h.OnRead
+	if h.Close == nil {
+		return opts, func() {}
+	}
+	return opts, h.Close
 }
 
 // traceHookFor is the TraceRequest hook for a connection authorized as user: the service's
