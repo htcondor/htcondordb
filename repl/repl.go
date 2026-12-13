@@ -444,6 +444,8 @@ Meta-commands:
   .views                list materialized views
   .schedules            list scheduled roll-ups and their status (CREATE SCHEDULE)
   .acl <table>          a table's owner and privileges, as the statements that recreate them
+  .acl finalize         (DAEMON) keep the stored table ACLs this daemon cannot establish
+  .acl discard          (DAEMON) remove them; see docs/authorization.md
   .access explain <identity>[/host] <table> [op]
                         what an identity may do to a table, and the rule that decides it
   .export [view]        Prometheus text exposition for a view (all views if omitted)

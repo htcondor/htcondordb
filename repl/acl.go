@@ -33,7 +33,7 @@ type ACLSpec struct {
 
 // ACLRequest is what ExecConfig.ACLControl carries to the daemon.
 type ACLRequest struct {
-	// Action is "grant", "revoke", "owner", "show" or "explain".
+	// Action is "grant", "revoke", "owner", "show", "explain", "finalize" or "discard".
 	Action     string
 	Tables     []string
 	Privileges []string
@@ -297,13 +297,33 @@ func (e *Executor) ExplainAccess(identity, table, op string) (string, error) {
 	return resp.Text, err
 }
 
-// showACL is `.acl <table>`.
+// RecoverACLs runs a table-ACL recovery action ("finalize" or "discard") on the daemon.
+func (e *Executor) RecoverACLs(action string) (string, error) {
+	if e.aclCtl == nil {
+		return "", ErrACLUnsupported
+	}
+	resp, err := e.aclCtl(ACLRequest{Action: action})
+	return resp.Note, err
+}
+
+// showACL is `.acl <table>`, and the recovery actions `.acl finalize` and `.acl discard` (a table
+// with one of those names is shown by quoting it).
 func (s *session) showACL(console io.Writer, arg string) {
 	table := strings.TrimSpace(arg)
 	if table == "" {
-		fmt.Fprintln(console, "usage: .acl <table>")
+		fmt.Fprintln(console, "usage: .acl <table> | .acl finalize | .acl discard")
 		return
 	}
+	if a := strings.ToLower(table); a == "finalize" || a == "discard" {
+		note, err := s.exec.RecoverACLs(a)
+		if err != nil {
+			fmt.Fprintf(console, "error: %v\n", err)
+			return
+		}
+		fmt.Fprintln(s.out, note)
+		return
+	}
+	table = strings.Trim(table, `"`)
 	text, err := s.exec.ShowACL(table)
 	if err != nil {
 		fmt.Fprintf(console, "error: %v\n", err)
