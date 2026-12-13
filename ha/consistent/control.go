@@ -1,8 +1,12 @@
 package consistent
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
+	"strings"
+	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/hashicorp/raft"
@@ -139,6 +143,11 @@ func (c *Coordinator) HandleControlGated(req *classad.ClassAd, caller ControlCal
 		c.noteTableACL(req)
 		c.handleRegister(req, resp)
 	case OpAnnounce:
+		if err := c.checkAnnouncer(req, caller); err != nil {
+			resp.InsertAttrBool(AttrResult, false)
+			resp.InsertAttrString(AttrErrorString, err.Error())
+			return resp
+		}
 		c.noteTableACL(req)
 		if c.cfg.AnnounceReply != nil && c.IsLeader() {
 			c.cfg.AnnounceReply(resp)
@@ -171,6 +180,83 @@ func (c *Coordinator) handleRegister(req, resp *classad.ClassAd) {
 		return
 	}
 	resp.InsertAttrBool(AttrResult, true)
+}
+
+// checkAnnouncer decides whether caller may announce for the member its request names: this
+// node itself, or a DAEMON connection from the host of a voter with that id. The id in the
+// request is the member's word; the connection is what was authenticated, so the two must agree.
+func (c *Coordinator) checkAnnouncer(req *classad.ClassAd, caller ControlCaller) error {
+	if caller.Local {
+		return nil
+	}
+	if !caller.Daemon {
+		return errors.New("announce needs DAEMON")
+	}
+	id := attrString(req, AttrPeerID)
+	addr, ok := c.voterAddr(id)
+	if !ok {
+		return fmt.Errorf("%q is not a voter of this cluster", id)
+	}
+	if !sameHost(addr, caller.Addr) {
+		c.log.Warn("consistent: an announcement for a member came from another host; not recorded",
+			"member", id, "member_addr", addr, "from", caller.Addr)
+		return fmt.Errorf("an announcement for member %q came from %s, which is not that member's address %s", id, caller.Addr, addr)
+	}
+	return nil
+}
+
+// voterAddr is the raft address of voter id.
+func (c *Coordinator) voterAddr(id string) (string, bool) {
+	if id == "" {
+		return "", false
+	}
+	f := c.raft.GetConfiguration()
+	if f.Error() != nil {
+		return "", false
+	}
+	for _, s := range f.Configuration().Servers {
+		if string(s.ID) == id && s.Suffrage == raft.Voter {
+			return string(s.Address), true
+		}
+	}
+	return "", false
+}
+
+// addrHost is the host of an address: "host:port", or an HTCondor sinful string "<host:port?...>".
+func addrHost(a string) string {
+	a = strings.TrimPrefix(strings.TrimSpace(a), "<")
+	if i := strings.IndexAny(a, ">?"); i >= 0 {
+		a = a[:i]
+	}
+	if h, _, err := net.SplitHostPort(a); err == nil {
+		return h
+	}
+	return a
+}
+
+// sameHost reports whether remote, a connection's address, is on the host voter names. A voter
+// named by a host name is resolved.
+func sameHost(voter, remote string) bool {
+	vh, rh := addrHost(voter), addrHost(remote)
+	rip := net.ParseIP(rh)
+	if rip == nil {
+		return vh != "" && strings.EqualFold(vh, rh)
+	}
+	if vip := net.ParseIP(vh); vip != nil {
+		return vip.Equal(rip)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, vh)
+	if err != nil {
+		return false
+	}
+	for _, ip := range ips {
+		if ip.IP.Equal(rip) {
+			return true
+		}
+	}
+	return false
 }
 
 // noteTableACL records the table-ACL version a register or announce request states.

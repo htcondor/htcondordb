@@ -65,3 +65,49 @@ func TestRegisterNeedsDaemon(t *testing.T) {
 		t.Fatal("the DAEMON registration added no voter")
 	}
 }
+
+// TestAnnounceBoundToPeer: an announcement is recorded only from this node itself or from a
+// DAEMON connection on the host of the voter it names; a WRITE connection, another host, and an
+// id that is no voter are refused and change nothing.
+func TestAnnounceBoundToPeer(t *testing.T) {
+	c := oneNode(t)
+	daemon := func(addr string) ControlCaller { return ControlCaller{Daemon: true, Addr: addr} }
+	if resp := c.HandleControlGated(BuildRegisterRequest("n2", "<192.0.2.6:9618?alias=n2.example>"), daemon("192.0.2.6:4000"), nil, nil); !resultOK(resp) {
+		t.Fatalf("register: %s", attrString(resp, AttrErrorString))
+	}
+	refused := []struct {
+		name   string
+		id     string
+		caller ControlCaller
+	}{
+		{"a WRITE connection", "n2", ControlCaller{Addr: "192.0.2.6:4000"}},
+		{"another host", "n2", daemon("192.0.2.99:4000")},
+		{"an id that is no voter", "n9", daemon("192.0.2.6:4000")},
+	}
+	for _, r := range refused {
+		resp := c.HandleControlGated(BuildAnnounceRequest(r.id, TableACLVersion, "k1"), r.caller, nil, nil)
+		if resultOK(resp) {
+			t.Errorf("announcement from %s accepted", r.name)
+		}
+		if m, ok := c.AnnouncedTableACL(r.id); ok && m.KeyID == "k1" {
+			t.Errorf("announcement from %s recorded: %+v", r.name, m)
+		}
+	}
+	resp := c.HandleControlGated(BuildAnnounceRequest("n2", TableACLVersion, "k1"), daemon("192.0.2.6:5555"), nil, nil)
+	if !resultOK(resp) {
+		t.Fatalf("announcement from the member's own host refused: %s", attrString(resp, AttrErrorString))
+	}
+	if m, ok := c.AnnouncedTableACL("n2"); !ok || m.KeyID != "k1" || m.Version != TableACLVersion {
+		t.Errorf("recorded %+v, %v", m, ok)
+	}
+	if !resultOK(c.HandleControl(BuildAnnounceRequest("n1", TableACLVersion, "k1"))) {
+		t.Error("this node's own announcement refused")
+	}
+}
+
+func resultOK(resp interface {
+	EvaluateAttrBool(string) (bool, bool)
+}) bool {
+	ok, _ := resp.EvaluateAttrBool(AttrResult)
+	return ok
+}
