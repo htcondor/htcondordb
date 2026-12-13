@@ -722,7 +722,9 @@ finalization:
   catalog, sets only when it applies a Finalize entry or restores an FSM snapshot carrying the
   record, writes into the snapshots it produces (ahead of the catalog's own snapshot, which is
   all a snapshot holds before finalization), and keeps in `acl_finalized.json` under the raft data
-  directory so a restarted node has it before raft replays its log. No batch op can set it, so a
+  directory so a restarted node has it before raft replays its log; at start-up a record the raft
+  state does not hold -- past the end of its log and snapshots, or naming an entry that is not its
+  Finalize -- is discarded and logged. No batch op can set it, so a
   meta row in `table_acls` is informational only. The leader, after a raft `Barrier` so that a
   Finalize entry an earlier leader committed is seen, marks itself finalizing -- registration
   then refuses a member that does not state table-ACL support; a registration already past that
