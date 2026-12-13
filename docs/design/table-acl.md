@@ -708,6 +708,14 @@ finalization:
 - **A leader-follower follower** takes its configured leader's word: it opens each replication
   session on `DBReplicate` with a hello stating its table-ACL version, and the leader answers with
   its own state and nonce. The follower records the nonce once the replicated meta row carries it.
+  A `CMD_NOT_FOUND` from the leader's address means a leader from before table ACLs, and its rows
+  are ignored -- unless the replicated meta row says the table was finalized, which contradicts it,
+  and the follower fails closed. A CEDAR client does not learn the server's identity (HTCondor's
+  clients do not either), so the follower binds the hello to its configured leader's address and
+  cannot check that address against `HTCONDORDB_HA_MEMBERS`; likewise the raft leader trusts the
+  `aclstate` answer from a voter's registered address. Where every daemon of a pool shares one
+  identity (`condor@<pool>`), `HTCONDORDB_HA_MEMBERS` cannot single out HTCondorDB either; give
+  the HTCondorDB daemons their own token identity to make it meaningful.
 - **A consistent cluster** finalizes by a raft entry (`Batch.Finalize`). The leader proposes it only
   after asking every voter, at the voter's registered raft address, over a DAEMON-authenticated
   `DBControl` request (`aclstate`), and hearing that each supports table ACLs. The FSM empties

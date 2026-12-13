@@ -257,6 +257,10 @@ func (s *aclStore) read() server.StoredInput {
 		switch {
 		case c.empty():
 			return server.StoredInput{Mode: server.StoredUnfinalized, Problem: "the leader has not reported finalization"}
+		case w.known && w.mode == server.StoredUnfinalized && nonce != "":
+			// The leader says it has no table ACLs, yet what it replicated says it finalized them:
+			// believe neither.
+			return unverified("the leader reports no finalization, but " + server.TableACLsTable + " carries one")
 		case w.known && w.mode == server.StoredUnfinalized:
 			return server.StoredInput{Mode: server.StoredUnfinalized,
 				Problem: "the leader has not finalized table ACLs; the rows replicated from it are ignored, as it ignores them"}

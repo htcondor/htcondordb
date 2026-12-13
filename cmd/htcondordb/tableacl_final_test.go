@@ -271,6 +271,13 @@ func TestACLFollowerHelloRefusedAsUnknownCommand(t *testing.T) {
 	if acc := f.svc.ACLs().AccessFor(server.LevelRead, peerOf(aclBob))("secrets"); !acc.Select || acc.Decrypt {
 		t.Errorf("rules from a leader without table ACLs applied: %+v", acc)
 	}
+	// An answer that predates table ACLs, against a table_acls that says it was finalized, is not
+	// believed: the follower fails closed.
+	nonce, _ := newNonce()
+	writeRow(t, f.svc, server.TableACLsTable, server.ACLMetaKey, finalMetaAd(nonce, time.Time{}).MarshalOld())
+	f.store.reload()
+	wantMode(t, "leader without DBReplicate, table_acls finalized", f, server.StoredUnverified)
+	wantSecretsClosed(t, "leader without DBReplicate, table_acls finalized", f)
 	f.store.setLeaderWord(helloFailed(errors.New("i/o timeout")))
 	wantMode(t, "hello failed", f, server.StoredUnverified)
 	wantSecretsClosed(t, "hello failed", f)
