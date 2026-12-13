@@ -79,7 +79,7 @@ func copyOp(op string) bool {
 // unidentified one that copies a table is tracked, is refused the copy of a table whose reads are
 // narrowed, and has its watches end when a table it watches becomes narrowed.
 func (m *aclMembers) sessionHook(info server.SessionInfo) server.ConnHooks {
-	if info.Level != server.LevelDaemon || info.Replica {
+	if info.Level != server.LevelDaemon || info.Replica || inProcessChild(info.Peer) {
 		return server.ConnHooks{}
 	}
 	rc := &replConn{peer: info.Peer}
@@ -109,6 +109,17 @@ func (m *aclMembers) sessionHook(info server.SessionInfo) server.ConnHooks {
 		},
 		Close: func() { m.unregister(rc) },
 	}
+}
+
+// inProcessChild reports whether peer is this daemon's own supervised child (an exporter), which
+// authenticates with the family or parent session it was handed: it is not a replica of any
+// version.
+func inProcessChild(peer server.Peer) bool {
+	switch peer.Session.User {
+	case "condor@parent", "condor@family":
+		return peer.Session.Authenticated
+	}
+	return false
 }
 
 // register records rc as a copying session.

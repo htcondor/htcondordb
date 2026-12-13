@@ -92,12 +92,26 @@ func (h *haRuntime) writesLocally() bool {
 // replication members (standalone, leader-follower leader) or the raft voters (consistent).
 func (h *haRuntime) aclNarrowGate(members *aclMembers) func() error {
 	return func() error {
-		if h.coord != nil {
-			// Statements run only once the cluster has finalized, which every voter supported,
-			// and a member that does not is refused registration from then on.
+		if !h.olderFollowersConnect() {
+			// Standalone serves no followers; a consistent cluster runs statements only once it
+			// has finalized, which every voter supported, and refuses older members from then on.
 			return nil
 		}
 		return members.narrowGate()
+	}
+}
+
+// olderFollowersConnect reports whether a follower that predates table ACLs can replicate from this
+// node: a leader-follower leader.
+func (h *haRuntime) olderFollowersConnect() bool {
+	return h.mode == modeLeaderFollower && h.role != "follower"
+}
+
+// installSessionHook gives svc's DBSession and DBReplicate connections the replication hooks, on a
+// node that older followers can connect to.
+func (h *haRuntime) installSessionHook(svc *server.Service, members *aclMembers) {
+	if h.olderFollowersConnect() {
+		svc.SetSessionHook(members.sessionHook)
 	}
 }
 

@@ -292,10 +292,12 @@ logged). A consistent member only records a finalization its cluster already
 carries, and does not discard. Downgrading below the release that finalized is
 not supported.
 
-In leader-follower mode a DAEMON session that copies tables without the hello
--- an older follower -- is refused the copy of every table whose reads are
-narrowed, and while one is connected the leader refuses statements that narrow
-reads.
+On a leader-follower leader, a DAEMON session that copies tables without the
+hello -- an older follower -- is refused the copy of every table whose reads
+are narrowed, and while one is connected the leader refuses statements that
+narrow reads. The daemon's own children (exporters, as `condor@parent` or
+`condor@family`) are not counted, and a standalone daemon or consistent cluster
+gates no copier.
 
 New tables may not take a name beginning `htcondordb_`, or `table_acls`.
 Existing tables with such a name keep working and are listed by lint.

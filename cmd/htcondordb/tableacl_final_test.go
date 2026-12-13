@@ -554,3 +554,61 @@ func (n *aclNode) client(t *testing.T, level server.Level, user string) *dbrpc.C
 	t.Cleanup(func() { _ = c.Close() })
 	return c
 }
+
+// TestACLCopyGateOnlyWhereOlderFollowersConnect: an in-process child (condor@parent) watching a
+// table blocks nothing and is served narrowed tables; on a standalone daemon no DAEMON watcher
+// is gated at all. Older followers can connect only to a leader-follower leader.
+func TestACLCopyGateOnlyWhereOlderFollowersConnect(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		h     *haRuntime
+		peer  server.Peer
+		gated bool
+	}{
+		{"standalone, any DAEMON", &haRuntime{mode: modeStandalone}, server.NewPeer("", aclDmn, "192.0.2.60:4000", true), false},
+		{"leader, exporter child", &haRuntime{mode: modeLeaderFollower, role: "leader"}, server.NewPeer("", "condor@parent", "127.0.0.1:9618", true), false},
+		{"leader, family session", &haRuntime{mode: modeLeaderFollower, role: "leader"}, server.NewPeer("", "condor@family", "127.0.0.1:9618", true), false},
+		{"leader, unidentified DAEMON", &haRuntime{mode: modeLeaderFollower, role: "leader"}, server.NewPeer("", aclDmn, "192.0.2.61:4000", true), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newACLNode(t, t.TempDir(), true)
+			tc.h.aclStore = n.store
+			tc.h.installSessionHook(n.svc, n.ctl.members)
+			n.ctl.narrowGate = tc.h.aclNarrowGate(n.ctl.members)
+			writeRow(t, n.svc, "jobs", "k", `Owner = "alice"`)
+			writeRow(t, n.svc, "secrets", "k", `Owner = "alice"`)
+			c := n.infoClient(t, server.SessionInfo{Peer: tc.peer, Level: server.LevelDaemon})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ch, stop, err := c.WatchTable(ctx, "jobs", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			writeRow(t, n.svc, "jobs", "k2", `Owner = "bob"`)
+			for ev := range ch {
+				if ev.Key == "k2" {
+					break // the watch is open
+				}
+			}
+			ok, code, _ := n.run(t, "REVOKE SELECT ON secrets FROM PUBLIC", aclDmn, server.LevelDaemon)
+			if ok == tc.gated {
+				t.Errorf("narrowing with this watcher connected: ok=%v code=%s, gated=%v", ok, code, tc.gated)
+			}
+			if !ok {
+				stop()
+				cancel()
+				_ = c.Close()
+				aclWaitUntil(t, 10*time.Second, "the copier is forgotten", func() bool { return n.ctl.members.narrowGate() == nil })
+				n.mustRun(t, "REVOKE SELECT ON secrets FROM PUBLIC", aclDmn, server.LevelDaemon)
+				c = n.infoClient(t, server.SessionInfo{Peer: tc.peer, Level: server.LevelDaemon})
+			}
+			var buf bytes.Buffer
+			sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer scancel()
+			if err := c.SnapshotTable(sctx, "secrets", &buf); (err != nil) != tc.gated {
+				t.Errorf("snapshot of the narrowed table: err = %v, gated=%v", err, tc.gated)
+			}
+		})
+	}
+}

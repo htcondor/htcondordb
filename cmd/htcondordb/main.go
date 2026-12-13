@@ -445,7 +445,7 @@ func run() error {
 	}
 	aclStore.reload()
 	aclMembersReg := newACLMembers(svc.ACLs(), d.Slog())
-	svc.SetSessionHook(aclMembersReg.sessionHook)
+	ha.installSessionHook(svc, aclMembersReg)
 
 	boot.mark("restore-snapshot")
 

@@ -820,8 +820,9 @@ and the record's `ChangedBy`/`ChangedAt`/`Revision` remain.
   hold DAEMON). Unset, those admit any DAEMON peer as before, and a consistent cluster does not
   finalize. A registration never moves an existing voter to another address.
   A leader-follower follower identifies itself in its replication hello; the leader serves that
-  session as an identified replica. Any other DAEMON session that copies tables (watch, watch head,
-  snapshot) -- an older follower -- is unidentified: it is refused the copy of every table whose
+  session as an identified replica. On a leader-follower leader -- the only node an older follower
+  replicates from -- any other DAEMON session that copies tables (watch, watch head, snapshot),
+  except the daemon's own children (`condor@parent`, `condor@family`), is unidentified: it is refused the copy of every table whose
   reads are narrowed (`PUBLIC` lacks `SELECT`, a `DECRYPT` grant, or an unverified `table_acls`
   names it), a watch it opened before its table was narrowed ends, and while one is connected the
   leader refuses the statements that narrow reads (`REVOKE SELECT`, `GRANT DECRYPT`, later RLS),
