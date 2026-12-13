@@ -38,21 +38,21 @@ func TestPolicyExprRules(t *testing.T) {
 		}
 	}
 	for expr, why := range map[string]string{
-		`time() > 0`:              "clock",
-		`formatTime() == "x"`:     "clock",
-		`random() < 0.5`:          "deterministic",
-		`eval("X") == 1`:          "evaluates",
-		`unparse(X) == "1"`:       "expression",
-		`myfunc(X)`:               "user function",
-		`TARGET.Owner == "a"`:     "outside the row",
-		`PARENT.Owner == "a"`:     "outside the row",
-		`in_group("ops")`:         "reserved",
-		`current_user(1)`:         "no arguments",
-		`same_user(A)`:            "two arguments",
-		`countMatches(X, Y) > 0`:  "scope",
+		`time() > 0`:             "clock",
+		`formatTime() == "x"`:    "clock",
+		`random() < 0.5`:         "deterministic",
+		`eval("X") == 1`:         "evaluates",
+		`unparse(X) == "1"`:      "expression",
+		`myfunc(X)`:              "user function",
+		`TARGET.Owner == "a"`:    "outside the row",
+		`PARENT.Owner == "a"`:    "outside the row",
+		`in_group("ops")`:        "reserved",
+		`current_user(1)`:        "no arguments",
+		`same_user(A)`:           "two arguments",
+		`countMatches(X, Y) > 0`: "scope",
 		strings.Repeat("A || ", MaxPolicyExprLen/4) + "A": "bytes",
-		"":                        "empty",
-		"(((":                     "parse",
+		"":    "empty",
+		"(((": "parse",
 	} {
 		if _, err := CheckPolicyExpr(expr); err == nil || !strings.Contains(err.Error(), why) {
 			t.Errorf("%.40q: err = %v, want one saying %q", expr, err, why)

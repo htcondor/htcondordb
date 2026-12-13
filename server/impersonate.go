@@ -5,8 +5,8 @@ import (
 	"math/bits"
 	"sync/atomic"
 
-	cedarserver "github.com/htcondor/cedar/server"
 	"github.com/PelicanPlatform/classad/dbrpc"
+	cedarserver "github.com/htcondor/cedar/server"
 )
 
 // Impersonation (docs/design/table-acl.md §7): a connection authenticated as a service runs a

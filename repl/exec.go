@@ -233,6 +233,7 @@ type Executor struct {
 	// was SET LOCAL ROLE, reset when the transaction ends (rls.go).
 	role      string
 	localRole bool
+
 	tx       *dbrpc.Tx
 	txTable  string
 	txBuf    []WriteOp
