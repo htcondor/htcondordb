@@ -8,6 +8,9 @@ import (
 	"syscall"
 )
 
+// markerOpenFlags open the marker without following a symbolic link or waiting on a FIFO.
+const markerOpenFlags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+
 // unsafeFile says why a marker file cannot be trusted, or "": it must belong to the daemon's user
 // and be neither readable nor writable by anyone else.
 func unsafeFile(fi fs.FileInfo) string {

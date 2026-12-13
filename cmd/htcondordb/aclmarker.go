@@ -70,10 +70,18 @@ func (m *finalMarker) load() (nonce, problem string) {
 		return "", fmt.Sprintf("opening %s: %v", m.dir, err)
 	}
 	defer func() { _ = root.Close() }()
-	fi, err := root.Lstat(m.name)
+	// Opened without following a link or waiting on a FIFO, then judged by what was opened: a
+	// file swapped in between a check and an open is the file checked.
+	f, err := root.OpenFile(m.name, os.O_RDONLY|markerOpenFlags, 0)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return "", ""
+	case err != nil:
+		return "", fmt.Sprintf("%s: %v", m.name, err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	switch {
 	case err != nil:
 		return "", fmt.Sprintf("%s: %v", m.name, err)
 	case !fi.Mode().IsRegular():
@@ -82,11 +90,6 @@ func (m *finalMarker) load() (nonce, problem string) {
 	if why := unsafeFile(fi); why != "" {
 		return "", m.name + " " + why
 	}
-	f, err := root.Open(m.name)
-	if err != nil {
-		return "", fmt.Sprintf("%s: %v", m.name, err)
-	}
-	defer func() { _ = f.Close() }()
 	b, err := io.ReadAll(io.LimitReader(f, 4096))
 	if err != nil {
 		return "", fmt.Sprintf("%s: %v", m.name, err)
