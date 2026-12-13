@@ -318,7 +318,7 @@ func (e *Executor) RecoverACLs(action, digest string) (string, error) {
 func (s *session) showACL(console io.Writer, arg string) {
 	table := strings.TrimSpace(arg)
 	if table == "" {
-		fmt.Fprintln(console, "usage: .acl <table> | .acl unverified | .acl finalize <digest> | .acl discard")
+		_, _ = fmt.Fprintln(console, "usage: .acl <table> | .acl unverified | .acl finalize <digest> | .acl discard")
 		return
 	}
 	if f := strings.Fields(table); len(f) > 0 {
@@ -330,27 +330,27 @@ func (s *session) showACL(console io.Writer, arg string) {
 			}
 			out, err := s.exec.RecoverACLs(a, digest)
 			if err != nil {
-				fmt.Fprintf(console, "error: %v\n", err)
+				_, _ = fmt.Fprintf(console, "error: %v\n", err)
 				return
 			}
-			fmt.Fprint(s.out, strings.TrimSuffix(out, "\n")+"\n")
+			_, _ = fmt.Fprint(s.out, strings.TrimSuffix(out, "\n")+"\n")
 			return
 		}
 	}
 	table = strings.Trim(table, `"`)
 	text, err := s.exec.ShowACL(table)
 	if err != nil {
-		fmt.Fprintf(console, "error: %v\n", err)
+		_, _ = fmt.Fprintf(console, "error: %v\n", err)
 		return
 	}
-	fmt.Fprint(s.out, text)
+	_, _ = fmt.Fprint(s.out, text)
 }
 
 // accessExplain is `.access explain <identity>[/host] <table> [op]`.
 func (s *session) accessExplain(console io.Writer, arg string) {
 	f := strings.Fields(arg)
 	if len(f) < 3 || !strings.EqualFold(f[0], "explain") || len(f) > 4 {
-		fmt.Fprintln(console, "usage: .access explain <identity>[/host] <table> [select|insert|update|delete|decrypt|ddl|acl]")
+		_, _ = fmt.Fprintln(console, "usage: .access explain <identity>[/host] <table> [select|insert|update|delete|decrypt|ddl|acl]")
 		return
 	}
 	op := ""
@@ -359,8 +359,8 @@ func (s *session) accessExplain(console io.Writer, arg string) {
 	}
 	text, err := s.exec.ExplainAccess(f[1], f[2], op)
 	if err != nil {
-		fmt.Fprintf(console, "error: %v\n", err)
+		_, _ = fmt.Fprintf(console, "error: %v\n", err)
 		return
 	}
-	fmt.Fprint(s.out, text)
+	_, _ = fmt.Fprint(s.out, text)
 }
