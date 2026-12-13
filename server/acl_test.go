@@ -495,9 +495,13 @@ func TestACLFirstGrantCopiesDefault(t *testing.T) {
 	for p, g := range ch[0].After.Grants {
 		got[p] = g.Privileges
 	}
-	want := map[string]Privilege{PrincipalPublic: PrivSelect, ownerUser: PrivAll, bobUser: PrivSelect}
+	// svc's owner comes from the config, so its rights are not stored; it keeps them.
+	want := map[string]Privilege{PrincipalPublic: PrivSelect, bobUser: PrivSelect}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("stored grants = %v, want %v", got, want)
+	}
+	if acc := a.AccessFor(LevelWrite, authed(ownerUser))("svc"); !acc.Insert || !acc.Delete {
+		t.Errorf("the config owner lost its rights: %+v", acc)
 	}
 	if ch[0].After.Revision != 1 || ch[0].After.ChangedBy != ownerUser {
 		t.Errorf("revision %d by %q", ch[0].After.Revision, ch[0].After.ChangedBy)
@@ -1096,4 +1100,54 @@ func TestACLPrincipalIsOneIdentity(t *testing.T) {
 	}
 	mustApply(t, a, grant(PrivSelect, "claimed", "carol@ap.example", PrincipalPublic), as(LevelDaemon, daemonID))
 	mustApply(t, a, revoke(PrivSelect, "claimed", "b*@ap.example"), as(LevelDaemon, daemonID)) // REVOKE cleans up anything
+}
+
+// TestACLConfigOwnerStaysConfig: a config owner -- an entry list, possibly a pattern -- applies as
+// config only. The first GRANT or REVOKE stores no principal from it, the owner keeps its
+// privileges while the config names it, and loses them when the config changes.
+func TestACLConfigOwnerStaysConfig(t *testing.T) {
+	svc := aclService(t)
+	a := svc.ACLs()
+	if err := svc.Owners().ClaimIdentities("config", map[string][]string{"t": {"*@ap.example"}}); err != nil {
+		t.Fatal(err)
+	}
+	mustApply(t, a, revoke(PrivSelect, "t", PrincipalPublic), as(LevelDaemon, daemonID))
+	for p := range a.Record("t").Grants {
+		if p != PrincipalPublic && !singleIdentity(p) {
+			t.Errorf("stored principal %q came from the config owner", p)
+		}
+	}
+	if acc := a.AccessFor(LevelWrite, authed("mallory@ap.example"))("t"); !acc.Select || !acc.Insert {
+		t.Errorf("a config owner lost its privileges once grants were stored: %+v", acc)
+	}
+	if err := svc.Owners().ClaimIdentities("config", map[string][]string{"t": {"alice@ap.example"}}); err != nil {
+		t.Fatal(err)
+	}
+	if a.AccessFor(LevelRead, authed("mallory@ap.example"))("t").Select {
+		t.Error("an identity the config no longer names still reads t")
+	}
+	if !a.AccessFor(LevelRead, authed("alice@ap.example"))("t").Select {
+		t.Error("the new config owner cannot read t")
+	}
+}
+
+// TestACLStoredEntriesAreIdentities: a stored record's owner and principals are single identities;
+// any other entry in a loaded record is dropped, with an error, and the rest applies.
+func TestACLStoredEntriesAreIdentities(t *testing.T) {
+	svc := aclService(t)
+	a := svc.ACLs()
+	rec := &ACLRecord{Table: "unowned", Owner: []string{"*@ap.example"}, Grants: map[string]Grant{
+		"*@ap.example": {Privileges: PrivAll | PrivDecrypt},
+		bobUser:        {Privileges: PrivSelect},
+	}}
+	err := a.SetStored(StoredInput{Mode: StoredFinalized, Records: []*ACLRecord{rec}})
+	if err == nil {
+		t.Error("loading a record with pattern entries reported nothing")
+	}
+	if acc := a.AccessFor(LevelWrite, authed("mallory@ap.example"))("unowned"); acc.Select || acc.Insert || acc.Decrypt {
+		t.Errorf("a stored pattern entry applied: %+v", acc)
+	}
+	if !a.AccessFor(LevelRead, authed(bobUser))("unowned").Select {
+		t.Error("the record's valid grant did not apply")
+	}
 }

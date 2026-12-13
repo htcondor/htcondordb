@@ -218,7 +218,10 @@ before table privileges existed:
 | unowned materialized view | `PUBLIC`: `SELECT` |
 
 The first `GRANT` or `REVOKE` on a table stores the default with the change
-applied. `REVOKE ALL ON t FROM PUBLIC` makes a table private.
+applied. A config owner's rights are not stored: they come from
+`HTCONDORDB_TABLE_<NAME>_OWNER` while it names the owner, and end when it no
+longer does. A loaded record's owner or principal that is not one identity is
+ignored and logged. `REVOKE ALL ON t FROM PUBLIC` makes a table private.
 
 ### What each privilege covers
 

@@ -92,7 +92,9 @@ the way PostgreSQL's `acldefault` stands in for a null `relacl`:
 
 PostgreSQL's default gives `PUBLIC` nothing; here it gives `PUBLIC` what every session has now,
 so nothing changes until someone acts. The first `GRANT` or `REVOKE` on a table stores its ACL by
-copying the default and applying the change. To make a table private:
+copying the default and applying the change. A config owner's entries are not copied: its rights
+come from the config while it names it, so a config entry list or pattern never becomes a stored
+principal. To make a table private:
 `REVOKE ALL ON iri_secrets FROM PUBLIC`.
 
 `PUBLIC` means every session `ALLOW_*` admits, authenticated or not. A named entry never matches

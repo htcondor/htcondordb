@@ -193,9 +193,10 @@ func (a *TableACLs) SetStored(in StoredInput) error {
 		sr, err := compileRecord(r)
 		if err != nil {
 			bad = append(bad, err.Error())
-			continue
 		}
-		s.records[foldTable(r.Table)] = sr
+		if sr != nil {
+			s.records[foldTable(r.Table)] = sr
+		}
 	}
 	a.stored.Store(s)
 	if len(bad) > 0 {
@@ -204,7 +205,22 @@ func (a *TableACLs) SetStored(in StoredInput) error {
 	return nil
 }
 
+// compileRecord builds the matchers of a stored record. Every stored owner and principal is one
+// identity (singleIdentity); an entry that is not -- a pattern, a list, a host -- is dropped from
+// the record and reported in the error, and the rest of the record applies.
 func compileRecord(r *ACLRecord) (*storedRecord, error) {
+	var dropped []string
+	r = r.Clone()
+	if slices.ContainsFunc(r.Owner, func(o string) bool { return !singleIdentity(o) }) {
+		dropped = append(dropped, fmt.Sprintf("owner %q", strings.Join(r.Owner, ", ")))
+		r.Owner = nil
+	}
+	for p := range r.Grants {
+		if p != PrincipalPublic && !singleIdentity(p) {
+			dropped = append(dropped, fmt.Sprintf("principal %q", p))
+			delete(r.Grants, p)
+		}
+	}
 	sr := &storedRecord{rec: r, grants: map[string]*identityMatcher{}}
 	if len(r.Owner) > 0 {
 		m, err := newIdentityMatcher(r.Owner)
@@ -222,6 +238,10 @@ func compileRecord(r *ACLRecord) (*storedRecord, error) {
 			return nil, fmt.Errorf("table %q principal %q: %w", r.Table, p, err)
 		}
 		sr.grants[p] = m
+	}
+	if len(dropped) > 0 {
+		slices.Sort(dropped)
+		return sr, fmt.Errorf("table %q: not one identity, ignored: %s", r.Table, strings.Join(dropped, ", "))
 	}
 	return sr, nil
 }
@@ -373,7 +393,11 @@ func (e *EffectiveACL) privilegesFor(match matchFunc) Privilege {
 	if e.GrantsSource == SourceDefault {
 		return defaultPrivileges(e.defaultSrc, e.ownerMatcher, match)
 	}
-	return storedPrivileges(e.Grants, e.grantMatchers, match)
+	p := storedPrivileges(e.Grants, e.grantMatchers, match)
+	if e.OwnerSource == SourceConfig && e.ownerMatcher != nil && match(e.ownerMatcher) {
+		p |= PrivAll
+	}
+	return p
 }
 
 // defaultPrivileges is what DefaultGrants gives the identity, without building the grants.
@@ -490,6 +514,10 @@ func (a *TableACLs) access(level Level, peer Peer, table string, match matchFunc
 	var privs Privilege
 	if sr != nil && sr.rec.Grants != nil {
 		privs = storedPrivileges(sr.rec.Grants, sr.grants, match)
+		if ownerSource == SourceConfig && match(ownerM) {
+			// A config owner's rights come from the config, and are never stored.
+			privs |= PrivAll
+		}
 	} else {
 		privs = defaultPrivileges(a.defaultSource(ownerSource, table), ownerM, match)
 	}

@@ -323,7 +323,7 @@ func (a *TableACLs) decideGrant(st ACLStatement, principals []string, caller ACL
 	if rec.Grants == nil {
 		// The first GRANT or REVOKE stores the default and applies the change to it.
 		rec.Grants = map[string]Grant{}
-		for p, g := range DefaultGrants(e.defaultSrc, e.Owner) {
+		for p, g := range storableDefaults(e) {
 			rec.Grants[p] = g
 		}
 	}
@@ -468,6 +468,20 @@ func transferGrants(rec *ACLRecord, newOwner []string, caller ACLCaller, now tim
 		g := rec.Grants[k]
 		rec.Grants[k] = Grant{Privileges: g.Privileges | moved, By: caller.Peer.Acting.User, At: now}
 	}
+}
+
+// storableDefaults is the default ACL a first GRANT or REVOKE stores: the defaults less a config
+// owner's entries, whose rights come from the config while it names them and are never stored.
+func storableDefaults(e *EffectiveACL) map[string]Grant {
+	d := DefaultGrants(e.defaultSrc, e.Owner)
+	if e.OwnerSource == SourceConfig {
+		for p := range d {
+			if p != PrincipalPublic {
+				delete(d, p)
+			}
+		}
+	}
+	return d
 }
 
 func stamp(rec *ACLRecord, caller ACLCaller, now time.Time) {
