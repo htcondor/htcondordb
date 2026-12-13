@@ -155,3 +155,19 @@ func TestPolicyClockThroughRecords(t *testing.T) {
 		}
 	}
 }
+
+// TestPolicyScopeAsValue: MY, TARGET and PARENT name ads, not attributes, so a policy may not use
+// one as a value or select from one in parentheses; a select is only from a row attribute.
+func TestPolicyScopeAsValue(t *testing.T) {
+	for _, e := range []string{`(MY).Owner == "alice"`, `(TARGET).Owner == "alice"`, `(PARENT).Owner == "a"`,
+		`size(MY) > 0`, `string(MY) == "x"`, `(my).owner == "a"`, `MY == MY`, `strcat("a").X == 1`} {
+		if c, err := CheckPolicyExpr(e); err == nil {
+			t.Errorf("%q accepted as %q", e, c)
+		}
+	}
+	for _, e := range []string{`MY.Owner == "alice"`, `Owner == "alice"`, `Rec.Sub.Owner == "a"`} {
+		if _, err := CheckPolicyExpr(e); err != nil {
+			t.Errorf("%q refused: %v", e, err)
+		}
+	}
+}

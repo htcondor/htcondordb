@@ -91,6 +91,10 @@ func checkPolicyNode(n ast.Expr, depth int) error {
 			// The engine answers CurrentTime from the clock when the row does not define it.
 			return fmt.Errorf("%s reads the clock; a policy must be pure and deterministic", x.String())
 		}
+		if x.Scope == ast.NoScope && scopeWord(x.Name) {
+			// MY, TARGET or PARENT as a value is a whole ad, not an attribute of the row.
+			return fmt.Errorf("%s names an ad, not an attribute; a policy reads the row's attributes (write MY.Attr or Attr)", x.Name)
+		}
 		switch x.Scope {
 		case ast.NoScope, ast.MyScope:
 			return nil
@@ -120,6 +124,9 @@ func checkPolicyNode(n ast.Expr, depth int) error {
 	case *ast.SelectExpr:
 		if strings.EqualFold(x.Attr, "CurrentTime") {
 			return fmt.Errorf("%s reads the clock; a policy must be pure and deterministic", x.String())
+		}
+		if !rowAttrPath(x.Record) {
+			return fmt.Errorf("%s: a policy selects only from a row attribute (Attr.Field)", x.String())
 		}
 		return checkPolicyNode(x.Record, d)
 	case *ast.SubscriptExpr:
@@ -469,4 +476,25 @@ func unparenNode(e ast.Expr) ast.Expr {
 		}
 		e = p.Inner
 	}
+}
+
+// scopeWord reports whether name is MY, TARGET or PARENT, which as a bare reference is an ad.
+func scopeWord(name string) bool {
+	switch strings.ToUpper(name) {
+	case "MY", "TARGET", "PARENT":
+		return true
+	}
+	return false
+}
+
+// rowAttrPath reports whether e is a path into the row: an attribute of it (Attr, MY.Attr) or a
+// field of one (Attr.Field...).
+func rowAttrPath(e ast.Expr) bool {
+	switch x := unparenNode(e).(type) {
+	case *ast.AttributeReference:
+		return (x.Scope == ast.NoScope || x.Scope == ast.MyScope) && !scopeWord(x.Name)
+	case *ast.SelectExpr:
+		return rowAttrPath(x.Record)
+	}
+	return false
 }

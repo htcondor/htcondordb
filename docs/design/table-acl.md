@@ -1014,6 +1014,9 @@ template; §17 records each.
    - A subscript must be a constant integer position into a list: a string or computed index
      could name `CurrentTime` in a record.
    - A real literal with no printed form (`1e999`) is refused.
+   - `MY`, `TARGET` or `PARENT` as a value (`size(MY)`, `(MY).Owner`) is refused: a select is only
+     from a row attribute. dbrpc also reads `(MY).A` as the attribute `A` for the literal guard,
+     and a policy using a scope name as a value admits nothing.
 4. **User functions (Q4):** refused. A policy may call only built-ins, less those that evaluate in
    another scope or read an expression (`eval`, `unparse`, `countMatches`, `evalInEachContext`,
    `textMatchAll`).
@@ -1072,7 +1075,13 @@ template; §17 records each.
       profile (`AttrTypes`), which names attributes of hidden rows; and `WatchHead`, which moves
       with writes to them.
     - `EXPLAIN` keeps the plan and withholds table-wide counts and estimates (`TotalAds`,
-      `EstCandidates`, `EstVisited`, probe selectivities).
+      `EstCandidates`, `EstVisited`, probe selectivities). So do join plans (each side's read, the
+      step and hash estimates, the costs and reasons quoting them) and match plans
+      (`TotalResources`, every selectivity and fraction).
+    - A scan-stats trailer (EXPLAIN ANALYZE) keeps only `RowsMatched`, and join statistics are
+      not sent.
+    - Query-shape statistics (`QueryStats`) are aggregated over every session. Below DAEMON they
+      cover only tables the session may `SELECT` and is held to no policies on.
     - A request whose constraint is empty reads every admitted row; without policies the store
       refuses an empty constraint.
     - **Views.** Until derivative inheritance exists (§17.3), a view whose base table holds the
