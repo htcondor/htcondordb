@@ -27,7 +27,7 @@ func TestSchemaCacheFollowsTableAccess(t *testing.T) {
 			switch user {
 			case "dec":
 				return dbrpc.TableAccess{Select: true, Decrypt: true}
-			case "reader":
+			case "reader", "reader2":
 				return dbrpc.TableAccess{Select: true}
 			}
 			return dbrpc.TableAccess{}
@@ -51,6 +51,12 @@ func TestSchemaCacheFollowsTableAccess(t *testing.T) {
 		if c.Name == "ClaimId" {
 			t.Error("the private column was remembered among the column types every reader is shown")
 		}
+	}
+	// Entries are not shared across identities, however alike their decisions.
+	before := svc.schemas.size()
+	deriveSchemaAs(t, svc, asUser("reader2"), dbrpc.DefaultTable)
+	if svc.schemas.size() != before+1 {
+		t.Errorf("a second identity with the same privileges shared the first one's entry")
 	}
 	_, _, err = svc.tableSchema(asUser("nobody"), dbrpc.DefaultTable)
 	if !errors.Is(err, dbrpc.ErrTableNotReadable) {

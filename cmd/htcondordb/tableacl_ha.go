@@ -227,8 +227,9 @@ func consistentNarrowGate(coord *consistent.Coordinator, keyID func() string) fu
 				continue
 			}
 			// A member must enforce table ACLs and hold this leader's key: without it the rows
-			// the statement writes do not apply there.
-			if m, ok := coord.AnnouncedTableACL(id); !ok || m.Version < server.ACLProtocolVersion || m.KeyID != keyID() {
+			// the statement writes do not apply there. A leader with no key yet makes one when a
+			// member first announces, and hands it over in the reply.
+			if m, ok := coord.AnnouncedTableACL(id); !ok || m.Version < server.ACLProtocolVersion || m.KeyID == "" || m.KeyID != keyID() {
 				missing = append(missing, id)
 			}
 		}

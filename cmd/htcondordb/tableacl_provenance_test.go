@@ -121,6 +121,52 @@ func TestACLRaftIgnoresClientWrittenACLs(t *testing.T) {
 	}
 	n.store.reload()
 	wantClientACLsIgnored(t, "raft member", n)
+	// A leader with no key does not make one for rows it did not seal, so it hands none out.
+	resp := classad.New()
+	n.store.addKeyTo(resp)
+	if k, _ := resp.EvaluateAttrString(attrACLKey); k != "" || n.store.key() != nil {
+		t.Error("a key was made for a table_acls that already holds rows")
+	}
+}
+
+// TestACLConsistentNarrowGateNeedsKey: a raft voter blocks read-narrowing statements until it has
+// announced table-ACL support from its own host with the leader's key.
+func TestACLConsistentNarrowGateNeedsKey(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), false)
+	coord := singleRaftNode(t, n)
+	h := &haRuntime{aclStore: n.store, coord: coord}
+	gate := consistentNarrowGate(coord, h.aclKeyID)
+	daemon := consistent.ControlCaller{Daemon: true, Addr: "192.0.2.6:4000"}
+	if resp := coord.HandleControlGated(consistent.BuildRegisterRequest("n2", "192.0.2.6:9618"), daemon, nil, nil); !okAd(resp) {
+		t.Fatalf("register: %s", resp)
+	}
+	if gate() == nil {
+		t.Fatal("a voter that never announced does not block")
+	}
+	resp := coord.HandleControlGated(consistent.BuildAnnounceRequest("n2", consistent.TableACLVersion, ""), daemon, nil, nil)
+	if !okAd(resp) {
+		t.Fatalf("announce: %s", resp)
+	}
+	key, _ := resp.EvaluateAttrString(attrACLKey)
+	if key == "" {
+		t.Fatal("the leader handed out no key")
+	}
+	if err := gate(); err == nil {
+		t.Error("a voter without the leader's key does not block")
+	}
+	coord.HandleControlGated(consistent.BuildAnnounceRequest("n2", consistent.TableACLVersion, "0000000000000000"), daemon, nil, nil)
+	if err := gate(); err == nil {
+		t.Error("a voter holding another key does not block")
+	}
+	coord.HandleControlGated(consistent.BuildAnnounceRequest("n2", consistent.TableACLVersion, h.aclKeyID()), daemon, nil, nil)
+	if err := gate(); err != nil {
+		t.Errorf("a voter holding the leader's key blocks: %v", err)
+	}
+}
+
+func okAd(ad *classad.ClassAd) bool {
+	ok, _ := ad.EvaluateAttrBool(consistent.AttrResult)
+	return ok
 }
 
 // singleRaftNode makes n a one-node consistent cluster with the daemon's coordinator hooks, and
