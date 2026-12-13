@@ -136,3 +136,22 @@ func TestRLSRoleIdentityCase(t *testing.T) {
 		t.Errorf("bob in another domain case: %d rows, want 6", len(got))
 	}
 }
+
+// TestPolicyClockThroughRecords: CurrentTime cannot be reached through a record, a select or a
+// subscript, and a real literal with no printed form is refused rather than stored.
+func TestPolicyClockThroughRecords(t *testing.T) {
+	for _, e := range []string{
+		`[a = 1].CurrentTime > 5`, `[a = 1]["CurrentTime"] > 5`, `[a = 1].currenttime > 5`,
+		`{[a = 1]}[0].CurrentTime > 5`, `Rec.CurrentTime > 5`, `Rec["CurrentTime"] > 5`, `Rec[Name] > 5`,
+		`1e999 > 0`, `X > -1e999`, `[a = 1].a == 1`,
+	} {
+		if c, err := CheckPolicyExpr(e); err == nil {
+			t.Errorf("%q accepted as %q", e, c)
+		}
+	}
+	for _, e := range []string{`L[0] == "a"`, `Rec.Owner == "a"`, `{"a", "b"}[1] == X`} {
+		if _, err := CheckPolicyExpr(e); err != nil {
+			t.Errorf("%q refused: %v", e, err)
+		}
+	}
+}

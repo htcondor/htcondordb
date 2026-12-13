@@ -25,7 +25,7 @@ func TestPolicyExprRules(t *testing.T) {
 		`Owner == "alice"`, `same_user(User, current_user())`, `Kind != "userhour"`, `MY.X > 1`,
 		`regexp("^a", Owner) && size(Groups) > 0`, `member(current_user_name(), Members)`,
 		`ifThenElse(isUndefined(X), false, X > 2)`, `session_user() == "svc@x"`, `strcat(current_user_domain(), "") == "x"`,
-		`L[0] == {1, 2.0}[1] && [a = 1].a == 1`, `(A ?: 3) > -1.5`,
+		`L[0] == {1, 2.0}[1] && Rec.a == 1`, `(A ?: 3) > -1.5`,
 	} {
 		canon, err := CheckPolicyExpr(ok)
 		if err != nil {

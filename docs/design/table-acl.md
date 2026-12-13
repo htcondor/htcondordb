@@ -1009,6 +1009,11 @@ template; §17 records each.
    built in.
 3. **Clock functions (Q3):** refused: `time`, `formatTime`, `random`, and the attribute
    `CurrentTime` in any scope, which the engine answers from the clock.
+   - Selecting it by name is also refused, in any case, whatever the record (`Rec.CurrentTime`).
+   - Record literals are refused in policies altogether.
+   - A subscript must be a constant integer position into a list: a string or computed index
+     could name `CurrentTime` in a record.
+   - A real literal with no printed form (`1e999`) is refused.
 4. **User functions (Q4):** refused. A policy may call only built-ins, less those that evaluate in
    another scope or read an expression (`eval`, `unparse`, `countMatches`, `evalInEachContext`,
    `textMatchAll`).
@@ -1017,8 +1022,13 @@ template; §17 records each.
    connection.
 7. **Combination.** Permissive policies are OR'd and restrictive ones AND'd. A command with no
    permissive policy admits nothing.
-   - Policies and the request's constraint are each parsed on their own and combined as syntax
-     trees, never as text. A constraint that is not one complete expression is refused.
+   - Policies and the request's constraint are each parsed on their own. A constraint that is not
+     one complete expression is refused.
+   - The constraint is kept as written, beside the printed policy, and the combined text is parsed
+     back and checked to be exactly the two. Reprinting the constraint could change it: `1e999`
+     parses as +Inf, which has no literal.
+   - A join or match refuses the request when any arm's constraint is refused. On a refusal every
+     arm under policies is left admitting nothing.
    - One permissive policy is conjoined as written, so its equalities reach the planner.
    - Two or more are each tested `=?= true`, because ClassAd's `error || true` is `error`. They are
      then a filter, which `EXPLAIN` says.
@@ -1075,6 +1085,12 @@ template; §17 records each.
       before it is buffered. The row must pass `SELECT` and `UPDATE` USING, or `DELETE` for a
       destroy, as PostgreSQL's `UPDATE` and `DELETE` never reach a row their policies hide.
       Otherwise a transaction could write a hidden row and read its own write back.
+    - On the transaction's first write to a key, the key's image in the transaction's own snapshot
+      is judged the same way. The transaction reads at that snapshot, so a row deleted, or changed
+      out of view, since the snapshot was taken would otherwise be written as an insert and read
+      back with its old attributes beneath the new ones.
+    - Archive rotation is refused to a session under the archive's policies: it removes rows the
+      session may not see and says how many.
     - Every write refused over a row the session cannot see gets one message (`write of key "k"
       not permitted`). It names neither the policy nor whether the write would have been an
       update. That such a key exists is the residue PostgreSQL also has: a key conflict says so.

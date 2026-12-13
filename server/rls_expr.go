@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -77,7 +78,12 @@ func checkPolicyNode(n ast.Expr, depth int) error {
 	switch x := n.(type) {
 	case nil:
 		return fmt.Errorf("an empty sub-expression")
-	case *ast.IntegerLiteral, *ast.RealLiteral, *ast.StringLiteral, *ast.BooleanLiteral,
+	case *ast.RealLiteral:
+		if math.IsInf(x.Value, 0) || math.IsNaN(x.Value) {
+			return fmt.Errorf("a real literal out of range; a policy stores only reals it can print back")
+		}
+		return nil
+	case *ast.IntegerLiteral, *ast.StringLiteral, *ast.BooleanLiteral,
 		*ast.UndefinedLiteral, *ast.ErrorLiteral:
 		return nil
 	case *ast.AttributeReference:
@@ -112,8 +118,16 @@ func checkPolicyNode(n ast.Expr, depth int) error {
 		}
 		return checkPolicyNode(x.Right, d)
 	case *ast.SelectExpr:
+		if strings.EqualFold(x.Attr, "CurrentTime") {
+			return fmt.Errorf("%s reads the clock; a policy must be pure and deterministic", x.String())
+		}
 		return checkPolicyNode(x.Record, d)
 	case *ast.SubscriptExpr:
+		// Only a list element by a constant position: a string or computed index can name an
+		// attribute of a record, CurrentTime among them.
+		if _, ok := unparenNode(x.Index).(*ast.IntegerLiteral); !ok {
+			return fmt.Errorf("%s: a policy indexes only a list, by a constant position", x.String())
+		}
 		if err := checkPolicyNode(x.Container, d); err != nil {
 			return err
 		}
@@ -125,15 +139,10 @@ func checkPolicyNode(n ast.Expr, depth int) error {
 			}
 		}
 		return nil
-	case *ast.RecordLiteral:
-		return checkPolicyNode(x.ClassAd, d)
-	case *ast.ClassAd:
-		for _, a := range x.Attributes {
-			if err := checkPolicyNode(a.Value, d); err != nil {
-				return err
-			}
-		}
-		return nil
+	case *ast.RecordLiteral, *ast.ClassAd:
+		// A policy compares a row's values; a record of its own adds nothing a policy needs and
+		// can carry attribute names (CurrentTime) the checks above would have to follow into it.
+		return fmt.Errorf("a policy may not contain a record literal")
 	case *ast.FunctionCall:
 		name := strings.ToLower(x.Name)
 		switch name {
@@ -395,8 +404,11 @@ func bindSameUser(a, b ast.Expr) ast.Expr {
 func printExpr(n ast.Expr) string {
 	switch x := n.(type) {
 	case *ast.RealLiteral:
+		if math.IsInf(x.Value, 0) || math.IsNaN(x.Value) {
+			return "error" // never stored (CheckPolicyExpr refuses it); error admits nothing
+		}
 		s := strconv.FormatFloat(x.Value, 'g', -1, 64)
-		if !strings.ContainsAny(s, ".eEn") { // NaN and Inf print as words
+		if !strings.ContainsAny(s, ".eE") {
 			s += ".0"
 		}
 		return s
@@ -447,4 +459,14 @@ func printExpr(n ast.Expr) string {
 		return ""
 	}
 	return n.String()
+}
+
+func unparenNode(e ast.Expr) ast.Expr {
+	for {
+		p, ok := e.(*ast.ParenExpr)
+		if !ok {
+			return e
+		}
+		e = p.Inner
+	}
 }
