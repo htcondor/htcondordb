@@ -785,10 +785,14 @@ and the record's `ChangedBy`/`ChangedAt`/`Revision` remain.
   differ per identity: a service sees what its own identity may see. Any cache shared across users
   must key on the acting identity, or on nothing finer than what every user may see. Per-viewer
   answers through a shared service identity need impersonation (§7).
-- **Mixed-version HA.** A follower or consistent member states its ACL support when it opens its
-  replication session or registers (`DBControl`): a new session attribute, since today the server
-  learns nothing about a peer's version. Read-side enforcement switches on only once every member
-  has: while any connected member has not, the leader refuses the statements that narrow reads
+- **Mixed-version HA.** A leader-follower follower announces its ACL support on `DBTableACL`
+  (DAEMON only) before it opens each replication session; the leader keys the announcement by the
+  follower's identity and host, and recognises a replication session as a DAEMON `DBSession` that
+  watches or snapshots `table_acls` -- what every follower of any version does, and what listing
+  tables does not. The leader tracks a bounded number of sessions and announcements and forgets a
+  session when it closes. A consistent member announces over `DBControl` (DAEMON only) with the id
+  of the ACL key it holds. Read-side enforcement switches on only once every member has: while any
+  connected member has not, the leader refuses the statements that narrow reads
   (`REVOKE SELECT`, `GRANT DECRYPT`, `ENABLE ROW LEVEL SECURITY`, policies on a table with RLS on)
   with an error naming the member. Once read-side rules exist, a follower that does not announce
   support is refused replication, with the reason logged on both sides, because it would serve

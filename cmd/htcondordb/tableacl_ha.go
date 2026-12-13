@@ -7,6 +7,7 @@ import (
 	"github.com/htcondor/htcondordb/command"
 	"log/slog"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,13 +29,18 @@ import (
 //     member has not stated it, naming the member;
 //   - once read-narrowing rules exist, refuses replication to a follower that has not stated it.
 //
-// A leader-follower follower announces on DBTableACL before it opens each replication session.
-// The leader recognises a replication session by its reading table_acls at DAEMON level: every
-// follower, of any version, replicates every table, and no other session reads table_acls
-// directly. A consistent member announces over DBControl (OpRegister and OpAnnounce).
+// A leader-follower follower states it explicitly: it announces on DBTableACL before it opens
+// each replication session, and the leader keys the announcement by the follower's identity and
+// host. A replication session is a DAEMON DBSession that watches or snapshots table_acls -- what
+// every follower, of any version, does, and what listing tables does not. A consistent member
+// announces over DBControl (OpRegister and OpAnnounce).
 
 // announceTTL is how long a follower's announcement covers sessions it opens.
 const announceTTL = 10 * time.Minute
+
+// maxMembers bounds the announcements and the replication sessions the leader tracks. Past it,
+// an announcement is not recorded and a replication session counts as one that did not announce.
+const maxMembers = 4096
 
 // aclMembers tracks the replication members a leader-follower leader serves.
 type aclMembers struct {
@@ -43,20 +49,29 @@ type aclMembers struct {
 	now  func() time.Time
 
 	mu        sync.Mutex
-	announced map[string]time.Time // memberKey -> when it announced
-	active    map[string]*replConn // connection address -> a replication session
+	announced map[string]time.Time // memberKey -> when it announced; entries past announceTTL are pruned
+	active    map[*replConn]struct{}
+	// untracked counts replication sessions open now that active had no room for.
+	untracked int
+	// limit is maxMembers, smaller in tests.
+	limit int
 }
 
-// replConn is one replication session.
+// replConn is one DAEMON DBSession connection.
 type replConn struct {
-	peer      server.Peer
-	announced bool
-	refused   atomic.Bool
+	peer server.Peer
+	// replicating is set once the connection reads table_acls as a replica does.
+	replicating atomic.Bool
+	announced   atomic.Bool
+	refused     atomic.Bool
+	// tracked says the connection is in active, counted that it is counted in untracked, and
+	// closed that it has closed. All under aclMembers.mu.
+	tracked, counted, closed bool
 }
 
 func newACLMembers(acls *server.TableACLs, log *slog.Logger) *aclMembers {
-	return &aclMembers{acls: acls, log: log, now: time.Now,
-		announced: map[string]time.Time{}, active: map[string]*replConn{}}
+	return &aclMembers{acls: acls, log: log, now: time.Now, limit: maxMembers,
+		announced: map[string]time.Time{}, active: map[*replConn]struct{}{}}
 }
 
 // memberKey names a member by its authenticated identity and host.
@@ -73,8 +88,20 @@ func (m *aclMembers) announce(p server.Peer, version int) {
 		return
 	}
 	m.mu.Lock()
-	m.announced[memberKey(p)] = m.now()
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	now := m.now()
+	for k, at := range m.announced {
+		if now.Sub(at) >= announceTTL {
+			delete(m.announced, k)
+		}
+	}
+	key := memberKey(p)
+	if _, ok := m.announced[key]; !ok && len(m.announced) >= m.limit {
+		m.log.Error("table ACLs: too many replication members announced; this one is not recorded",
+			"member", key, "limit", m.limit)
+		return
+	}
+	m.announced[key] = now
 }
 
 func (m *aclMembers) isAnnounced(p server.Peer) bool {
@@ -84,47 +111,85 @@ func (m *aclMembers) isAnnounced(p server.Peer) bool {
 	return ok && m.now().Sub(at) < announceTTL
 }
 
-// wrap is the access hook for one connection (server.Service.SetAccessHook).
-func (m *aclMembers) wrap(level server.Level, peer server.Peer, inner func(string) dbrpc.TableAccess) func(string) dbrpc.TableAccess {
-	if level != server.LevelDaemon {
-		return inner
+// replicationRead reports whether a request reading tables with op is a replica copying
+// table_acls: a watch, its head, or a snapshot of it.
+func replicationRead(op string, tables []string) bool {
+	switch op {
+	case "Watch", "WatchWire", "WatchHead", "Snapshot":
+	default:
+		return false
 	}
-	var once sync.Once
-	var rc *replConn
-	return func(table string) dbrpc.TableAccess {
-		if strings.EqualFold(table, server.TableACLsTable) {
-			once.Do(func() { rc = m.register(peer) })
-		}
-		acc := inner(table)
-		if rc != nil && rc.refused.Load() {
-			acc.Select = false
-			acc.Version ^= 0x5eed // ends the session's open watches
-		}
-		return acc
+	return slices.ContainsFunc(tables, func(t string) bool { return strings.EqualFold(t, server.TableACLsTable) })
+}
+
+// sessionHook gives each DBSession connection its hooks (server.Service.SetSessionHook): a DAEMON
+// connection is watched for replication reads, refused reads once it is a replica that must be,
+// and forgotten when it closes.
+func (m *aclMembers) sessionHook(peer server.Peer, level server.Level) server.ConnHooks {
+	if level != server.LevelDaemon {
+		return server.ConnHooks{}
+	}
+	rc := &replConn{peer: peer}
+	return server.ConnHooks{
+		Access: func(inner func(string) dbrpc.TableAccess) func(string) dbrpc.TableAccess {
+			return func(table string) dbrpc.TableAccess {
+				acc := inner(table)
+				if rc.refused.Load() {
+					acc.Select = false
+					acc.Version ^= 0x5eed // ends the session's open watches
+				}
+				return acc
+			}
+		},
+		OnRead: func(op string, tables []string) {
+			if replicationRead(op, tables) {
+				m.register(rc)
+			}
+		},
+		Close: func() { m.unregister(rc) },
 	}
 }
 
-// register records a replication session, refusing it when it did not announce and read-narrowing
-// rules exist.
-func (m *aclMembers) register(peer server.Peer) *replConn {
-	rc := &replConn{peer: peer, announced: m.isAnnounced(peer)}
-	if !rc.announced && m.acls.ReadNarrowed() {
+// register records rc as a replication session, the first time it reads as one, refusing it
+// when it did not announce and read-narrowing rules exist.
+func (m *aclMembers) register(rc *replConn) {
+	if rc.replicating.Swap(true) {
+		return
+	}
+	rc.announced.Store(m.isAnnounced(rc.peer))
+	if !rc.announced.Load() && m.acls.ReadNarrowed() {
 		rc.refused.Store(true)
 		m.log.Error("table ACLs: refusing replication to a follower that does not enforce table ACLs, because "+
-			"read-narrowing rules exist; upgrade it", "member", memberKey(peer))
+			"read-narrowing rules exist; upgrade it", "member", memberKey(rc.peer))
 	}
 	m.mu.Lock()
-	m.active[peer.Addr] = rc
-	m.mu.Unlock()
-	return rc
+	defer m.mu.Unlock()
+	switch {
+	case rc.closed:
+	case len(m.active) >= m.limit:
+		m.untracked++
+		rc.counted = true
+		m.log.Error("table ACLs: too many replication sessions to track; statements that narrow reads are "+
+			"refused until some close", "member", memberKey(rc.peer), "limit", m.limit)
+	default:
+		rc.tracked = true
+		m.active[rc] = struct{}{}
+	}
 }
 
-// sessionHook removes a connection's replication session when it closes.
-func (m *aclMembers) sessionHook(peer server.Peer, _ server.Level) func() {
-	return func() {
-		m.mu.Lock()
-		delete(m.active, peer.Addr)
-		m.mu.Unlock()
+// unregister forgets rc once its connection has closed.
+func (m *aclMembers) unregister(rc *replConn) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if rc.closed {
+		return
+	}
+	rc.closed = true
+	switch {
+	case rc.tracked:
+		delete(m.active, rc)
+	case rc.counted:
+		m.untracked--
 	}
 }
 
@@ -133,12 +198,16 @@ func (m *aclMembers) sessionHook(peer server.Peer, _ server.Level) func() {
 func (m *aclMembers) narrowGate() error {
 	m.mu.Lock()
 	var missing []string
-	for _, rc := range m.active {
-		if !rc.announced {
+	for rc := range m.active {
+		if !rc.announced.Load() {
 			missing = append(missing, memberKey(rc.peer))
 		}
 	}
+	untracked := m.untracked
 	m.mu.Unlock()
+	if untracked > 0 {
+		missing = append(missing, fmt.Sprintf("%d replication session(s) past the tracking limit", untracked))
+	}
 	if len(missing) == 0 {
 		return nil
 	}

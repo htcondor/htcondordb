@@ -709,25 +709,26 @@ func writeRow(t *testing.T, svc *server.Service, table, key, text string) {
 func TestACLMixedVersionMembers(t *testing.T) {
 	n := newACLNode(t, t.TempDir(), true)
 	m := n.ctl.members
-	n.svc.SetAccessHook(m.wrap)
 	n.svc.SetSessionHook(m.sessionHook)
 
 	old := server.NewPeer("", aclDmn, "192.0.2.50:4000", true)
-	acc := n.svc.ServeOptionsFor(server.LevelDaemon, old).TableAccess
-	acc(server.TableACLsTable) // the old follower replicates table_acls like every table
+	opts, closeOld := n.svc.SessionOptions(server.LevelDaemon, old)
+	opts.OnRead("WatchWire", []string{server.TableACLsTable}) // an old follower replicates table_acls like every table
 	if ok, code, msg := n.run(t, "REVOKE SELECT ON unowned FROM PUBLIC", aclDmn, server.LevelDaemon); ok || code != server.CodeMemberNotReady || !strings.Contains(msg, "192.0.2.50") {
 		t.Errorf("narrowing with an old member connected: ok=%v code=%s msg=%s", ok, code, msg)
 	}
 	if ok, _, msg := n.run(t, "GRANT INSERT ON unowned TO 'bob@ap.example'", aclDmn, server.LevelDaemon); !ok {
 		t.Errorf("a write-side statement is gated: %s", msg)
 	}
-	m.sessionHook(old, server.LevelDaemon)() // the old member disconnects
+	closeOld() // the old member disconnects
 	n.mustRun(t, "REVOKE SELECT ON unowned FROM PUBLIC", aclDmn, server.LevelDaemon)
 
 	// Read-narrowing rules exist now: an unannounced replication session is refused.
 	old2 := server.NewPeer("", aclDmn, "192.0.2.51:4000", true)
-	acc2 := n.svc.ServeOptionsFor(server.LevelDaemon, old2).TableAccess
-	if acc2(server.TableACLsTable).Select || acc2("unowned").Select {
+	opts2, close2 := n.svc.SessionOptions(server.LevelDaemon, old2)
+	defer close2()
+	opts2.OnRead("Snapshot", []string{server.TableACLsTable})
+	if opts2.TableAccess(server.TableACLsTable).Select || opts2.TableAccess("unowned").Select {
 		t.Error("an unannounced follower is served once read-narrowing rules exist")
 	}
 	// An announced one is served.
@@ -739,14 +740,138 @@ func TestACLMixedVersionMembers(t *testing.T) {
 	req := aclAd(repl.ACLRequest{Action: "announce"})
 	req.InsertAttr("TableACL", server.ACLProtocolVersion)
 	n.ctl.handle(req, newer, server.LevelDaemon, false)
-	acc3 := n.svc.ServeOptionsFor(server.LevelDaemon, newer).TableAccess
-	if !acc3(server.TableACLsTable).Select || !acc3("unowned").Select {
+	opts3, close3 := n.svc.SessionOptions(server.LevelDaemon, newer)
+	defer close3()
+	opts3.OnRead("WatchWire", []string{server.TableACLsTable})
+	if !opts3.TableAccess(server.TableACLsTable).Select || !opts3.TableAccess("unowned").Select {
 		t.Error("an announced follower is refused")
 	}
 	// Announcing needs DAEMON.
 	resp := n.ctl.handle(req, peerOf(aclBob), server.LevelWrite, false)
 	if ok, _ := resp.EvaluateAttrBool("Ok"); ok {
 		t.Error("a WRITE session announced replication support")
+	}
+}
+
+// sessionClient serves a dbrpc connection to n as a DBSession connection from peer at level is
+// served -- session hooks included -- and closes the hooks when the connection ends.
+func (n *aclNode) sessionClient(t *testing.T, level server.Level, peer server.Peer) *dbrpc.Client {
+	t.Helper()
+	cp, sp := net.Pipe()
+	opts, closeHooks := n.svc.SessionOptions(level, peer)
+	go func() {
+		defer closeHooks()
+		_ = n.svc.RPC().ServeConnOpts(dbrpc.NewStreamConn(sp), opts)
+	}()
+	c := dbrpc.NewClient(dbrpc.NewStreamConn(cp), dbrpc.WithPeerSessionAttrs(dbrpc.ServerSessionAttrs()))
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+// TestACLReplicationMembersAreReplicas: only a DAEMON session that watches or snapshots
+// table_acls counts as a replication member. Listing tables, reading other tables, or querying
+// table_acls does not; Flight sessions never do; a member is forgotten when its connection
+// closes.
+func TestACLReplicationMembersAreReplicas(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), true)
+	m := n.ctl.members
+	n.svc.SetSessionHook(m.sessionHook)
+	if _, err := n.svc.Catalog().CreateTable("unowned"); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	admin := n.sessionClient(t, server.LevelDaemon, server.NewPeer("", aclDmn, "192.0.2.77:5000", true))
+	if _, err := admin.Tables(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.QueryTable(ctx, "unowned", "true", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.QueryTable(ctx, server.TableACLsTable, "true", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.narrowGate(); err != nil {
+		t.Errorf("a DAEMON client that listed and queried tables counts as a replica: %v", err)
+	}
+	f := flightOptionsFor(n.svc)(dbrpc.ServeOptions{ReadOnly: true, IncludePrivate: true, Privileged: true}, "192.0.2.78:1", aclDmn)
+	if f.OnRead != nil {
+		t.Error("a Flight session carries the replication hook")
+	}
+
+	wctx, cancel := context.WithCancel(ctx)
+	replica := n.sessionClient(t, server.LevelDaemon, server.NewPeer("", aclDmn, "192.0.2.79:5000", true))
+	ch, stop, err := replica.WatchTable(wctx, server.TableACLsTable, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aclWaitUntil(t, 10*time.Second, "the watching session counts as a replica", func() bool { return m.narrowGate() != nil })
+	stop()
+	cancel()
+	for range ch {
+	}
+	replica.Close()
+	aclWaitUntil(t, 10*time.Second, "the replica is forgotten once it closes", func() bool { return m.narrowGate() == nil })
+}
+
+// TestACLReplicationMembersBounded: the leader tracks a bounded number of replication sessions and
+// announcements; past the bound, sessions still block read-narrowing statements, and forgetting
+// them on close brings the count back.
+func TestACLReplicationMembersBounded(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), true)
+	m := n.ctl.members
+	m.limit = 2
+	var closes []func()
+	for i := 0; i < 5; i++ {
+		p := server.NewPeer("", aclDmn, fmt.Sprintf("192.0.2.%d:1", 100+i), true)
+		m.announce(p, server.ACLProtocolVersion)
+		h := m.sessionHook(p, server.LevelDaemon)
+		h.OnRead("WatchWire", []string{server.TableACLsTable})
+		closes = append(closes, h.Close)
+	}
+	m.mu.Lock()
+	nAnn, nAct, nUn := len(m.announced), len(m.active), m.untracked
+	m.mu.Unlock()
+	if nAnn > 2 || nAct > 2 || nUn != 3 {
+		t.Fatalf("announced=%d active=%d untracked=%d, want at most 2, 2 and 3", nAnn, nAct, nUn)
+	}
+	if err := m.narrowGate(); err == nil {
+		t.Error("untracked replication sessions do not block read-narrowing statements")
+	}
+	for _, c := range closes {
+		c()
+		c() // closing twice changes nothing
+	}
+	m.mu.Lock()
+	nAct, nUn = len(m.active), m.untracked
+	m.mu.Unlock()
+	if nAct != 0 || nUn != 0 {
+		t.Fatalf("after every session closed: active=%d untracked=%d", nAct, nUn)
+	}
+	if err := m.narrowGate(); err != nil {
+		t.Errorf("narrowGate after every session closed: %v", err)
+	}
+}
+
+// TestACLReplicationHooksConcurrent: one connection's hooks are used from many request goroutines
+// at once (run under -race).
+func TestACLReplicationHooksConcurrent(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), true)
+	m := n.ctl.members
+	n.svc.SetSessionHook(m.sessionHook)
+	for i := 0; i < 50; i++ {
+		opts, closeHooks := n.svc.SessionOptions(server.LevelDaemon, server.NewPeer("", aclDmn, "192.0.2.1:1", true))
+		var wg sync.WaitGroup
+		for _, fn := range []func(){
+			func() { opts.OnRead("WatchWire", []string{server.TableACLsTable}) },
+			func() { opts.TableAccess(server.TableACLsTable) },
+			func() { opts.TableAccess("unowned") },
+			func() { _ = m.narrowGate() },
+		} {
+			wg.Add(1)
+			go func() { defer wg.Done(); fn() }()
+		}
+		wg.Wait()
+		closeHooks()
 	}
 }
 

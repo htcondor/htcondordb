@@ -302,8 +302,7 @@ type Service struct {
 	skipMu           sync.Mutex
 	lastRequireSkips map[string]string
 
-	onSession  func(Peer, Level) func()
-	accessHook func(Level, Peer, func(string) dbrpc.TableAccess) func(string) dbrpc.TableAccess
+	onSession func(Peer, Level) ConnHooks
 
 	// backups records the outcome of every snapshot this daemon takes, for the metrics endpoint
 	// and for an operator asking when the last one succeeded.
@@ -562,7 +561,8 @@ func (s *Service) handleSession(ctx context.Context, c *cedarserver.Conn) error 
 			"remote", c.RemoteAddr, "user", peerUser(c), "allow_level", allowed.String(),
 			"level", level.String(), "limits", c.AuthorizationLimits())
 	}
-	opts := s.ServeOptionsFor(level, PeerOf(c))
+	opts, closeHooks := s.SessionOptions(level, PeerOf(c))
+	defer closeHooks()
 	// Names the connection for diagnostics only: it is what a per-query log line and a
 	// slow-query exemplar report as the user who ran the expensive query. Authorization
 	// is already decided by level.
@@ -580,9 +580,6 @@ func (s *Service) handleSession(ctx context.Context, c *cedarserver.Conn) error 
 	s.log.Info("htcondordb session opened",
 		"remote", c.RemoteAddr, "user", peerUser(c), "level", level.String(),
 		"read_only", opts.ReadOnly, "private_visible", opts.IncludePrivate)
-	if s.onSession != nil {
-		defer s.onSession(PeerOf(c), level)()
-	}
 
 	conn := dbrpc.NewCedarConn(ctx, c.Stream)
 	err := s.rpc.ServeConnOpts(conn, opts)
@@ -663,21 +660,43 @@ func (s *Service) ServeOptionsFor(level Level, peer Peer) dbrpc.ServeOptions {
 	}
 	opts.TableWritable = s.acls.DDLGateFor(level, peer)
 	opts.TableAccess = s.acls.AccessFor(level, peer)
-	if s.accessHook != nil {
-		opts.TableAccess = s.accessHook(level, peer, opts.TableAccess)
-	}
 	opts.Virtual = s.acls.CatalogFor(level)
 	return opts
 }
 
-// SetSessionHook sets a function called when a DBSession connection opens, with its peer and
-// level; the function it returns is called when the connection closes. Set before serving.
-func (s *Service) SetSessionHook(f func(Peer, Level) func()) { s.onSession = f }
+// ConnHooks attach to one DBSession connection: what SetSessionHook's function returns for it.
+// Every field is optional.
+type ConnHooks struct {
+	// Access wraps the connection's TableAccess.
+	Access func(func(string) dbrpc.TableAccess) func(string) dbrpc.TableAccess
+	// OnRead is the connection's dbrpc ServeOptions.OnRead: the tables each request reads.
+	OnRead func(op string, tables []string)
+	// Close is called once the connection has closed.
+	Close func()
+}
 
-// SetAccessHook wraps every connection's TableAccess. Set before serving. The HA layer uses it
-// to see replication sessions.
-func (s *Service) SetAccessHook(f func(Level, Peer, func(string) dbrpc.TableAccess) func(string) dbrpc.TableAccess) {
-	s.accessHook = f
+// SetSessionHook sets a function called for each DBSession connection as it opens, with its
+// peer and level; the hooks it returns apply to that connection alone. Only DBSession
+// connections have them: the HA layer uses them to see replication sessions, which arrive there
+// and nowhere else. Set before serving.
+func (s *Service) SetSessionHook(f func(Peer, Level) ConnHooks) { s.onSession = f }
+
+// SessionOptions is ServeOptionsFor with the session hooks (SetSessionHook) applied, as a DBSession
+// connection is served. Call the returned function once the connection has closed.
+func (s *Service) SessionOptions(level Level, peer Peer) (dbrpc.ServeOptions, func()) {
+	opts := s.ServeOptionsFor(level, peer)
+	if s.onSession == nil {
+		return opts, func() {}
+	}
+	h := s.onSession(peer, level)
+	if h.Access != nil {
+		opts.TableAccess = h.Access(opts.TableAccess)
+	}
+	opts.OnRead = h.OnRead
+	if h.Close == nil {
+		return opts, func() {}
+	}
+	return opts, h.Close
 }
 
 // traceHookFor is the TraceRequest hook for a connection authorized as user: the service's
