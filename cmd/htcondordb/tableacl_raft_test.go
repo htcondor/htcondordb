@@ -220,3 +220,70 @@ func TestACLRaftLoadingFailsClosed(t *testing.T) {
 		t.Error("a DAEMON was refused before the raft state loads")
 	}
 }
+
+// TestACLRaftRestartNoWideWindow: a member restarted with a raft snapshot taken before a table was
+// created and narrowed never serves that table's rows below DAEMON: raft's start-up restore takes
+// table_acls back to the snapshot while the table keeps its rows, and the node refuses reads below
+// DAEMON until its log has replayed the rule.
+func TestACLRaftRestartNoWideWindow(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), false)
+	dataDir := t.TempDir()
+	h := &haRuntime{aclStore: n.store, members: haMembersOf(t, aclDmn)}
+	coord := startRaftNode(t, n, h, dataDir, nil)
+	if _, err := coord.WaitForLeader(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	h.attachCoordinator(coord)
+	h.raftACLRound(coord, noVoters)
+	wantMode(t, "finalized", n, server.StoredFinalized)
+	if err := coord.Snapshot(); err != nil {
+		t.Fatal(err)
+	}
+	writeRow(t, n.svc, "late", "k", `S = "x"`)
+	n.mustRun(t, "REVOKE SELECT ON late FROM PUBLIC", aclDmn, server.LevelDaemon)
+	if bobSelects(n, "late") {
+		t.Fatal("bob reads the narrowed table before the restart")
+	}
+	_ = coord.Close()
+
+	// A new process: nothing from the old coordinator.
+	n.store.fsmRecord, n.store.caughtUp = nil, nil
+	n.store.coord = func() *consistent.Coordinator { return nil }
+	n.store.reload()
+	var wide atomic.Int64
+	stop := make(chan struct{})
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if d, ok := n.svc.Catalog().Table("late"); ok && len(d.Keys()) > 0 && bobSelects(n, "late") {
+				wide.Add(1)
+			}
+		}
+	}()
+	replayed := make(chan struct{}, 1)
+	coord = startRaftNode(t, n, h, dataDir, func() { replayed <- struct{}{} })
+	h.attachCoordinator(coord)
+	select {
+	case <-replayed:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the restarted node did not replay its log")
+	}
+	close(stop)
+	<-sampled
+	if c := wide.Load(); c > 0 {
+		t.Errorf("bob could read the narrowed table on %d samples after the restart", c)
+	}
+	wantMode(t, "after the replay", n, server.StoredFinalized)
+	if bobSelects(n, "late") {
+		t.Error("bob reads the narrowed table after the replay")
+	}
+	if !bobSelects(n, "other") {
+		t.Error("a table no rule names is refused after the replay")
+	}
+}

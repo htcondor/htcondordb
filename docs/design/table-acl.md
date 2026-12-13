@@ -733,7 +733,14 @@ finalization:
   the FSM applies an op on `table_acls` only from an ACL statement batch (`Batch.ACL`, refused on
   `DBControl` and dropped by older decoders); any other is skipped on every member, and the rest
   of its batch applies. A member restoring a snapshot serves nothing below DAEMON until the
-  restore ends, and re-reads `table_acls` as soon as a batch changes it. Finalization needs
+  restore ends, and re-reads `table_acls` as soon as a batch changes it. A restarted member also
+  serves nothing below DAEMON until its FSM has applied the last command its raft log held at
+  start-up: raft first restores its latest snapshot, which takes the snapshot's tables (and
+  `table_acls`, and the record) back in time while a table the snapshot lacks keeps its rows, so
+  until the log replays a table's rows can be present without its rule. A member that cannot reach
+  a quorum stays closed until it does; one whose last entry was never committed (a crashed leader's
+  tail that the next leader overwrote) stays closed until the cluster commits a write at or past
+  that index. Finalization needs
   `HTCONDORDB_HA_MEMBERS` (§14).
 
   The FSM does not re-check the voter set when it applies Finalize: raft hands an FSM its
@@ -747,7 +754,7 @@ Statements are refused (`NotFinalized`) until a node is finalized. A node's stat
 |-------|------|--------|
 | finalized | standalone or leader-follower: its record's nonce is the one the meta row carries; consistent: the FSM holds the record | records apply |
 | unfinalized | no finalization happened that it knows of, and either `table_acls` holds no rules, its leader is known not to have finalized, or (consistent) the FSM holds no record | rows are ignored |
-| unverified | rules may exist but it cannot establish them: a lost record, a restored snapshot from before table ACLs or another daemon, a leader that did not answer, a replicated meta row its leader's answer contradicts, a raft snapshot being restored | nothing applies, and below DAEMON every table the rows name is refused (every table, when a row names none or while a restore runs); logged at Error |
+| unverified | rules may exist but it cannot establish them: a lost record, a restored snapshot from before table ACLs or another daemon, a leader that did not answer, a replicated meta row its leader's answer contradicts, a raft snapshot being restored, a restarted member replaying its raft log | nothing applies, and below DAEMON every table the rows name is refused (every table, when a row names none, while a restore runs or while the log replays); logged at Error |
 
 Ignoring rows where no rule can be legitimate does not widen anything: a leader from before table
 ACLs, and a cluster that has not finalized, ignore those rows themselves. Where a rule may be

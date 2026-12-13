@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections/wire"
@@ -39,6 +40,13 @@ type FSM struct {
 	record *FinalRecord
 	// recordFile keeps record; zero (no directory) keeps it in memory only.
 	recordFile markerfile.File
+
+	// applied is the highest log index whose command the FSM holds; caughtUp is set once it
+	// reaches replayTo, the last command in the raft log at start-up, and onCaughtUp is called then.
+	applied    atomic.Uint64
+	replayTo   uint64
+	caughtUp   atomic.Bool
+	onCaughtUp func()
 }
 
 // FinalRecord is the cluster's table-ACL finalization, as the FSM applied it.
@@ -69,7 +77,9 @@ const recordFileName = "acl_finalized.json"
 // (pre-multi-table log entries and single-table batches). The FSM is the catalog's sole
 // writer in consistent mode.
 func NewFSM(cat *db.Catalog, defaultTable string) *FSM {
-	return &FSM{cat: cat, defaultTable: defaultTable, log: slog.Default()}
+	f := &FSM{cat: cat, defaultTable: defaultTable, log: slog.Default()}
+	f.caughtUp.Store(true)
+	return f
 }
 
 // newFSMFor builds the FSM a coordinator with cfg runs, loading its finalization record.
@@ -130,11 +140,64 @@ func (f *FSM) Apply(l *raft.Log) interface{} {
 	if l.Type != raft.LogCommand {
 		return nil
 	}
+	defer f.noteApplied(l.Index)
 	batch, err := DecodeBatch(l.Data)
 	if err != nil {
 		return err
 	}
 	return f.applyBatch(batch, l.Index)
+}
+
+// awaitReplay makes CaughtUp false until the FSM holds the command at index (none when 0), then
+// calls onCaughtUp. It is set before raft starts.
+func (f *FSM) awaitReplay(index uint64, onCaughtUp func()) {
+	f.replayTo, f.onCaughtUp = index, onCaughtUp
+	f.caughtUp.Store(false)
+	f.noteApplied(0)
+}
+
+// noteApplied records that the FSM holds every command through index.
+func (f *FSM) noteApplied(index uint64) {
+	for {
+		cur := f.applied.Load()
+		if index <= cur || f.applied.CompareAndSwap(cur, index) {
+			break
+		}
+	}
+	if f.applied.Load() < f.replayTo || !f.caughtUp.CompareAndSwap(false, true) {
+		return
+	}
+	if f.replayTo > 0 {
+		f.log.Info("consistent: the raft log written before this start has been applied", "index", f.replayTo)
+	}
+	if f.onCaughtUp != nil {
+		f.onCaughtUp()
+	}
+}
+
+// CaughtUp reports whether the FSM holds every command the raft log held at start-up.
+func (f *FSM) CaughtUp() bool { return f.caughtUp.Load() }
+
+// lastCommandIndex is the index of the last command entry in logs; 0 when it holds none.
+func lastCommandIndex(logs raft.LogStore) (uint64, error) {
+	first, err := logs.FirstIndex()
+	if err != nil {
+		return 0, fmt.Errorf("consistent: reading the raft log: %w", err)
+	}
+	last, err := logs.LastIndex()
+	if err != nil {
+		return 0, fmt.Errorf("consistent: reading the raft log: %w", err)
+	}
+	for i := last; i >= first && i != 0; i-- {
+		var l raft.Log
+		if err := logs.GetLog(i, &l); err != nil {
+			return 0, fmt.Errorf("consistent: reading raft log entry %d: %w", i, err)
+		}
+		if l.Type == raft.LogCommand {
+			return i, nil
+		}
+	}
+	return 0, nil
 }
 
 // applyBatch applies a batch, grouping ops by table (each table's ops in one transaction).

@@ -127,6 +127,9 @@ type aclStore struct {
 	// fsmRecord is the raft FSM's finalization record, on a consistent member; nil until the
 	// coordinator exists.
 	fsmRecord func() (nonce string, ok bool)
+	// caughtUp reports, on a consistent member, whether the FSM has replayed the raft log it held at
+	// start-up; nil until the coordinator exists.
+	caughtUp func() bool
 	// loading is set while an FSM snapshot is being restored: nothing below DAEMON is served.
 	loading atomic.Bool
 
@@ -299,6 +302,12 @@ func (s *aclStore) read() server.StoredInput {
 func (s *aclStore) readMember(c aclContents) server.StoredInput {
 	if s.fsmRecord == nil {
 		return server.StoredInput{Mode: server.StoredUnverified, All: true, Problem: "the raft state is not loaded yet"}
+	}
+	// Until the log written before this start has replayed, the catalog can hold a table's rows
+	// without the rule that governs them: raft restored an older snapshot of table_acls, and left
+	// the tables that snapshot lacks as they were.
+	if s.caughtUp != nil && !s.caughtUp() {
+		return server.StoredInput{Mode: server.StoredUnverified, All: true, Problem: "the raft log written before this start is replaying"}
 	}
 	if _, ok := s.fsmRecord(); !ok {
 		return server.StoredInput{Mode: server.StoredUnfinalized,

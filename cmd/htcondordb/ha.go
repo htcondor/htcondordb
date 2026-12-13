@@ -540,6 +540,7 @@ func (h *haRuntime) coordinatorHooks(svc *server.Service, cc *consistent.Coordin
 		store.loading.Store(false)
 		store.reload()
 	}
+	cc.OnCaughtUp = store.reload
 	cc.ACLState = func() int { return consistent.TableACLVersion }
 }
 
@@ -550,19 +551,24 @@ func (h *haRuntime) attachCoordinator(coord *consistent.Coordinator) {
 	if h.aclStore == nil {
 		return
 	}
-	h.aclStore.coord = func() *consistent.Coordinator { return coord }
-	h.aclStore.writes = func() (bool, string) {
+	s := h.aclStore
+	// Set under reloadMu: the FSM may already be reloading the store (OnCaughtUp, OnTableApplied).
+	s.reloadMu.Lock()
+	s.coord = func() *consistent.Coordinator { return coord }
+	s.writes = func() (bool, string) {
 		if coord.IsLeader() {
 			return true, ""
 		}
 		addr, _ := coord.LeaderAddr()
 		return false, addr
 	}
-	h.aclStore.fsmRecord = func() (string, bool) {
+	s.fsmRecord = func() (string, bool) {
 		r, ok := coord.FinalRecord()
 		return r.Nonce, ok
 	}
-	h.aclStore.reload()
+	s.caughtUp = coord.CaughtUp
+	s.reloadMu.Unlock()
+	s.reload()
 }
 
 // startSelfJoin launches a background goroutine that registers this node as a raft

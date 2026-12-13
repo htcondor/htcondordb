@@ -282,6 +282,8 @@ statements are refused (`NotFinalized`) until then:
   register. This needs `HTCONDORDB_HA_MEMBERS`. Rows written into `table_acls`
   before finalization, a meta row claiming finalization included, are ignored
   and then removed; there is no recovery step to run on a consistent cluster.
+  After a restart, a member serves nothing below DAEMON until it has replayed
+  the raft log it held when it stopped.
 
 A node that cannot establish its `table_acls` -- its finalization record lost,
 a snapshot from before table ACLs or another daemon restored, a leader that did

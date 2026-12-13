@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,6 +68,9 @@ type CoordinatorConfig struct {
 	OnTableApplied func(table string)
 	BeforeRestore  func()
 	AfterRestore   func()
+	// OnCaughtUp is called once this node's FSM has applied every command its raft log held when
+	// the coordinator started (CaughtUp).
+	OnCaughtUp func()
 
 	// Timeout bounds raft Apply / membership operations (default 10s).
 	Timeout time.Duration
@@ -142,10 +146,15 @@ func NewCoordinator(cfg CoordinatorConfig) (*Coordinator, error) {
 	if err == nil {
 		err = fsm.checkRecord(store, snaps)
 	}
+	var replayTo uint64
+	if err == nil {
+		replayTo, err = lastCommandIndex(store)
+	}
 	if err != nil {
 		_ = store.Close()
 		return nil, err
 	}
+	fsm.awaitReplay(replayTo, cfg.OnCaughtUp)
 	layer := NewStreamLayer(cfg.Advertise, cfg.Dial)
 	trans := raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{
 		Stream:  layer,
@@ -163,6 +172,11 @@ func NewCoordinator(cfg CoordinatorConfig) (*Coordinator, error) {
 		_ = store.Close()
 		trans.Close()
 		return nil, fmt.Errorf("consistent: creating raft: %w", err)
+	}
+	// raft restored its latest snapshot, if any, before returning: the FSM holds every command up
+	// to that snapshot's index.
+	if idx, perr := strconv.ParseUint(r.Stats()["last_snapshot_index"], 10, 64); perr == nil {
+		fsm.noteApplied(idx)
 	}
 
 	c := &Coordinator{
@@ -325,6 +339,15 @@ func (c *Coordinator) FinalRecord() (FinalRecord, bool) { return c.fsm.FinalReco
 // SetFinalizing marks that the leader is about to propose finalization: from then on a member
 // without table-ACL support is refused registration, as it is after finalization.
 func (c *Coordinator) SetFinalizing(on bool) { c.finalizing.Store(on) }
+
+// CaughtUp reports whether this node's FSM has applied every command its raft log held when the
+// coordinator started. Until then the catalog can mix the snapshot raft restored at start-up with
+// what was applied after it: a table the snapshot lacks keeps the rows it had at shutdown, while
+// the snapshot's tables go back to the snapshot until the log replays.
+func (c *Coordinator) CaughtUp() bool { return c.fsm.CaughtUp() }
+
+// Snapshot has raft take a snapshot of the FSM now.
+func (c *Coordinator) Snapshot() error { return c.raft.Snapshot().Error() }
 
 // FSM is this node's state machine.
 func (c *Coordinator) FSM() *FSM { return c.fsm }

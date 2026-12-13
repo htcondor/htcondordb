@@ -287,24 +287,36 @@ func TestACLFollowerHelloRefusedAsUnknownCommand(t *testing.T) {
 // returns it once it leads, with the runtime that drives its table-ACL round.
 func singleRaftNode(t *testing.T, n *aclNode) (*consistent.Coordinator, *haRuntime) {
 	t.Helper()
-	n.store.role = func() aclRole { return roleMember }
 	h := &haRuntime{aclStore: n.store, members: haMembersOf(t, aclDmn)}
-	cc := consistent.CoordinatorConfig{NodeID: "n1", Advertise: "n1", Catalog: n.svc.Catalog(),
-		Dial: func(context.Context, string, time.Duration) (*stream.Stream, error) {
-			return nil, errors.New("one node")
-		},
-		DataDir: t.TempDir(), Bootstrap: true, Timeout: 10 * time.Second, Logger: quietLog()}
-	h.coordinatorHooks(n.svc, &cc)
-	c, err := consistent.NewCoordinator(cc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = c.Close() })
+	c := startRaftNode(t, n, h, t.TempDir(), nil)
 	if _, err := c.WaitForLeader(10 * time.Second); err != nil {
 		t.Fatal(err)
 	}
 	h.attachCoordinator(c)
 	return c, h
+}
+
+// startRaftNode starts n's one-node coordinator in dataDir with h's hooks, as the daemon does,
+// calling caughtUp too when it has replayed its log. It does not attach it to h.
+func startRaftNode(t *testing.T, n *aclNode, h *haRuntime, dataDir string, caughtUp func()) *consistent.Coordinator {
+	t.Helper()
+	n.store.role = func() aclRole { return roleMember }
+	cc := consistent.CoordinatorConfig{NodeID: "n1", Advertise: "n1", Catalog: n.svc.Catalog(),
+		Dial: func(context.Context, string, time.Duration) (*stream.Stream, error) {
+			return nil, errors.New("one node")
+		},
+		DataDir: dataDir, Bootstrap: true, Timeout: 10 * time.Second, Logger: quietLog()}
+	h.coordinatorHooks(n.svc, &cc)
+	if caughtUp != nil {
+		reload := cc.OnCaughtUp
+		cc.OnCaughtUp = func() { reload(); caughtUp() }
+	}
+	c, err := consistent.NewCoordinator(cc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
 }
 
 func noVoters(string) (consistent.VoterACL, error) {
