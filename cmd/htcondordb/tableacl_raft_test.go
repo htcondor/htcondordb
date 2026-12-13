@@ -201,3 +201,22 @@ type snapSink struct{ bytes.Buffer }
 func (b *snapSink) ID() string    { return "test" }
 func (b *snapSink) Cancel() error { return nil }
 func (b *snapSink) Close() error  { return nil }
+
+// TestACLRaftLoadingFailsClosed: a consistent member whose raft state is not loaded yet cannot
+// tell whether its cluster finalized, so below DAEMON it serves no table at all, whatever
+// table_acls holds.
+func TestACLRaftLoadingFailsClosed(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), false)
+	writeRow(t, n.svc, "secrets", "k", `Owner = "alice"`)
+	n.store.role = func() aclRole { return roleMember }
+	n.store.reload()
+	wantMode(t, "before the raft state loads", n, server.StoredUnverified)
+	for _, table := range []string{"secrets", "other"} {
+		if bobSelects(n, table) {
+			t.Errorf("bob reads %s before the raft state loads", table)
+		}
+	}
+	if !n.svc.ACLs().AccessFor(server.LevelDaemon, peerOf(aclDmn))("secrets").Select {
+		t.Error("a DAEMON was refused before the raft state loads")
+	}
+}
