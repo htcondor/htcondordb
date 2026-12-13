@@ -1,13 +1,13 @@
-github.com/PelicanPlatform/classad v0.54.2-0.20261213160203-0192b90a2abf h1:FgF24MEUPGwFksA3Ov8sZNG5lsXKAenNyMYThVTmgZc=
-github.com/PelicanPlatform/classad v0.54.2-0.20261213160203-0192b90a2abf/go.mod h1:PEBQZp1N+KqUcAPMWhHqdCq+P5OSEYT2V14SeiXVM04=
+github.com/PelicanPlatform/classad v0.54.2-0.20261213160622-32fa2457f579 h1:Oensu3YtAGye72uWY5/fjOGWaZjE+iSUlU0A7x0fHK8=
+github.com/PelicanPlatform/classad v0.54.2-0.20261213160622-32fa2457f579/go.mod h1:PEBQZp1N+KqUcAPMWhHqdCq+P5OSEYT2V14SeiXVM04=
 github.com/PelicanPlatform/classad/changefeed v0.54.1 h1:Tm6uRMTlO9C2OosQMjkG0ZRc9LVERrKQZwUqLfsFfuY=
 github.com/PelicanPlatform/classad/changefeed v0.54.1/go.mod h1:7l2Q6UHVh2NNstkFua66EQKXTd9sCzNeTcfMCcsx+/o=
 github.com/PelicanPlatform/classad/collections v0.54.1 h1:gc+BFt49bwOrhZQmHs9Urh+a3WFM1ZS8Mr8q2xr2V+I=
 github.com/PelicanPlatform/classad/collections v0.54.1/go.mod h1:V5tnYyaH0MVIOsqODgo9OAtjvd2iDa88xMu+xMJa3oQ=
 github.com/PelicanPlatform/classad/db v0.54.1 h1:AdwE6fohU75tB1eCObZJ9onKE/DXhKCM54oQfyh4Z+k=
 github.com/PelicanPlatform/classad/db v0.54.1/go.mod h1:jQDTCoDRKQdXlq8fhe37rTDIG22vwIpbdbqWCnOLvaM=
-github.com/PelicanPlatform/classad/dbrpc v0.54.2-0.20261213160203-0192b90a2abf h1:o3vt9kCnflTBNXM89oybkwA72Bdr/Fc3Wdxr9wV5ChQ=
-github.com/PelicanPlatform/classad/dbrpc v0.54.2-0.20261213160203-0192b90a2abf/go.mod h1:bfGobiMM3tPJVjm52f6+csfTRU6+8uKSK9Zh36ueGCc=
+github.com/PelicanPlatform/classad/dbrpc v0.54.2-0.20261213160622-32fa2457f579 h1:IXxzfv5xFZT08Bt3boQL55JV7EEgy6DCvjaYE/XZM8I=
+github.com/PelicanPlatform/classad/dbrpc v0.54.2-0.20261213160622-32fa2457f579/go.mod h1:bfGobiMM3tPJVjm52f6+csfTRU6+8uKSK9Zh36ueGCc=
 github.com/PelicanPlatform/classad/wasmudf v0.54.1 h1:SU9iSiNLmF+iivcmEWdLf2QYpau7oGrn+HABjisEadE=
 github.com/PelicanPlatform/classad/wasmudf v0.54.1/go.mod h1:RVpFzTOjY/ahMDS3NA4paW/clbMdXYlVraT2onL2CfY=
 github.com/RoaringBitmap/roaring/v2 v2.29.0 h1:jSjxqZEqiF9W5dHUFsemupb9bnLaQJwZVe5yMetbsZg=

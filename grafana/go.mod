@@ -3,8 +3,8 @@ module github.com/htcondor/htcondordb/grafana
 go 1.27.3
 
 require (
-	github.com/PelicanPlatform/classad v0.54.2-0.20261213160203-0192b90a2abf
-	github.com/PelicanPlatform/classad/dbrpc v0.54.2-0.20261213160203-0192b90a2abf
+	github.com/PelicanPlatform/classad v0.54.2-0.20261213160622-32fa2457f579
+	github.com/PelicanPlatform/classad/dbrpc v0.54.2-0.20261213160622-32fa2457f579
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/grafana/grafana-plugin-sdk-go v0.303.3
 	github.com/htcondor/cedar v0.7.25
