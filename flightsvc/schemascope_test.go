@@ -2,6 +2,7 @@ package flightsvc
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,9 +23,13 @@ func TestSchemaCacheFollowsTableAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sessions.Close()
+	var flipReadable atomic.Bool
+	flipReadable.Store(true)
 	sessions.SetOptionsFor(func(base dbrpc.ServeOptions, _, user string) dbrpc.ServeOptions {
 		base.TableAccess = func(string) dbrpc.TableAccess {
 			switch user {
+			case "flip":
+				return dbrpc.TableAccess{Select: flipReadable.Load()}
 			case "dec":
 				return dbrpc.TableAccess{Select: true, Decrypt: true}
 			case "reader", "reader2":
@@ -61,5 +66,11 @@ func TestSchemaCacheFollowsTableAccess(t *testing.T) {
 	_, _, err = svc.tableSchema(asUser("nobody"), dbrpc.DefaultTable)
 	if !errors.Is(err, dbrpc.ErrTableNotReadable) {
 		t.Errorf("a session that may not read the table got its schema: err = %v", err)
+	}
+	// An identity whose SELECT is revoked is not served the schema it cached while it had it.
+	deriveSchemaAs(t, svc, asUser("flip"), dbrpc.DefaultTable)
+	flipReadable.Store(false)
+	if _, _, err = svc.tableSchema(asUser("flip"), dbrpc.DefaultTable); !errors.Is(err, dbrpc.ErrTableNotReadable) {
+		t.Errorf("a cached schema was served after SELECT was revoked: err = %v", err)
 	}
 }

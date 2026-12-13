@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,6 +105,67 @@ func TestACLFollowerIgnoresClientWrittenACLs(t *testing.T) {
 	})
 	follower.store.reload()
 	wantClientACLsIgnored(t, "follower of a leader that predates table ACLs", follower)
+	if _, problem := follower.svc.ACLs().Adoption(); !strings.Contains(problem, "holds no key") {
+		t.Errorf("problem = %q, want it to say this daemon holds no key", problem)
+	}
+}
+
+// TestACLFollowerSkipsCatalogNames: a follower replicates no table under a catalog table's name,
+// whatever its leader lists -- here a leader that lists one as an ordinary table.
+func TestACLFollowerSkipsCatalogNames(t *testing.T) {
+	cat, err := db.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cat.Close() }()
+	writeRowCat(t, cat, server.CatalogACL, "k", "A = 1")
+	writeRowCat(t, cat, "plain", "k", "A = 1")
+	leader := dbrpc.NewServerCatalog(cat)
+	defer leader.Close()
+	follower := newACLNode(t, t.TempDir(), false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := &haRuntime{aclStore: follower.store}
+	r, err := leaderfollower.NewReplicator(followerConfig(follower, h, func(context.Context) (*dbrpc.Client, error) {
+		cp, sp := net.Pipe()
+		go func() {
+			_ = leader.ServeConnOpts(dbrpc.NewStreamConn(sp), dbrpc.ServeOptions{IncludePrivate: true, Privileged: true})
+		}()
+		return dbrpc.NewClient(dbrpc.NewStreamConn(cp), dbrpc.WithPeerSessionAttrs(dbrpc.ServerSessionAttrs())), nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = r.Run(ctx) }()
+	aclWaitUntil(t, 20*time.Second, "the ordinary table replicates", func() bool {
+		_, ok := follower.svc.Catalog().Table("plain")
+		return ok
+	})
+	if _, ok := follower.svc.Catalog().Table(server.CatalogACL); ok {
+		t.Error("the follower replicated a table under a catalog table's name")
+	}
+}
+
+// TestACLRecordUnderAnotherKeyIgnored: a sealed record stored under a key other than its own
+// table's is not applied to that table.
+func TestACLRecordUnderAnotherKeyIgnored(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), true)
+	rec := &server.ACLRecord{Table: "secrets", Grants: map[string]server.Grant{
+		aclBob: {Privileges: server.PrivAll | server.PrivDecrypt}}, Revision: 1}
+	ad := rec.Ad()
+	if err := server.SealACLRow(n.store.key(), server.ACLKey("other"), ad); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := n.svc.Catalog().Table(server.TableACLsTable)
+	tx := d.Begin()
+	tx.NewClassAd(server.ACLKey("other"), ad)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	n.store.reload()
+	if n.svc.ACLs().AccessFor(server.LevelRead, peerOf(aclBob))("secrets").Decrypt {
+		t.Error("a record stored under another table's key was applied")
+	}
 }
 
 // TestACLRaftIgnoresClientWrittenACLs: rows a raft leader that predates table ACLs accepted from a
