@@ -12,8 +12,8 @@ require (
 	github.com/PelicanPlatform/classad v0.54.1
 	github.com/PelicanPlatform/classad/db v0.54.1
 	github.com/PelicanPlatform/classad/dbrpc v0.54.1
-	github.com/htcondor/cedar v0.7.24
-	github.com/htcondor/golang-htcondor v0.31.0
+	github.com/htcondor/cedar v0.7.25
+	github.com/htcondor/golang-htcondor v0.32.0
 	github.com/opensearch-project/opensearch-go/v4 v4.8.3
 )
 
@@ -40,6 +40,6 @@ require (
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 )
