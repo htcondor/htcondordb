@@ -223,17 +223,17 @@ type Executor struct {
 	// map has not been probed yet.
 	numericOrderCols map[string]map[string]bool
 
+	// role is the user SET ROLE made the connection act for ("" for none); localRole says it
+	// was SET LOCAL ROLE, reset when the transaction ends (rls.go).
+	role      string
+	localRole bool
+
 	// Explicit-transaction state, set by BEGIN and cleared by COMMIT/ROLLBACK. txActive
 	// is the flag BEGIN sets; tx is the server-side transaction, opened lazily on the
 	// first write because a dbrpc transaction needs a table and BEGIN does not name one;
 	// txTable is the table it bound to. txBuf accumulates ops in consistent mode, where
 	// there is no server-side transaction to hold open. See stage.
 	txActive bool
-	// role is the user SET ROLE made the connection act for ("" for none); localRole says it
-	// was SET LOCAL ROLE, reset when the transaction ends (rls.go).
-	role      string
-	localRole bool
-
 	tx       *dbrpc.Tx
 	txTable  string
 	txBuf    []WriteOp
