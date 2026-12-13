@@ -28,7 +28,7 @@ import (
 // (FinalRecord). No batch op can write it. Only applying a Finalize entry, or restoring an FSM
 // snapshot that carries it, sets it; it travels in the snapshots this FSM produces, and is kept in
 // a file of its own under the raft data directory so a restarted node has it before raft replays
-// its log.
+// its log. At start-up the file is checked against the raft log (checkRecord).
 type FSM struct {
 	cat          *db.Catalog
 	defaultTable string // table an op with an empty Table name targets
@@ -336,3 +336,44 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) error {
 
 // Release is a no-op: the snapshot holds only an in-memory copy.
 func (s *fsmSnapshot) Release() {}
+
+// checkRecord drops a finalization record that the raft state does not hold: one past the end of
+// the log and the snapshots -- a data directory whose raft state was reset or replaced -- or one
+// whose index holds no Finalize entry with its nonce. A record whose entry was compacted into a
+// snapshot stays: restoring that snapshot replaces it.
+func (f *FSM) checkRecord(logs raft.LogStore, snaps raft.SnapshotStore) error {
+	r, ok := f.FinalRecord()
+	if !ok {
+		return nil
+	}
+	first, err := logs.FirstIndex()
+	if err != nil {
+		return fmt.Errorf("consistent: reading the raft log: %w", err)
+	}
+	last, err := logs.LastIndex()
+	if err != nil {
+		return fmt.Errorf("consistent: reading the raft log: %w", err)
+	}
+	var snapIndex uint64
+	if metas, err := snaps.List(); err == nil && len(metas) > 0 {
+		snapIndex = metas[0].Index
+	}
+	why := ""
+	switch {
+	case first != 0 && r.Index >= first && r.Index <= last:
+		var l raft.Log
+		if err := logs.GetLog(r.Index, &l); err != nil {
+			why = fmt.Sprintf("its raft log entry %d cannot be read: %v", r.Index, err)
+		} else if b, derr := DecodeBatch(l.Data); l.Type != raft.LogCommand || derr != nil || b.Finalize != r.Nonce {
+			why = fmt.Sprintf("raft log entry %d is not its Finalize entry", r.Index)
+		}
+	case r.Index > snapIndex:
+		why = fmt.Sprintf("its index %d is in neither the raft log (%d-%d) nor a snapshot (through %d)", r.Index, first, last, snapIndex)
+	}
+	if why == "" {
+		return nil
+	}
+	f.log.Warn("consistent: discarding a table-ACL finalization record the raft state does not hold; "+
+		"this node takes the cluster's finalization from raft", "file", recordFileName, "reason", why)
+	return f.setRecord(nil)
+}

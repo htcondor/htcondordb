@@ -128,8 +128,22 @@ func NewCoordinator(cfg CoordinatorConfig) (*Coordinator, error) {
 
 	hlog := hclog.New(&hclog.LoggerOptions{Name: "raft", Level: hclog.Warn, Output: os.Stderr})
 
-	fsm, err := newFSMFor(cfg, log)
+	snaps, err := raft.NewFileSnapshotStore(cfg.DataDir, 2, os.Stderr)
 	if err != nil {
+		return nil, fmt.Errorf("consistent: snapshot store: %w", err)
+	}
+	// Durable log + stable store: membership and the log survive restarts, so a
+	// node rejoins with its state intact rather than re-bootstrapping.
+	store, err := raftboltdb.NewBoltStore(filepath.Join(cfg.DataDir, "raft.db"))
+	if err != nil {
+		return nil, fmt.Errorf("consistent: bolt store: %w", err)
+	}
+	fsm, err := newFSMFor(cfg, log)
+	if err == nil {
+		err = fsm.checkRecord(store, snaps)
+	}
+	if err != nil {
+		_ = store.Close()
 		return nil, err
 	}
 	layer := NewStreamLayer(cfg.Advertise, cfg.Dial)
@@ -139,19 +153,6 @@ func NewCoordinator(cfg CoordinatorConfig) (*Coordinator, error) {
 		Timeout: timeout,
 		Logger:  hlog,
 	})
-
-	snaps, err := raft.NewFileSnapshotStore(cfg.DataDir, 2, os.Stderr)
-	if err != nil {
-		trans.Close()
-		return nil, fmt.Errorf("consistent: snapshot store: %w", err)
-	}
-	// Durable log + stable store: membership and the log survive restarts, so a
-	// node rejoins with its state intact rather than re-bootstrapping.
-	store, err := raftboltdb.NewBoltStore(filepath.Join(cfg.DataDir, "raft.db"))
-	if err != nil {
-		trans.Close()
-		return nil, fmt.Errorf("consistent: bolt store: %w", err)
-	}
 
 	rcfg := raft.DefaultConfig()
 	rcfg.LocalID = raft.ServerID(cfg.NodeID)
