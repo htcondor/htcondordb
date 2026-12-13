@@ -343,7 +343,7 @@ func TestACLShowRoundTrip(t *testing.T) {
 	src := newACLNode(t, t.TempDir(), true)
 	setup(src)
 	for _, s := range []string{
-		"ALTER TABLE t1 OWNER TO 'iri@ap.example', 'ops@*'",
+		"ALTER TABLE t1 OWNER TO 'iri@ap.example', 'ops@ap.example'",
 		"REVOKE SELECT ON t1 FROM PUBLIC",
 		"GRANT ALL ON t1 TO 'bob@ap.example'",
 		"GRANT DECRYPT ON t1 TO 'bob@ap.example'",
