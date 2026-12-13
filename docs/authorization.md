@@ -319,7 +319,9 @@ Existing tables with such a name keep working and are listed by lint.
 |-------|-------------|---------|
 | `htcondordb_acl` | (table, principal, privilege), `OWNER` included | `Table`, `Principal`, `Privilege`, `Source` (`default`, `stored`, `config`, `daemon`), `GrantedBy`, `GrantedAt` |
 | `htcondordb_acl_lint` | finding | `Table`, `Check`, `Message`, `Fix` |
-| `htcondordb_policies`, `htcondordb_rls`, `htcondordb_impersonation` | (empty until row-level security exists) | |
+| `htcondordb_policies` | policy | `Table`, `Name`, `Kind`, `Command`, `Roles`, `Using`, `WithCheck`, `Written`, `Dialect`, `GrantedBy`, `GrantedAt`, `Valid` |
+| `htcondordb_rls` | table with row-level security settings | `Table`, `Enabled`, `Forced`, `Revision`, `ChangedBy`, `ChangedAt` |
+| `htcondordb_impersonation` | `IMPERSONATE` grant | `Grantee`, `Users`, `GrantedBy`, `GrantedAt` |
 
 They are computed on each read from this node's registry, and read-only. They
 are read by name and not listed by `ListTables` (`.tables`), and followers do
@@ -331,6 +333,58 @@ recreate it, with the config and daemon parts as comments, and
 `.access explain <identity>[/host] <table> [op]` reports what an identity may do
 and the rule that decides it. Explaining another identity needs ADMINISTRATOR.
 
+### Row-level security
+
+```sql
+ALTER TABLE iri_metrics ENABLE ROW LEVEL SECURITY;
+CREATE POLICY instance_totals ON iri_metrics FOR SELECT USING (Kind != "userhour");
+CREATE POLICY own_rows ON iri_metrics FOR SELECT USING (same_user(User, current_user()));
+```
+
+Once row-level security is enabled on a table, a session subject to it reads
+and changes only the rows its policies admit. Permissive policies (the
+default) are OR'd and `AS RESTRICTIVE` ones AND'd; a command no permissive
+policy covers sees no rows. `FOR SELECT` and `FOR DELETE` take `USING`,
+`FOR INSERT` takes `WITH CHECK`, and `FOR ALL` and `FOR UPDATE` take both (`WITH
+CHECK` defaults to `USING`). `TO` names the identities a policy applies to
+(default `PUBLIC`). `ALTER POLICY` replaces the parts it names; `DROP POLICY`
+removes one. The table's owner, ADMINISTRATOR and DAEMON run these statements.
+
+A policy is a ClassAd expression over one row. It may call built-in functions
+and `current_user()`, `session_user()`, `current_user_name()`,
+`current_user_domain()` and `same_user(a, b)`, HTCondor's comparison of two
+`user@domain` names. It may not read the clock, call `eval()` or a user
+function, or refer to `TARGET.` or `PARENT.`. A stored policy that a later build
+cannot apply admits no rows; lint reports it.
+
+DAEMON sessions are not subject to row-level security, and neither is the
+table's owner unless `ALTER TABLE ... FORCE ROW LEVEL SECURITY`. ADMINISTRATOR
+is. Reads, aggregates, top-K, joins (each side under its own table), matches,
+time travel, archives, views (also under their base table) and Flight SQL all
+answer from the admitted rows; a watch delivers a row that leaves the view as a
+delete. A write whose row fails a policy is refused as a write to a read-only
+table, naming the policy. A snapshot and `.stats` of a table are refused to a
+session subject to its policies.
+
+### Acting for a user
+
+```sql
+GRANT IMPERSONATE ON USERS '*@example.org' TO 'portal@example.org';   -- ADMINISTRATOR or DAEMON
+SET ROLE 'alice@example.org';     -- on the portal's connection
+RESET ROLE;
+```
+
+A service holding `IMPERSONATE` may run requests as the users its entries name:
+`SET [LOCAL] ROLE` in the REPL, or per request with the Go client's
+`dbrpc.WithActingUser`. Such a request is checked against the user: its level
+is the lower of the service's and the user's, it holds a privilege only when
+both do, `DECRYPT` only when both do, and it reads under the user's policies
+(and the service's own). A server that does not support acting users refuses
+these requests rather than answering as the service. Revoking the grant takes
+effect on the connection's next request. Each acting identity a connection
+takes, and each refusal, is an `app.htcondordb.role.set` or
+`app.htcondordb.role.refused` journal event naming both identities.
+
 ### Turning enforcement off
 
 `HTCONDORDB_ACL_ENFORCE = false` ignores every stored owner and privilege and
@@ -338,7 +392,8 @@ serves config owners and in-process writers only. It takes effect on
 `condor_reconfig` in both directions, is logged at Error on every reconfigure
 and every hour while off, and shows as `ACLEnforcement = "off"` in the
 collector ad and the `DBSyncStatus` reply. The stored records are kept. While
-it is off, only DAEMON and local root sessions run ACL statements.
+it is off, only DAEMON and local root sessions run ACL statements, and no
+connection acts for a user.
 
 ### Mixed versions in HA
 

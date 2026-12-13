@@ -618,3 +618,58 @@ func TestImpersonationSubset(t *testing.T) {
 		}
 	}
 }
+
+// TestRLSPolicyRoles: a policy applies only to the principals it names.
+func TestRLSPolicyRoles(t *testing.T) {
+	svc := aclService(t)
+	a := svc.ACLs()
+	seedUsers(t, svc, "svc")
+	owner := as(LevelWrite, ownerUser)
+	mustApply(t, a, rlsStmt(ACLRLS, "svc", func(st *ACLStatement) { st.RLS = RLSEnable }), owner)
+	mustApply(t, a, policyStmt(ACLCreatePolicy, "svc", "own", "ALL", `same_user(User, current_user())`, ""), owner)
+	mustApply(t, a, policyStmt(ACLCreatePolicy, "svc", "auditor", "SELECT", `true`, "", adminUser), owner)
+	if got := readUsers(t, dialPeer(t, svc, LevelWrite, authed(adminUser)), "svc"); len(got) != 6 {
+		t.Errorf("the auditor policy's role reads %d rows, want 6", len(got))
+	}
+	if got := readUsers(t, dialPeer(t, svc, LevelWrite, authed(bobUser)), "svc"); len(got) != 2 {
+		t.Errorf("bob, not named by the auditor policy, reads %d rows, want 2", len(got))
+	}
+}
+
+// TestImpersonationNeedsBothPrivileges: an acting request holds a privilege only when the service
+// holds it too.
+func TestImpersonationNeedsBothPrivileges(t *testing.T) {
+	svc := aclService(t)
+	a := svc.ACLs()
+	admin := as(LevelAdministrator, adminUser)
+	if _, err := applyImp(t, a, ACLGrantImpersonate, []string{"*@ap.example"}, svcUser, admin); err != nil {
+		t.Fatal(err)
+	}
+	// bob holds every privilege on "unowned"; the service holds none.
+	mustApply(t, a, revoke(PrivAll, "unowned", PrincipalPublic), admin)
+	mustApply(t, a, grant(PrivAll, "unowned", bobUser), admin)
+	acc := actingAccessFor(t, svc, LevelWrite, svcUser, bobUser, "unowned")
+	if acc.Select || acc.Insert || acc.Update || acc.Delete {
+		t.Errorf("a service holding nothing, acting for bob: %+v", acc)
+	}
+	mustApply(t, a, grant(PrivSelect|PrivInsert, "unowned", svcUser), admin)
+	acc = actingAccessFor(t, svc, LevelWrite, svcUser, bobUser, "unowned")
+	if !acc.Select || !acc.Insert || acc.Update || acc.Delete {
+		t.Errorf("a service holding SELECT and INSERT, acting for bob: %+v", acc)
+	}
+	// And the other way: the service holds what the user does not.
+	mustApply(t, a, grant(PrivAll, "unowned", svcUser), admin)
+	acc = actingAccessFor(t, svc, LevelWrite, svcUser, "carol@ap.example", "unowned")
+	if acc.Select || acc.Insert {
+		t.Errorf("acting for carol, who holds nothing: %+v", acc)
+	}
+	// End to end: carol holds nothing, so acting for her reads nothing; bob reads through a
+	// service that holds SELECT.
+	c := dialActing(t, svc, LevelWrite, authed(svcUser))
+	if _, err := c.QueryTable(dbrpc.WithActingUser(context.Background(), "carol@ap.example"), "unowned", "true", 0); !errors.Is(err, dbrpc.ErrTableNotReadable) {
+		t.Errorf("acting for carol: %v", err)
+	}
+	if _, err := c.QueryTable(dbrpc.WithActingUser(context.Background(), bobUser), "unowned", "true", 0); err != nil {
+		t.Errorf("acting for bob: %v", err)
+	}
+}
