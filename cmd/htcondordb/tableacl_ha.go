@@ -6,14 +6,12 @@ import (
 	"github.com/htcondor/golang-htcondor/config"
 	"github.com/htcondor/htcondordb/command"
 	"log/slog"
-	"net"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/dbrpc"
 
 	"github.com/htcondor/htcondordb/ha/consistent"
@@ -22,128 +20,90 @@ import (
 
 // Mixed-version HA (docs/design/table-acl.md §14).
 //
-// A replica that does not enforce table ACLs serves every row it holds to everyone. So a member
-// states its ACL support, and the leader:
+// A replica that does not enforce table ACLs serves every row it holds to everyone. So:
 //
-//   - refuses a statement that narrows reads (REVOKE SELECT, GRANT DECRYPT) while a connected
-//     member has not stated it, naming the member;
-//   - once read-narrowing rules exist, refuses replication to a follower that has not stated it.
-//
-// A leader-follower follower states it explicitly: it announces on DBTableACL before it opens
-// each replication session, and the leader keys the announcement by the follower's identity and
-// host. A replication session is a DAEMON DBSession that watches or snapshots table_acls -- what
-// every follower, of any version, does, and what listing tables does not. A consistent member
-// announces over DBControl (OpRegister and OpAnnounce).
+//   - A leader-follower follower identifies itself: it opens its replication session on
+//     DBReplicate with a hello stating the table-ACL version it enforces, and the leader answers
+//     with its own finalization, which the follower then follows. The leader knows each such
+//     session as an identified replica.
+//   - Any other DAEMON session that copies tables (watch, watch head, snapshot) -- an older
+//     follower on DBSession -- is unidentified: it is refused every table whose reads are narrowed,
+//     and while one is connected the leader refuses the statements that narrow reads.
+//   - A consistent cluster finalizes only when every voter supports table ACLs (raftACLRound), and
+//     refuses to register one that does not after that.
 
-// announceTTL is how long a follower's announcement covers sessions it opens.
-const announceTTL = 10 * time.Minute
-
-// maxMembers bounds the announcements and the replication sessions the leader tracks. Past it,
-// an announcement is not recorded and a replication session counts as one that did not announce.
+// maxMembers bounds the copying sessions the leader tracks. Past it a session is counted, not
+// tracked, and still blocks read-narrowing statements.
 const maxMembers = 4096
 
-// aclMembers tracks the replication members a leader-follower leader serves.
+// aclMembers tracks a leader-follower leader's copying DAEMON sessions.
 type aclMembers struct {
 	acls *server.TableACLs
 	log  *slog.Logger
-	now  func() time.Time
 
-	mu        sync.Mutex
-	announced map[string]time.Time // memberKey -> when it announced; entries past announceTTL are pruned
-	active    map[*replConn]struct{}
-	// untracked counts replication sessions open now that active had no room for.
+	mu sync.Mutex
+	// copiers are the unidentified DAEMON sessions that have copied a table.
+	copiers map[*replConn]struct{}
+	// untracked counts copiers open now that copiers had no room for.
 	untracked int
 	// limit is maxMembers, smaller in tests.
 	limit int
 }
 
-// replConn is one DAEMON DBSession connection.
+// replConn is one DAEMON connection.
 type replConn struct {
 	peer server.Peer
-	// replicating is set once the connection reads table_acls as a replica does.
-	replicating atomic.Bool
-	announced   atomic.Bool
-	refused     atomic.Bool
-	// tracked says the connection is in active, counted that it is counted in untracked, and
+	// tracked says the connection is in copiers, counted that it is counted in untracked, and
 	// closed that it has closed. All under aclMembers.mu.
 	tracked, counted, closed bool
 }
 
 func newACLMembers(acls *server.TableACLs, log *slog.Logger) *aclMembers {
-	return &aclMembers{acls: acls, log: log, now: time.Now, limit: maxMembers,
-		announced: map[string]time.Time{}, active: map[*replConn]struct{}{}}
+	return &aclMembers{acls: acls, log: log, limit: maxMembers, copiers: map[*replConn]struct{}{}}
 }
 
-// memberKey names a member by its authenticated identity and host.
-func memberKey(p server.Peer) string {
-	host, _, err := net.SplitHostPort(p.Addr)
-	if err != nil {
-		host = p.Addr
-	}
-	return p.Session.User + "@" + host
-}
+// memberName names a session in a refusal.
+func memberName(p server.Peer) string { return p.Session.User + " from " + p.Addr }
 
-func (m *aclMembers) announce(p server.Peer, version int) {
-	if version < server.ACLProtocolVersion {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	now := m.now()
-	for k, at := range m.announced {
-		if now.Sub(at) >= announceTTL {
-			delete(m.announced, k)
-		}
-	}
-	key := memberKey(p)
-	if _, ok := m.announced[key]; !ok && len(m.announced) >= m.limit {
-		m.log.Error("table ACLs: too many replication members announced; this one is not recorded",
-			"member", key, "limit", m.limit)
-		return
-	}
-	m.announced[key] = now
-}
-
-func (m *aclMembers) isAnnounced(p server.Peer) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	at, ok := m.announced[memberKey(p)]
-	return ok && m.now().Sub(at) < announceTTL
-}
-
-// replicationRead reports whether a request reading tables with op is a replica copying
-// table_acls: a watch, its head, or a snapshot of it.
-func replicationRead(op string, tables []string) bool {
+// copyOp reports whether op copies a table, as a replica does.
+func copyOp(op string) bool {
 	switch op {
 	case "Watch", "WatchWire", "WatchHead", "Snapshot":
-	default:
-		return false
+		return true
 	}
-	return slices.ContainsFunc(tables, func(t string) bool { return strings.EqualFold(t, server.TableACLsTable) })
+	return false
 }
 
-// sessionHook gives each DBSession connection its hooks (server.Service.SetSessionHook): a DAEMON
-// connection is watched for replication reads, refused reads once it is a replica that must be,
-// and forgotten when it closes.
-func (m *aclMembers) sessionHook(peer server.Peer, level server.Level) server.ConnHooks {
-	if level != server.LevelDaemon {
+// sessionHook gives each DAEMON DBSession or DBReplicate connection its hooks
+// (server.Service.SetSessionHook). An identified replica needs none: it enforces table ACLs. An
+// unidentified one that copies a table is tracked, is refused the copy of a table whose reads are
+// narrowed, and has its watches end when a table it watches becomes narrowed.
+func (m *aclMembers) sessionHook(info server.SessionInfo) server.ConnHooks {
+	if info.Level != server.LevelDaemon || info.Replica {
 		return server.ConnHooks{}
 	}
-	rc := &replConn{peer: peer}
+	rc := &replConn{peer: info.Peer}
 	return server.ConnHooks{
 		Access: func(inner func(string) dbrpc.TableAccess) func(string) dbrpc.TableAccess {
 			return func(table string) dbrpc.TableAccess {
 				acc := inner(table)
-				if rc.refused.Load() {
-					acc.Select = false
-					acc.Version ^= 0x5eed // ends the session's open watches
+				if m.acls.TableNarrowed(table) {
+					acc.Version ^= 0x5eed // a watch opened before the table was narrowed ends
 				}
 				return acc
 			}
 		},
 		OnRead: func(op string, tables []string) string {
-			if replicationRead(op, tables) {
-				m.register(rc)
+			if !copyOp(op) {
+				return ""
+			}
+			m.register(rc)
+			for _, t := range tables {
+				if m.acls.TableNarrowed(t) {
+					m.log.Error("table ACLs: refusing to copy a table whose reads are narrowed to a DAEMON session "+
+						"that did not identify as a replica; upgrade the follower", "member", memberName(rc.peer), "table", t, "op", op)
+					return t
+				}
 			}
 			return ""
 		},
@@ -151,30 +111,20 @@ func (m *aclMembers) sessionHook(peer server.Peer, level server.Level) server.Co
 	}
 }
 
-// register records rc as a replication session, the first time it reads as one, refusing it
-// when it did not announce and read-narrowing rules exist.
+// register records rc as a copying session.
 func (m *aclMembers) register(rc *replConn) {
-	if rc.replicating.Swap(true) {
-		return
-	}
-	rc.announced.Store(m.isAnnounced(rc.peer))
-	if !rc.announced.Load() && m.acls.ReadNarrowed() {
-		rc.refused.Store(true)
-		m.log.Error("table ACLs: refusing replication to a follower that does not enforce table ACLs, because "+
-			"read-narrowing rules exist; upgrade it", "member", memberKey(rc.peer))
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch {
-	case rc.closed:
-	case len(m.active) >= m.limit:
+	case rc.closed, rc.tracked, rc.counted:
+	case len(m.copiers) >= m.limit:
 		m.untracked++
 		rc.counted = true
-		m.log.Error("table ACLs: too many replication sessions to track; statements that narrow reads are "+
-			"refused until some close", "member", memberKey(rc.peer), "limit", m.limit)
+		m.log.Error("table ACLs: too many copying sessions to track; statements that narrow reads are "+
+			"refused until some close", "member", memberName(rc.peer), "limit", m.limit)
 	default:
 		rc.tracked = true
-		m.active[rc] = struct{}{}
+		m.copiers[rc] = struct{}{}
 	}
 }
 
@@ -188,97 +138,171 @@ func (m *aclMembers) unregister(rc *replConn) {
 	rc.closed = true
 	switch {
 	case rc.tracked:
-		delete(m.active, rc)
+		delete(m.copiers, rc)
 	case rc.counted:
 		m.untracked--
 	}
 }
 
-// narrowGate refuses a read-narrowing statement while a connected replication member has not
-// announced ACL support.
+// narrowGate refuses a read-narrowing statement while an unidentified DAEMON session that copies
+// tables is connected.
 func (m *aclMembers) narrowGate() error {
 	m.mu.Lock()
 	var missing []string
-	for rc := range m.active {
-		if !rc.announced.Load() {
-			missing = append(missing, memberKey(rc.peer))
-		}
+	for rc := range m.copiers {
+		missing = append(missing, memberName(rc.peer))
 	}
 	untracked := m.untracked
 	m.mu.Unlock()
 	if untracked > 0 {
-		missing = append(missing, fmt.Sprintf("%d replication session(s) past the tracking limit", untracked))
+		missing = append(missing, fmt.Sprintf("%d session(s) past the tracking limit", untracked))
 	}
 	if len(missing) == 0 {
 		return nil
 	}
 	sort.Strings(missing)
 	return &server.ACLError{Code: server.CodeMemberNotReady, Msg: fmt.Sprintf(
-		"a replication member does not enforce table ACLs, so a statement that narrows reads is refused: %s; "+
-			"upgrade it first", strings.Join(missing, ", "))}
+		"a DAEMON session copies tables without identifying as a replica that enforces table ACLs, so a "+
+			"statement that narrows reads is refused: %s; upgrade it first", strings.Join(missing, ", "))}
 }
 
-// consistentNarrowGate refuses a read-narrowing statement while a raft voter has not announced
-// ACL support to this (leader) node.
-func consistentNarrowGate(coord *consistent.Coordinator, keyID func() string) func() error {
-	return func() error {
-		var missing []string
-		for _, id := range coord.Voters() {
-			if id == coord.NodeID() {
-				continue
-			}
-			// A member must enforce table ACLs and hold this leader's key: without it the rows
-			// the statement writes do not apply there. A leader with no key yet makes one when a
-			// member first announces, and hands it over in the reply.
-			if m, ok := coord.AnnouncedTableACL(id); !ok || m.Version < server.ACLProtocolVersion || m.KeyID == "" || m.KeyID != keyID() {
-				missing = append(missing, id)
-			}
-		}
-		if len(missing) == 0 {
-			return nil
-		}
-		sort.Strings(missing)
-		return &server.ACLError{Code: server.CodeMemberNotReady, Msg: fmt.Sprintf(
-			"a cluster member has not announced table-ACL support with this leader's key, so a statement "+
-				"that narrows reads is refused: %s; upgrade it, or wait for its next announcement",
-			strings.Join(missing, ", "))}
+// The replication hello (DBReplicate). The follower sends attrHelloVersion; the leader answers
+// Ok, its own version, its finalization (attrHelloState) and, when finalized, the nonce.
+const (
+	attrHelloVersion = "TableACL"
+	attrHelloState   = "Finalization"
+	attrHelloNonce   = "Nonce"
+)
+
+// replicateHello answers a follower's hello on DBReplicate: refused unless the connection is a
+// member, otherwise the leader's finalization. ok says the session may go on.
+func (h *haRuntime) replicateHello(req *classad.ClassAd, level server.Level, peer server.Peer) (resp *classad.ClassAd, ok bool) {
+	resp = classad.New()
+	if !h.isMember(level, peer) {
+		return fail(resp, "DBReplicate is for this cluster's HTCondorDB followers ("+knobHAMembers+")"), false
 	}
+	if v, _ := req.EvaluateAttrInt(attrHelloVersion); v < server.ACLProtocolVersion {
+		return fail(resp, "the hello states no table-ACL support"), false
+	}
+	mode, nonce := server.StoredUnfinalized, ""
+	if h.aclStore != nil {
+		mode, nonce = h.aclStore.state()
+	}
+	resp.InsertAttrBool("Ok", true)
+	resp.InsertAttr(attrHelloVersion, server.ACLProtocolVersion)
+	resp.InsertAttrString(attrHelloState, mode.String())
+	resp.InsertAttrString(attrHelloNonce, nonce)
+	return resp, true
 }
 
-// aclKeyID names the table-ACL key this node holds ("" for none).
-func (h *haRuntime) aclKeyID() string {
+// takeHelloReply records what the leader's hello reply says about its finalization.
+func (h *haRuntime) takeHelloReply(resp *classad.ClassAd) {
 	if h.aclStore == nil {
-		return ""
+		return
 	}
-	return server.ACLKeyID(h.aclStore.key())
+	w := leaderWord{known: true, mode: server.StoredUnverified}
+	state, _ := resp.EvaluateAttrString(attrHelloState)
+	switch state {
+	case server.StoredFinalized.String():
+		w.mode = server.StoredFinalized
+		w.nonce, _ = resp.EvaluateAttrString(attrHelloNonce)
+	case server.StoredUnfinalized.String():
+		w.mode = server.StoredUnfinalized
+	}
+	h.aclStore.setLeaderWord(w)
 }
 
-// announceInterval is how often a consistent member re-announces its table-ACL support.
-const announceInterval = 30 * time.Second
+// raftACLInterval is how often a raft leader asks its voters their table-ACL state.
+const raftACLInterval = 15 * time.Second
 
-// announceLoop announces this node's table-ACL support to the raft leader until ctx ends.
-func (h *haRuntime) announceLoop(ctx context.Context, cfg *config.Config, coord *consistent.Coordinator) {
-	t := time.NewTicker(announceInterval)
+// raftACLLoop runs on every consistent member; while it leads, it asks each voter, at the
+// voter's registered raft address, which table-ACL version it supports and which finalization it
+// has recorded (OpACLState). Once every voter supports table ACLs it proposes the Finalize entry.
+// After that it confirms the cluster's nonce to each voter, so one that installed a snapshot or
+// lost its record takes it again.
+func (h *haRuntime) raftACLLoop(ctx context.Context, cfg *config.Config, coord *consistent.Coordinator) {
+	t := time.NewTicker(raftACLInterval)
 	defer t.Stop()
-	for {
-		req := consistent.BuildAnnounceRequest(coord.NodeID(), consistent.TableACLVersion, h.aclKeyID())
-		if coord.IsLeader() {
-			coord.HandleControl(req)
-		} else if addr, _ := coord.LeaderAddr(); addr != "" {
-			actx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			if resp, err := exchangeAd(actx, cfg, addr, command.DBControl, req); err != nil {
-				slog.Debug("table ACLs: announcing to the raft leader failed", "leader", addr, "err", err.Error())
-			} else {
-				h.takeACLKey(resp)
-			}
-			cancel()
+	ask := func(addr, confirm string) (consistent.VoterACL, error) {
+		actx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		resp, err := exchangeAd(actx, cfg, addr, command.DBControl, consistent.BuildACLStateRequest(confirm))
+		if err != nil {
+			return consistent.VoterACL{}, err
 		}
+		return consistent.ParseACLState(resp)
+	}
+	for {
+		h.raftACLRound(coord, ask)
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
 	}
+}
+
+// raftACLRound is one pass of raftACLLoop, with ask reaching a voter at its registered address.
+func (h *haRuntime) raftACLRound(coord *consistent.Coordinator, ask func(addr, confirm string) (consistent.VoterACL, error)) {
+	store := h.aclStore
+	if store == nil || !coord.IsLeader() {
+		return
+	}
+	if h.members.Empty() {
+		store.log.Error("table ACLs: a consistent cluster finalizes them only once " + knobHAMembers +
+			" names its HTCondorDB daemons; statements are refused until then")
+		return
+	}
+	nonce := metaNonce(store.contents().meta)
+	own, _ := store.marker.load()
+	voters := coord.VoterAddrs()
+	if nonce != "" && own != nonce {
+		// The cluster finalized and this node has no record of it: take it only from a voter
+		// that has one; with none, an administrator decides (.acl finalize).
+		for id, addr := range voters {
+			if id == coord.NodeID() {
+				continue
+			}
+			if v, err := ask(addr, ""); err == nil && v.Finalized == nonce {
+				if err := store.marker.store(nonce); err == nil {
+					store.reload()
+					own = nonce
+				}
+				break
+			}
+		}
+		if own != nonce {
+			return
+		}
+	}
+	ready := true
+	for id, addr := range voters {
+		if id == coord.NodeID() {
+			continue
+		}
+		v, err := ask(addr, nonce)
+		if err != nil {
+			store.log.Debug("table ACLs: asking a voter its state", "voter", id, "addr", addr, "err", err.Error())
+			ready = false
+			continue
+		}
+		if v.Version < consistent.TableACLVersion {
+			ready = false
+		}
+	}
+	if nonce != "" || !ready {
+		return
+	}
+	fresh, err := newNonce()
+	if err != nil {
+		return
+	}
+	if err := coord.Finalize(fresh); err != nil {
+		store.log.Warn("table ACLs: proposing finalization", "err", err.Error())
+		return
+	}
+	store.log.Info("table ACLs: finalized on every voter")
+	store.reload()
 }
 
 // batchPrivilegeGate decides a DBControl write batch by the table privileges, as dbrpc decides a

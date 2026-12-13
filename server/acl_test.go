@@ -63,8 +63,8 @@ func apply(t *testing.T, a *TableACLs, st ACLStatement, caller ACLCaller) ([]ACL
 	for _, r := range recs {
 		all = append(all, r)
 	}
-	adopted, problem := a.Adoption()
-	if err := a.SetStored(adopted, problem, all); err != nil {
+	mode, problem := a.Finalization()
+	if err := a.SetStored(StoredInput{Mode: mode, Problem: problem, Records: all}); err != nil {
 		t.Fatal(err)
 	}
 	return changes, nil
@@ -619,26 +619,65 @@ func TestACLSafeMode(t *testing.T) {
 	}
 }
 
-// TestACLNotAdopted: records of a table_acls the daemon does not trust are ignored and every
-// statement is refused.
-func TestACLNotAdopted(t *testing.T) {
+// TestACLStoredModes: an unfinalized table_acls is ignored, as a daemon without table ACLs ignores
+// it; an unverified one applies nothing and refuses, below DAEMON, every table its rows name (all
+// tables when a row names none). Statements are refused in both.
+func TestACLStoredModes(t *testing.T) {
 	svc := aclService(t)
 	a := svc.ACLs()
 	rec := &ACLRecord{Table: "unowned", Grants: map[string]Grant{}}
-	if err := a.SetStored(false, "it holds rows and no adoption token", []*ACLRecord{rec}); err != nil {
+	if err := a.SetStored(StoredInput{Mode: StoredUnfinalized, Problem: "not finalized", Records: []*ACLRecord{rec}}); err != nil {
 		t.Fatal(err)
 	}
 	if !a.AccessFor(LevelWrite, authed(bobUser))("unowned").Select {
-		t.Error("a record of an unadopted table applied")
+		t.Error("a record of an unfinalized table_acls applied")
 	}
 	_, err := a.Decide(grant(PrivSelect, "unowned", bobUser), as(LevelDaemon, daemonID), time.Now(), nil)
-	wantCode(t, "statement against an unadopted table", err, CodeNotAdopted)
+	wantCode(t, "statement before finalization", err, CodeNotFinalized)
+
+	if err := a.SetStored(StoredInput{Mode: StoredUnverified, Problem: "marker missing", Named: []string{"Unowned"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, level := range []Level{LevelRead, LevelWrite, LevelAdministrator} {
+		if acc := a.AccessFor(level, authed(bobUser))("unowned"); acc.Select || acc.Insert || acc.Update || acc.Delete || acc.Decrypt {
+			t.Errorf("%s on a table an unverified table_acls names: %+v", level, acc)
+		}
+		if a.DDLGateFor(level, authed(adminUser))("unowned") {
+			t.Errorf("%s may reshape a table an unverified table_acls names", level)
+		}
+	}
+	if acc := a.AccessFor(LevelDaemon, authed(daemonID))("unowned"); !acc.Select {
+		t.Error("DAEMON lost a table an unverified table_acls names")
+	}
+	if !a.AccessFor(LevelRead, authed(bobUser))("claimed").Select {
+		t.Error("a table the rows do not name was refused")
+	}
+	if !a.TableNarrowed("unowned") || a.TableNarrowed("claimed") {
+		t.Error("TableNarrowed does not follow the unverified rows")
+	}
+	_, err = a.Decide(grant(PrivSelect, "unowned", bobUser), as(LevelDaemon, daemonID), time.Now(), nil)
+	wantCode(t, "statement while unverified", err, CodeNotFinalized)
 	found := false
 	for _, f := range a.Lint() {
-		found = found || f.Check == "not-adopted"
+		found = found || f.Check == "not-finalized"
 	}
 	if !found {
-		t.Error("lint does not report the unadopted table")
+		t.Error("lint does not report table ACLs not finalized")
+	}
+	if err := a.SetStored(StoredInput{Mode: StoredUnverified, Problem: "unreadable row", All: true}); err != nil {
+		t.Fatal(err)
+	}
+	if a.AccessFor(LevelRead, authed(bobUser))("claimed").Select {
+		t.Error("a row naming no table did not refuse every table")
+	}
+	// Safe mode ignores stored state altogether.
+	cfg := a.Config()
+	cfg.Enforce = false
+	if err := a.SetConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !a.AccessFor(LevelRead, authed(bobUser))("claimed").Select {
+		t.Error("safe mode still refuses tables an unverified table_acls names")
 	}
 }
 

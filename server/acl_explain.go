@@ -53,8 +53,8 @@ func (a *TableACLs) Show(table string) string {
 	if !a.Enforced() {
 		b.WriteString("-- HTCONDORDB_ACL_ENFORCE = false: the stored part below is kept but not applied\n")
 	}
-	if adopted, problem := a.Adoption(); !adopted {
-		fmt.Fprintf(&b, "-- %s is not adopted (%s): the stored part below is not applied\n", TableACLsTable, problem)
+	if mode, problem := a.Finalization(); mode != StoredFinalized {
+		fmt.Fprintf(&b, "-- table ACLs are %s here (%s): the stored part below is not applied\n", mode, problem)
 	}
 	if len(e.DaemonOwners) > 0 {
 		fmt.Fprintf(&b, "-- owner: maintained by this daemon (%s); no session writes its rows\n", strings.Join(e.DaemonOwners, ", "))
@@ -286,10 +286,10 @@ func (a *TableACLs) Lint() []LintFinding {
 			Message: "HTCONDORDB_ACL_ENFORCE is false: stored owners and privileges are ignored",
 			Fix:     "repair what made it necessary, then set HTCONDORDB_ACL_ENFORCE = true and reconfigure"})
 	}
-	if adopted, problem := a.Adoption(); !adopted {
-		out = append(out, LintFinding{Table: TableACLsTable, Check: "not-adopted",
-			Message: TableACLsTable + " is not adopted: " + problem,
-			Fix:     "drop or rename " + TableACLsTable + "; the daemon then creates its own"})
+	if mode, problem := a.Finalization(); mode != StoredFinalized {
+		out = append(out, LintFinding{Table: TableACLsTable, Check: "not-finalized",
+			Message: "table ACLs are " + mode.String() + ": " + problem,
+			Fix:     "inspect it, then run `.acl finalize` (keep its rules) or `.acl discard` (drop them) as DAEMON"})
 	}
 	exists := func(t string) bool { return a.exists != nil && a.exists(t) }
 	os := a.owners.snap.Load()

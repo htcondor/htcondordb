@@ -137,7 +137,7 @@ func TestACLParityWireNothingConfigured(t *testing.T) {
 // table the leader holds, row for row, over one session, and enforces only defaults.
 func TestACLParityReplicationNothingConfigured(t *testing.T) {
 	leader := parityNode(t)
-	follower := newACLNode(t, t.TempDir(), false)
+	follower := newFollowerNode(t, t.TempDir())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go follower.store.run(ctx)
@@ -145,8 +145,7 @@ func TestACLParityReplicationNothingConfigured(t *testing.T) {
 	var dials atomic.Int64
 	r, err := leaderfollower.NewReplicator(followerConfig(follower, h, func(context.Context) (*dbrpc.Client, error) {
 		dials.Add(1)
-		leader.announceFrom(t, h)
-		return leader.sessionClient(t, server.LevelDaemon, peerOf(aclDmn)), nil
+		return leader.replicaClient(t, h), nil
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -171,9 +170,9 @@ func TestACLParityReplicationNothingConfigured(t *testing.T) {
 	if n := dials.Load(); n != 1 {
 		t.Errorf("dialled %d times, want 1", n)
 	}
-	if adopted, problem := follower.svc.ACLs().Adoption(); !adopted {
-		t.Errorf("follower did not adopt the leader's table_acls: %s", problem)
-	}
+	aclWaitUntil(t, 20*time.Second, "the follower follows the leader's finalization", func() bool {
+		return follower.svc.ACLs().Finalized()
+	})
 	for _, table := range []string{"unowned", "mirror"} {
 		if follower.svc.ACLs().Record(table) != nil {
 			t.Errorf("a record for %s exists with nothing configured", table)

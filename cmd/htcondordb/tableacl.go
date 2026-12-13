@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,6 +9,7 @@ import (
 	"os/user"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
@@ -23,7 +23,6 @@ import (
 
 	"github.com/htcondor/htcondordb/command"
 	"github.com/htcondor/htcondordb/ha/consistent"
-	"github.com/htcondor/htcondordb/schedule"
 	"github.com/htcondor/htcondordb/server"
 )
 
@@ -43,22 +42,81 @@ const (
 	auditACLEnforcement = "app.htcondordb.acl.enforcement"
 )
 
-// aclKeyFile holds the ACL key (server/acl_seal.go) under the database directory.
-const aclKeyFile = "table_acls.trust"
+// aclMarkerFile is this node's finalization marker (finalMarker) under the database directory.
+const aclMarkerFile = "table_acls.finalized"
 
 // aclPollInterval is how often the store re-reads table_acls besides its watch: a safety net
 // for what a watch does not report (the table dropped and created again, a restore).
 const aclPollInterval = 5 * time.Second
 
+// aclRole is how a node comes to hold table_acls, which decides how it establishes finalization.
+type aclRole uint8
+
+const (
+	// roleWriter writes table_acls itself: standalone, or a leader-follower leader. It finalizes
+	// when it first creates the table.
+	roleWriter aclRole = iota
+	// roleFollower replicates its leader's table_acls and takes the leader's word, from the
+	// replication hello, for whether and with which nonce the leader finalized.
+	roleFollower
+	// roleMember is a consistent-mode member: finalization is a raft entry, and the leader
+	// confirms its nonce to each member.
+	roleMember
+)
+
+// leaderWord is what a follower's leader said about finalization in its replication hello.
+type leaderWord struct {
+	// mode is the leader's own state; known is false until a leader has answered.
+	mode  server.StoredMode
+	nonce string
+	known bool
+}
+
+// Attributes of the meta row.
+const (
+	attrMetaKind      = "Kind"
+	attrMetaFinalized = "Finalized"
+	attrMetaNonce     = "Nonce"
+	attrMetaAt        = "FinalizedAt"
+)
+
+// finalMetaAd is the meta row of a table_acls finalized with nonce.
+// A zero at leaves the time out, as the raft FSM must write the same row on every member.
+func finalMetaAd(nonce string, at time.Time) *classad.ClassAd {
+	ad := classad.New()
+	ad.InsertAttrString(attrMetaKind, "meta")
+	ad.InsertAttrBool(attrMetaFinalized, true)
+	ad.InsertAttrString(attrMetaNonce, nonce)
+	if !at.IsZero() {
+		ad.InsertAttr(attrMetaAt, at.Unix())
+	}
+	return ad
+}
+
+// metaNonce is the nonce a meta row says its table_acls was finalized with, or "".
+func metaNonce(ad *classad.ClassAd) string {
+	if ad == nil {
+		return ""
+	}
+	if fin, _ := ad.EvaluateAttrBool(attrMetaFinalized); !fin {
+		return ""
+	}
+	n, _ := ad.EvaluateAttrString(attrMetaNonce)
+	return n
+}
+
 // aclStore keeps the registry's stored input in step with table_acls and writes its rows.
 type aclStore struct {
-	cat  *db.Catalog
-	acls *server.TableACLs
-	// keys holds the ACL key every row is sealed under, in aclKeyFile. Only this node's own
-	// first write of an empty table_acls makes one; a follower or raft member takes its leader's.
-	keys *schedule.TrustStore
-	log  *slog.Logger
+	cat    *db.Catalog
+	acls   *server.TableACLs
+	marker *finalMarker
+	log    *slog.Logger
+	now    func() time.Time
 
+	// role is how this node holds table_acls.
+	role func() aclRole
+	// leader is what a follower's leader last said.
+	leader atomic.Pointer[leaderWord]
 	// writes reports whether this node takes ACL statements, and if not, who does.
 	writes func() (ok bool, leader string)
 	// coord is the raft coordinator in consistent mode (nil otherwise); writes are proposed
@@ -66,19 +124,23 @@ type aclStore struct {
 	coord func() *consistent.Coordinator
 
 	reloadMu sync.Mutex
-	// lastProblem is the adoption problem last logged, so a standing one is logged once.
-	lastProblem string
+	// lastState is the state last logged, so a standing one is logged once.
+	lastState string
 }
 
 func newACLStore(cat *db.Catalog, acls *server.TableACLs, dbDir string, log *slog.Logger) *aclStore {
-	return &aclStore{
+	s := &aclStore{
 		cat:    cat,
 		acls:   acls,
-		keys:   schedule.NewTrustStoreFor(dbDir, aclKeyFile, server.TableACLsTable, server.ACLMetaKey),
+		marker: newFinalMarker(dbDir, aclMarkerFile),
 		log:    log,
+		now:    time.Now,
+		role:   func() aclRole { return roleWriter },
 		writes: func() (bool, string) { return true, "" },
 		coord:  func() *consistent.Coordinator { return nil },
 	}
+	s.leader.Store(&leaderWord{})
+	return s
 }
 
 // dropStrayCatalogTables drops an empty catalog table named like a virtual catalog table: a
@@ -109,156 +171,261 @@ func claimACLTable(owners *server.TableOwners) error {
 	return owners.Claim(server.OwnerACL, []string{server.TableACLsTable})
 }
 
-// key is the ACL key this node holds, or nil.
-func (s *aclStore) key() []byte {
-	k, err := hex.DecodeString(s.keys.Token())
-	if err != nil || len(k) == 0 {
-		return nil
-	}
-	return k
+// aclContents is what table_acls holds.
+type aclContents struct {
+	exists bool
+	meta   *classad.ClassAd
+	recs   []*server.ACLRecord
+	// named are the tables the records name; unreadable is set when a row is not a record of
+	// the table its key names.
+	named      []string
+	unreadable bool
 }
 
-// keyOrCreate is the ACL key, made now when this node has none and table_acls holds no rows: a
-// table with rows was sealed under a key this node must be given, not one it invents.
-func (s *aclStore) keyOrCreate() ([]byte, error) {
-	if k := s.key(); k != nil {
-		return k, nil
+func (c aclContents) empty() bool { return len(c.recs) == 0 && !c.unreadable }
+
+func (s *aclStore) contents() aclContents {
+	d, ok := s.cat.Table(server.TableACLsTable)
+	if !ok {
+		return aclContents{}
 	}
-	if d, ok := s.cat.Table(server.TableACLsTable); ok && len(d.Keys()) > 0 {
-		why := "this daemon holds no key for its rows"
-		if p := s.keys.Problem(); p != "" {
-			why += " (" + p + ")"
+	c := aclContents{exists: true}
+	for _, k := range d.Keys() {
+		ad, ok := d.LookupClassAd(k)
+		if !ok {
+			continue
 		}
-		return nil, errors.New(server.TableACLsTable + ": " + why)
+		if k == server.ACLMetaKey {
+			c.meta = ad
+			continue
+		}
+		r, err := server.ParseACLRecord(ad)
+		if err != nil || server.ACLKey(r.Table) != k {
+			c.unreadable = true
+			continue
+		}
+		c.recs = append(c.recs, r)
+		c.named = append(c.named, r.Table)
 	}
-	tok, err := schedule.NewToken()
-	if err != nil {
-		return nil, err
-	}
-	if err := s.keys.Set(tok); err != nil {
-		return nil, err
-	}
-	return s.key(), nil
+	return c
 }
 
-// attrACLKey carries the ACL key, hex, in a leader's reply to a member's announcement.
-const attrACLKey = "TableACLKey"
-
-// addKeyTo puts this node's ACL key into a reply to a member's announcement, making the key when
-// this node has none and table_acls holds no rows.
-func (s *aclStore) addKeyTo(resp *classad.ClassAd) {
-	key, err := s.keyOrCreate()
-	if err != nil {
-		s.log.Error("table ACLs: no key to give a member", "err", err.Error())
-		return
+// read decides this node's stored input from table_acls and the finalization marker:
+//
+//   - finalized: the marker's nonce is the one the meta row carries (or table_acls holds no
+//     rules), and the records apply;
+//   - unfinalized: no stored rule can be legitimate here -- nothing was finalized, so rows
+//     table_acls holds were not written by statements -- and they are ignored, as a daemon
+//     without table ACLs ignores them;
+//   - unverified: rules may exist but this node cannot establish that table_acls is the one it
+//     finalized. Nothing applies, and below DAEMON every table the rows name is refused.
+func (s *aclStore) read() server.StoredInput {
+	c := s.contents()
+	marker, mproblem := s.marker.load()
+	nonce := metaNonce(c.meta)
+	unverified := func(why string) server.StoredInput {
+		return server.StoredInput{Mode: server.StoredUnverified, Problem: why, Named: c.named, All: c.unreadable}
 	}
-	resp.InsertAttrString(attrACLKey, hex.EncodeToString(key))
+	finalized := func() server.StoredInput {
+		if c.unreadable {
+			s.log.Error("table ACLs: " + server.TableACLsTable + " holds a row that is not a record of the table its key names; it is ignored")
+		}
+		return server.StoredInput{Mode: server.StoredFinalized, Records: c.recs}
+	}
+	if s.role() == roleFollower {
+		if w := s.leader.Load(); w.known && w.mode == server.StoredFinalized && w.nonce == nonce && nonce != "" && marker != nonce {
+			if err := s.marker.store(nonce); err != nil {
+				s.log.Error("table ACLs: recording the leader's finalization", "err", err.Error())
+			} else {
+				marker = nonce
+			}
+		}
+	}
+	switch {
+	case marker != "" && marker == nonce:
+		return finalized()
+	case marker != "" && c.empty() && c.meta == nil:
+		return finalized() // the daemon's table, not written yet (or emptied by a recovery)
+	case marker != "":
+		return unverified(fmt.Sprintf("%s does not carry this node's finalization", server.TableACLsTable))
+	}
+	switch s.role() {
+	case roleFollower:
+		w := s.leader.Load()
+		switch {
+		case c.empty():
+			return server.StoredInput{Mode: server.StoredUnfinalized, Problem: "the leader has not reported finalization"}
+		case w.known && w.mode == server.StoredUnfinalized:
+			return server.StoredInput{Mode: server.StoredUnfinalized,
+				Problem: "the leader has not finalized table ACLs; the rows replicated from it are ignored, as it ignores them"}
+		case w.known && w.mode == server.StoredFinalized:
+			return unverified("waiting for the leader's finalization to replicate")
+		case w.known:
+			return unverified("the leader cannot establish its own table ACLs")
+		}
+		return unverified("the leader has not confirmed that table ACLs are finalized")
+	case roleMember:
+		if nonce == "" {
+			return server.StoredInput{Mode: server.StoredUnfinalized,
+				Problem: "the cluster has not finalized table ACLs; rows written before finalization are ignored"}
+		}
+		return unverified("waiting for the raft leader to confirm the cluster's finalization")
+	}
+	if c.empty() {
+		return server.StoredInput{Mode: server.StoredUnfinalized, Problem: "not finalized yet"}
+	}
+	why := server.TableACLsTable + " holds rules and this daemon has no record of finalizing it"
+	if mproblem != "" {
+		why += " (" + mproblem + ")"
+	}
+	return unverified(why + "; inspect it, then finalize or discard it")
 }
 
-// setKey takes the ACL key a leader gave this node (hex), and re-reads table_acls under it.
-func (s *aclStore) setKey(hexKey string) error {
-	if hexKey == s.keys.Token() {
+// ensure finalizes table ACLs on a node that writes table_acls itself (standalone, a
+// leader-follower leader) when table_acls holds no rules: it creates the table if needed, writes
+// the meta row and records the nonce. A table_acls holding rules this node has no record of
+// finalizing is left alone; read reports it.
+func (s *aclStore) ensure() {
+	s.acls.Lock()
+	defer s.acls.Unlock()
+	if err := s.finalizeLocked(false); err != nil {
+		s.log.Error("table ACLs: finalizing", "err", err.Error())
+	}
+	s.reload()
+}
+
+// errHoldsRules refuses to finalize over rules this node cannot vouch for.
+var errHoldsRules = errors.New(server.TableACLsTable + " holds rules this node has no record of finalizing")
+
+// finalizeLocked finalizes table_acls in place on a writer, under acls.Lock: keeping its nonce
+// when it has one, otherwise with a fresh one. Unless trust is set it does nothing to a table
+// holding rules this node did not finalize. Caller reloads.
+func (s *aclStore) finalizeLocked(trust bool) error {
+	c := s.contents()
+	marker, _ := s.marker.load()
+	nonce := metaNonce(c.meta)
+	switch {
+	case marker != "" && marker == nonce:
+		return nil
+	case !c.empty() && !trust:
+		return errHoldsRules
+	case nonce == "" && marker != "":
+		nonce = marker
+	case nonce == "":
+		var err error
+		if nonce, err = newNonce(); err != nil {
+			return err
+		}
+	}
+	d, ok := s.cat.Table(server.TableACLsTable)
+	if !ok {
+		var err error
+		if d, err = s.cat.CreateTable(server.TableACLsTable); err != nil {
+			return err
+		}
+	}
+	if metaNonce(c.meta) != nonce {
+		tx := d.Begin()
+		tx.NewClassAd(server.ACLMetaKey, finalMetaAd(nonce, s.now()))
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return s.marker.store(nonce)
+}
+
+// discardLocked removes every row of table_acls on a writer, under acls.Lock, logging each, and
+// finalizes the empty table. Caller reloads.
+func (s *aclStore) discardLocked() (int, error) {
+	d, ok := s.cat.Table(server.TableACLsTable)
+	n := 0
+	if ok {
+		tx := d.Begin()
+		for _, k := range d.Keys() {
+			if ad, ok := d.LookupClassAd(k); ok {
+				s.log.Error("table ACLs: discarding a row of "+server.TableACLsTable, "key", k, "row", ad.String())
+			}
+			tx.DestroyClassAd(k)
+			n++
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+	}
+	nonce, err := newNonce()
+	if err != nil {
+		return n, err
+	}
+	if !ok {
+		if d, err = s.cat.CreateTable(server.TableACLsTable); err != nil {
+			return n, err
+		}
+	}
+	tx := d.Begin()
+	tx.NewClassAd(server.ACLMetaKey, finalMetaAd(nonce, s.now()))
+	if err := tx.Commit(); err != nil {
+		return n, err
+	}
+	return n, s.marker.store(nonce)
+}
+
+// confirm takes a raft leader's word that the cluster finalized with nonce: recorded when this
+// node's table_acls carries it.
+func (s *aclStore) confirm(nonce string) error {
+	if !validNonce(nonce) {
+		return fmt.Errorf("%q is not a finalization nonce", nonce)
+	}
+	if marker, _ := s.marker.load(); marker == nonce {
 		return nil
 	}
-	if err := s.keys.Set(hexKey); err != nil {
+	c := s.contents()
+	if metaNonce(c.meta) != nonce {
+		return fmt.Errorf("%s here does not carry the cluster's finalization yet", server.TableACLsTable)
+	}
+	if err := s.marker.store(nonce); err != nil {
 		return err
 	}
 	s.reload()
 	return nil
 }
 
-// ensure creates table_acls, sealed under this node's key, when it does not exist or holds no
-// rows, on a node that writes locally (standalone or a leader-follower leader). It does not fail
-// start-up: a table it cannot adopt is reported and left alone.
-func (s *aclStore) ensure() {
-	d, ok := s.cat.Table(server.TableACLsTable)
-	if ok && len(d.Keys()) > 0 {
-		return
+// setLeaderWord records what a follower's leader said, and re-reads table_acls.
+func (s *aclStore) setLeaderWord(w leaderWord) {
+	s.leader.Store(&w)
+	s.reload()
+}
+
+// state is this node's own finalization: its mode and, when finalized, the nonce.
+func (s *aclStore) state() (server.StoredMode, string) {
+	mode, _ := s.acls.Finalization()
+	if mode != server.StoredFinalized {
+		return mode, ""
 	}
-	key, err := s.keyOrCreate()
-	if err != nil {
-		s.log.Error("table ACLs: "+err.Error(), "table", server.TableACLsTable)
-		return
-	}
-	if !ok {
-		if d, err = s.cat.CreateTable(server.TableACLsTable); err != nil {
-			s.log.Error("table ACLs: creating "+server.TableACLsTable, "err", err.Error())
-			return
-		}
-	}
-	meta, err := server.ACLMetaAd(key)
-	if err != nil {
-		s.log.Error("table ACLs: writing the meta row", "err", err.Error())
-		return
-	}
-	tx := d.Begin()
-	tx.NewClassAd(server.ACLMetaKey, meta)
-	if err := tx.Commit(); err != nil {
-		s.log.Error("table ACLs: writing the meta row", "err", err.Error())
-	}
+	marker, _ := s.marker.load()
+	return mode, marker
 }
 
 // reload reads table_acls and hands its records to the registry.
 func (s *aclStore) reload() {
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
-	adopted, problem, recs := s.read()
-	if problem != s.lastProblem {
-		if problem != "" {
-			s.log.Error("table ACLs: "+server.TableACLsTable+" is not adopted; stored ACLs are not applied and "+
-				"ACL statements are refused until it is dropped or renamed", "reason", problem)
-		} else if s.lastProblem != "" {
-			s.log.Info("table ACLs: " + server.TableACLsTable + " adopted")
+	in := s.read()
+	state := in.Mode.String() + ": " + in.Problem
+	if state != s.lastState {
+		switch in.Mode {
+		case server.StoredUnverified:
+			s.log.Error("table ACLs: stored rules are not applied, and the tables they name are refused below DAEMON",
+				"reason", in.Problem, "tables", strings.Join(in.Named, ","), "all_tables", in.All)
+		case server.StoredUnfinalized:
+			s.log.Info("table ACLs: not finalized; statements are refused", "reason", in.Problem)
+		default:
+			s.log.Info("table ACLs: finalized")
 		}
-		s.lastProblem = problem
+		s.lastState = state
 	}
-	if err := s.acls.SetStored(adopted, problem, recs); err != nil {
+	if err := s.acls.SetStored(in); err != nil {
 		s.log.Error("table ACLs: "+err.Error(), "table", server.TableACLsTable)
 	}
-}
-
-// read returns table_acls' adoption state and records. It is adopted when it holds no rows, or
-// when every row carries a seal this node's key verifies; then its records apply.
-func (s *aclStore) read() (adopted bool, problem string, recs []*server.ACLRecord) {
-	d, ok := s.cat.Table(server.TableACLsTable)
-	if !ok {
-		return true, "", nil
-	}
-	keys := d.Keys()
-	if len(keys) == 0 {
-		return true, "", nil
-	}
-	key := s.key()
-	if key == nil {
-		why := "it holds rows and this daemon holds no key for them"
-		if p := s.keys.Problem(); p != "" {
-			why += " (" + p + ")"
-		}
-		return false, why, nil
-	}
-	for _, k := range keys {
-		ad, ok := d.LookupClassAd(k)
-		if !ok {
-			continue
-		}
-		if !server.VerifyACLRow(key, k, ad) {
-			why := fmt.Sprintf("row %q is not sealed under this daemon's key (key id %s)", k, server.ACLKeyID(key))
-			if id, _ := ad.EvaluateAttrString(server.AttrKeyID); id != "" && id != server.ACLKeyID(key) {
-				why += fmt.Sprintf("; it names key id %s", id)
-			}
-			return false, why, nil
-		}
-		if k == server.ACLMetaKey {
-			continue
-		}
-		r, err := server.ParseACLRecord(ad)
-		if err != nil || server.ACLKey(r.Table) != k {
-			s.log.Error("table ACLs: unreadable record", "key", k, "err", fmt.Sprint(err))
-			continue
-		}
-		recs = append(recs, r)
-	}
-	return true, "", recs
 }
 
 // run keeps the registry following table_acls until ctx ends: on every change its watch reports,
@@ -333,51 +500,23 @@ func (s *aclStore) write(changes []server.ACLChange) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	key, err := s.keyOrCreate()
-	if err != nil {
-		return err
-	}
-	meta, err := server.ACLMetaAd(key)
-	if err != nil {
-		return err
-	}
-	sealed := make([]*classad.ClassAd, len(rows))
-	for i, r := range rows {
-		if sealed[i], err = r.SealedAd(key); err != nil {
-			return err
-		}
-	}
 	d, have := s.cat.Table(server.TableACLsTable)
-	needMeta := !have
-	if have {
-		_, hasMeta := d.LookupClassAd(server.ACLMetaKey)
-		needMeta = !hasMeta
+	if !have {
+		return errors.New(server.TableACLsTable + " does not exist; table ACLs are not finalized")
 	}
 	if coord := s.coord(); coord != nil {
 		b := &consistent.Batch{}
-		if needMeta {
+		for _, r := range rows {
 			b.Ops = append(b.Ops, consistent.Op{Kind: consistent.OpNewClassAd, Table: server.TableACLsTable,
-				Key: server.ACLMetaKey, Value: meta.MarshalOld()})
-		}
-		for i, r := range rows {
-			b.Ops = append(b.Ops, consistent.Op{Kind: consistent.OpNewClassAd, Table: server.TableACLsTable,
-				Key: server.ACLKey(r.Table), Value: sealed[i].MarshalOld()})
+				Key: server.ACLKey(r.Table), Value: r.Ad().MarshalOld()})
 		}
 		if err := coord.Apply(b); err != nil {
 			return err
 		}
 	} else {
-		if !have {
-			if d, err = s.cat.CreateTable(server.TableACLsTable); err != nil {
-				return err
-			}
-		}
 		tx := d.Begin()
-		if needMeta {
-			tx.NewClassAd(server.ACLMetaKey, meta)
-		}
-		for i, r := range rows {
-			tx.NewClassAd(server.ACLKey(r.Table), sealed[i])
+		for _, r := range rows {
+			tx.NewClassAd(server.ACLKey(r.Table), r.Ad())
 		}
 		if err := tx.Commit(); err != nil {
 			return err
@@ -448,20 +587,17 @@ func (ac *aclController) handle(req *classad.ClassAd, peer server.Peer, level se
 		resp.InsertAttrBool("Ok", true)
 		resp.InsertAttrString("Text", text)
 		return resp
-	case "announce":
-		if level != server.LevelDaemon {
-			return failCode(resp, server.CodeNotOwner, "only DAEMON announces replication support")
+	case actionFinalize, actionDiscard:
+		if level != server.LevelDaemon && !localRoot {
+			return failCode(resp, server.CodeNotOwner, action+" needs DAEMON or a local root session")
 		}
-		v, _ := req.EvaluateAttrInt("TableACL")
-		if ac.members != nil {
-			ac.members.announce(peer, int(v))
-		}
-		if v >= server.ACLProtocolVersion {
-			// The follower seals nothing; it needs the key to tell this daemon's rows from rows
-			// nobody vouches for.
-			ac.store.addKeyTo(resp)
+		note, err := ac.recoverACLs(action, server.ACLCaller{Level: level, Peer: peer, LocalRoot: localRoot})
+		if err != nil {
+			ae := server.AsACLError(err)
+			return failCode(resp, ae.Code, ae.Error())
 		}
 		resp.InsertAttrBool("Ok", true)
+		resp.InsertAttrString("Note", note)
 		return resp
 	case server.ACLGrant, server.ACLRevoke, server.ACLOwner:
 	default:
@@ -492,6 +628,74 @@ func (ac *aclController) handle(req *classad.ClassAd, peer server.Peer, level se
 		resp.InsertAttrString("Note", fmt.Sprintf("ACL changed on %d table(s)", n))
 	}
 	return resp
+}
+
+// Recovery actions for a table_acls this node cannot establish (`.acl finalize`, `.acl discard`).
+const (
+	actionFinalize = "finalize"
+	actionDiscard  = "discard"
+)
+
+// auditACLRecovery records a recovery action.
+const auditACLRecovery = "app.htcondordb.acl.recovery"
+
+// recoverACLs runs a recovery action:
+//
+//   - finalize keeps table_acls as it is and records it as this node's: on a writer (standalone, a
+//     leader-follower leader) whatever it holds, after an administrator has inspected it; on a raft
+//     leader only a table_acls the cluster finalized, whose nonce this node lost.
+//   - discard removes every row of table_acls, logging each, and finalizes it empty; only on a
+//     writer, since on a cluster the rules are every member's and a member's copy is replicated.
+//
+// A follower takes its leader's table ACLs and runs neither.
+func (ac *aclController) recoverACLs(action string, caller server.ACLCaller) (string, error) {
+	store := ac.store
+	if ok, leader := store.writes(); !ok {
+		msg := "this node does not take ACL statements"
+		if leader != "" {
+			msg += "; send them to the leader at " + leader
+		}
+		return "", &server.ACLError{Code: server.CodeNotLeader, Msg: msg}
+	}
+	acls := ac.svc.ACLs()
+	acls.Lock()
+	defer acls.Unlock()
+	var note string
+	switch {
+	case store.role() == roleMember && action == actionDiscard:
+		return "", &server.ACLError{Code: server.CodeBadRequest, Msg: "on a consistent cluster the stored rules are every " +
+			"member's; remove them with REVOKE and OWNER TO NONE once finalized"}
+	case store.role() == roleMember:
+		nonce := metaNonce(store.contents().meta)
+		if nonce == "" {
+			return "", &server.ACLError{Code: server.CodeNotFinalized, Msg: "the cluster has not finalized table ACLs; " +
+				"the leader finalizes once every voter reports support"}
+		}
+		if err := store.marker.store(nonce); err != nil {
+			return "", err
+		}
+		note = "the cluster's finalization is recorded on this node"
+	case action == actionDiscard:
+		n, err := store.discardLocked()
+		if err != nil {
+			return "", err
+		}
+		note = fmt.Sprintf("%d row(s) of %s discarded; table ACLs finalized empty", n, server.TableACLsTable)
+	default:
+		if err := store.finalizeLocked(true); err != nil {
+			return "", err
+		}
+		note = server.TableACLsTable + " finalized as it stands"
+	}
+	store.reload()
+	e := audit.NewAppEvent(auditACLRecovery, caller.Peer.Session.User)
+	e.Time = ac.now()
+	e.Peer = caller.Peer.Addr
+	e.Outcome = audit.OutcomeSuccess
+	e.Details = map[string]any{"Action": action, "Note": note, "Level": caller.Level.String(), "LocalRoot": caller.LocalRoot}
+	ac.audit.RecordApp(context.Background(), e)
+	ac.log.Warn("table ACLs: recovery", "action", action, "note", note, "session_user", caller.Peer.Session.User)
+	return note, nil
 }
 
 // execute decides and writes one statement, serialized against every other.
@@ -818,7 +1022,7 @@ func aclAugment(acls *server.TableACLs, next func(*classad.ClassAd)) func(*class
 		}
 		ad.InsertAttr("HTCondorDBTableACL", server.ACLProtocolVersion)
 		ad.InsertAttrString("ACLEnforcement", enforcementWord(acls.Enforced()))
-		adopted, _ := acls.Adoption()
-		ad.InsertAttrBool("ACLTableAdopted", adopted)
+		mode, _ := acls.Finalization()
+		ad.InsertAttrString("ACLFinalization", mode.String())
 	}
 }

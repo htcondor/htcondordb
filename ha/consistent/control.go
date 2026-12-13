@@ -1,12 +1,8 @@
 package consistent
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"net"
-	"strings"
-	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/hashicorp/raft"
@@ -33,29 +29,48 @@ const (
 	AttrPeerID      = "PeerID"
 	AttrPeerAddress = "PeerAddress"
 	AttrBatch       = "Batch" // JSON-encoded Batch, as a string
-	// AttrTableACL, on a register or announce request, is the version of the table-ACL protocol
-	// the member enforces (absent: none, an older build).
+	// AttrTableACL is the version of the table-ACL protocol a member supports: on a register
+	// request (absent: an older build), and in a member's answer to OpACLState.
 	AttrTableACL = "TableACL"
-	// AttrTableACLKeyID, on an announce request, names the table-ACL key the member holds.
-	AttrTableACLKeyID = "TableACLKeyID"
+	// AttrConfirm, on an OpACLState request, is the nonce the cluster finalized table ACLs with.
+	AttrConfirm = "Confirm"
+	// AttrFinalized, in an answer to OpACLState, is the nonce this member has recorded ("" for
+	// none).
+	AttrFinalized = "Finalized"
 
 	OpLeader   = "leader"
 	OpRegister = "register"
 	OpApply    = "apply"
-	// OpAnnounce: a member tells the leader what it supports (AttrTableACL). Members repeat it,
-	// so a new leader learns it again.
-	OpAnnounce = "announce"
+	// OpACLState: the raft leader asks a member, at the member's registered address, which
+	// table-ACL version it supports and which finalization it has recorded, and confirms the
+	// cluster's finalization to it (AttrConfirm). Only from an HA member.
+	OpACLState = "aclstate"
 )
 
-// BuildAnnounceRequest builds a member's announcement of the table-ACL version it enforces and
-// the id of the table-ACL key it holds.
-func BuildAnnounceRequest(id string, tableACL int, keyID string) *classad.ClassAd {
+// BuildACLStateRequest builds the leader's table-ACL state request to a member, confirming
+// nonce when the cluster has finalized ("" otherwise).
+func BuildACLStateRequest(nonce string) *classad.ClassAd {
 	ad := classad.New()
-	ad.InsertAttrString(AttrControlOp, OpAnnounce)
-	ad.InsertAttrString(AttrPeerID, id)
-	ad.InsertAttr(AttrTableACL, int64(tableACL))
-	ad.InsertAttrString(AttrTableACLKeyID, keyID)
+	ad.InsertAttrString(AttrControlOp, OpACLState)
+	if nonce != "" {
+		ad.InsertAttrString(AttrConfirm, nonce)
+	}
 	return ad
+}
+
+// VoterACL is a member's answer to OpACLState.
+type VoterACL struct {
+	Version   int
+	Finalized string
+}
+
+// ParseACLState reads a member's answer to OpACLState.
+func ParseACLState(resp *classad.ClassAd) (VoterACL, error) {
+	if ok, _ := resp.EvaluateAttrBool(AttrResult); !ok {
+		return VoterACL{}, errors.New(attrString(resp, AttrErrorString))
+	}
+	v, _ := resp.EvaluateAttrInt(AttrTableACL)
+	return VoterACL{Version: int(v), Finalized: attrString(resp, AttrFinalized)}, nil
 }
 
 // BuildLeaderRequest builds a leader-discovery request.
@@ -94,8 +109,9 @@ func BuildApplyRequest(b *Batch) (*classad.ClassAd, error) {
 type ControlCaller struct {
 	// Local is a request this node makes of itself, over no connection.
 	Local bool
-	// Daemon is a connection authenticated at DAEMON level.
-	Daemon bool
+	// Member is a connection authenticated as one of the cluster's HTCondorDB daemons (the
+	// daemon decides: HTCONDORDB_HA_MEMBERS).
+	Member bool
 	// Addr is the connection's remote "host:port".
 	Addr string
 }
@@ -103,8 +119,8 @@ type ControlCaller struct {
 // LocalCaller is this node asking itself.
 var LocalCaller = ControlCaller{Local: true}
 
-// trusted reports whether the caller may change the cluster: this node, or a DAEMON peer.
-func (cc ControlCaller) trusted() bool { return cc.Local || cc.Daemon }
+// trusted reports whether the caller may change the cluster: this node, or a member.
+func (cc ControlCaller) trusted() bool { return cc.Local || cc.Member }
 
 // HandleControl processes one control request this node makes of itself and returns the
 // response ad. It never returns an error to the transport layer: failures are encoded in the
@@ -124,7 +140,7 @@ func (c *Coordinator) HandleControlAs(req *classad.ClassAd, tableWritable func(t
 // "apply" batch may write (the connection's dbrpc ServeOptions.TableWritable; nil admits every
 // table), and batchGate, when non-nil, is asked about the batch after it: an error refuses the
 // whole batch with its text. It is how the table privileges (INSERT, UPDATE, DELETE) reach this
-// path. Registering a voter takes a DAEMON caller.
+// path. Registering a voter, and the table-ACL state request, take a member.
 func (c *Coordinator) HandleControlGated(req *classad.ClassAd, caller ControlCaller, tableWritable func(table string) bool, batchGate func(*Batch) error) *classad.ClassAd {
 	resp := classad.New()
 	op := attrString(req, AttrControlOp)
@@ -137,22 +153,26 @@ func (c *Coordinator) HandleControlGated(req *classad.ClassAd, caller ControlCal
 	case OpRegister:
 		if !caller.trusted() {
 			resp.InsertAttrBool(AttrResult, false)
-			resp.InsertAttrString(AttrErrorString, "register needs DAEMON: only a daemon of the pool joins the cluster")
+			resp.InsertAttrString(AttrErrorString, "register is refused: only an HTCondorDB member of this cluster joins it")
 			return resp
 		}
-		c.noteTableACL(req)
-		c.handleRegister(req, resp)
-	case OpAnnounce:
-		if err := c.checkAnnouncer(req, caller); err != nil {
+		if v, _ := req.EvaluateAttrInt(AttrTableACL); c.cfg.Finalized != nil && c.cfg.Finalized() && v < TableACLVersion {
 			resp.InsertAttrBool(AttrResult, false)
-			resp.InsertAttrString(AttrErrorString, err.Error())
+			resp.InsertAttrString(AttrErrorString, "register is refused: this cluster has finalized table ACLs, and a "+
+				"member must support them; upgrade it first")
 			return resp
 		}
-		c.noteTableACL(req)
-		if c.cfg.AnnounceReply != nil && c.IsLeader() {
-			c.cfg.AnnounceReply(resp)
+		c.handleRegister(req, resp)
+	case OpACLState:
+		if !caller.trusted() || c.cfg.ACLState == nil {
+			resp.InsertAttrBool(AttrResult, false)
+			resp.InsertAttrString(AttrErrorString, "aclstate is refused: only an HTCondorDB member of this cluster asks")
+			return resp
 		}
+		version, nonce := c.cfg.ACLState(attrString(req, AttrConfirm))
 		resp.InsertAttrBool(AttrResult, true)
+		resp.InsertAttr(AttrTableACL, int64(version))
+		resp.InsertAttrString(AttrFinalized, nonce)
 	case OpApply:
 		c.handleApply(req, resp, tableWritable, batchGate)
 	default:
@@ -182,105 +202,17 @@ func (c *Coordinator) handleRegister(req, resp *classad.ClassAd) {
 	resp.InsertAttrBool(AttrResult, true)
 }
 
-// checkAnnouncer decides whether caller may announce for the member its request names: this
-// node itself, or a DAEMON connection from the host of a voter with that id. The id in the
-// request is the member's word; the connection is what was authenticated, so the two must agree.
-func (c *Coordinator) checkAnnouncer(req *classad.ClassAd, caller ControlCaller) error {
-	if caller.Local {
-		return nil
-	}
-	if !caller.Daemon {
-		return errors.New("announce needs DAEMON")
-	}
-	id := attrString(req, AttrPeerID)
-	addr, ok := c.voterAddr(id)
-	if !ok {
-		return fmt.Errorf("%q is not a voter of this cluster", id)
-	}
-	if !sameHost(addr, caller.Addr) {
-		c.log.Warn("consistent: an announcement for a member came from another host; not recorded",
-			"member", id, "member_addr", addr, "from", caller.Addr)
-		return fmt.Errorf("an announcement for member %q came from %s, which is not that member's address %s", id, caller.Addr, addr)
-	}
-	return nil
-}
-
-// voterAddr is the raft address of voter id.
-func (c *Coordinator) voterAddr(id string) (string, bool) {
-	if id == "" {
-		return "", false
-	}
-	f := c.raft.GetConfiguration()
-	if f.Error() != nil {
-		return "", false
-	}
-	for _, s := range f.Configuration().Servers {
-		if string(s.ID) == id && s.Suffrage == raft.Voter {
-			return string(s.Address), true
-		}
-	}
-	return "", false
-}
-
-// addrHost is the host of an address: "host:port", or an HTCondor sinful string "<host:port?...>".
-func addrHost(a string) string {
-	a = strings.TrimPrefix(strings.TrimSpace(a), "<")
-	if i := strings.IndexAny(a, ">?"); i >= 0 {
-		a = a[:i]
-	}
-	if h, _, err := net.SplitHostPort(a); err == nil {
-		return h
-	}
-	return a
-}
-
-// sameHost reports whether remote, a connection's address, is on the host voter names. A voter
-// named by a host name is resolved.
-func sameHost(voter, remote string) bool {
-	vh, rh := addrHost(voter), addrHost(remote)
-	rip := net.ParseIP(rh)
-	if rip == nil {
-		return vh != "" && strings.EqualFold(vh, rh)
-	}
-	if vip := net.ParseIP(vh); vip != nil {
-		return vip.Equal(rip)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, vh)
-	if err != nil {
-		return false
-	}
-	for _, ip := range ips {
-		if ip.IP.Equal(rip) {
-			return true
-		}
-	}
-	return false
-}
-
-// noteTableACL records the table-ACL version a register or announce request states.
-func (c *Coordinator) noteTableACL(req *classad.ClassAd) {
-	id := attrString(req, AttrPeerID)
-	if id == "" {
-		return
-	}
-	v, ok := req.EvaluateAttrInt(AttrTableACL)
-	if !ok {
-		return
-	}
-	keyID, _ := req.EvaluateAttrString(AttrTableACLKeyID)
-	c.mu.Lock()
-	c.aclMembers[id] = MemberACL{Version: int(v), KeyID: keyID}
-	c.mu.Unlock()
-}
-
 func (c *Coordinator) handleApply(req, resp *classad.ClassAd, tableWritable func(string) bool, batchGate func(*Batch) error) {
 	batchStr := attrString(req, AttrBatch)
 	b, err := DecodeBatch([]byte(batchStr))
 	if err != nil {
 		resp.InsertAttrBool(AttrResult, false)
 		resp.InsertAttrString(AttrErrorString, err.Error())
+		return
+	}
+	if b.Finalize != "" {
+		resp.InsertAttrBool(AttrResult, false)
+		resp.InsertAttrString(AttrErrorString, "a DBControl batch cannot finalize table ACLs; the leader does; batch not applied")
 		return
 	}
 	// A wire record reaches the log only through the daemon's propose hook, after the dbrpc server

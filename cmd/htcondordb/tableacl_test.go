@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
-	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	"github.com/htcondor/cedar/stream"
 	"github.com/htcondor/golang-htcondor/audit"
@@ -225,82 +224,7 @@ func TestACLClaimRaceStandalone(t *testing.T) {
 	}
 }
 
-// TestACLAdoption: a table_acls a client created (rows, no token) is not adopted; the daemon still
-// starts, serves config-only ACLs, refuses statements and reports it; a restart with the daemon's
-// own table keeps its records.
-func TestACLAdoption(t *testing.T) {
-	dir := t.TempDir()
-	// A foreign table_acls with a record that would make "unowned" private.
-	pre, err := db.OpenCatalog(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := pre.CreateTable(server.TableACLsTable)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec := &server.ACLRecord{Table: "unowned", Grants: map[string]server.Grant{}}
-	tx := d.Begin()
-	tx.NewClassAd(server.ACLKey("unowned"), rec.Ad())
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if err := pre.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	n := newACLNode(t, dir, true)
-	if adopted, _ := n.svc.ACLs().Adoption(); adopted {
-		t.Fatal("a foreign table_acls was adopted")
-	}
-	if !n.svc.ACLs().AccessFor(server.LevelWrite, peerOf(aclBob))("unowned").Select {
-		t.Error("a foreign record applied")
-	}
-	if ok, code, _ := n.run(t, "GRANT SELECT ON unowned TO PUBLIC", aclDmn, server.LevelDaemon); ok || code != server.CodeNotAdopted {
-		t.Errorf("statement on an unadopted table: ok=%v code=%s", ok, code)
-	}
-	ad := classad.New()
-	aclAugment(n.svc.ACLs(), nil)(ad)
-	if v, _ := ad.EvaluateAttrBool("ACLTableAdopted"); v {
-		t.Error("ACLTableAdopted true")
-	}
-
-	// A meta row with a token this daemon does not hold is not adopted either.
-	dirF := t.TempDir()
-	pre, err = db.OpenCatalog(dirF)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, _ = pre.CreateTable(server.TableACLsTable)
-	meta := classad.New()
-	meta.InsertAttrString("AdoptionToken", "0123456789abcdef0123456789abcdef")
-	tx = d.Begin()
-	tx.NewClassAd(server.ACLMetaKey, meta)
-	tx.NewClassAd(server.ACLKey("unowned"), rec.Ad())
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	_ = pre.Close()
-	nf := newACLNode(t, dirF, true)
-	if adopted, _ := nf.svc.ACLs().Adoption(); adopted {
-		t.Error("a table_acls with a forged token was adopted")
-	}
-
-	// The daemon's own table survives a restart.
-	dir2 := t.TempDir()
-	n2 := newACLNode(t, dir2, true)
-	n2.mustRun(t, "REVOKE SELECT ON unowned FROM PUBLIC", aclDmn, server.LevelDaemon)
-	_ = n2.svc.Close()
-	n3 := newACLNode(t, dir2, true)
-	if adopted, problem := n3.svc.ACLs().Adoption(); !adopted {
-		t.Fatalf("own table not adopted after restart: %s", problem)
-	}
-	if n3.svc.ACLs().AccessFor(server.LevelWrite, peerOf(aclBob))("unowned").Select {
-		t.Error("the stored record did not survive a restart")
-	}
-}
-
-// TestACLStoreFollowsTable: the registry follows sealed rows that arrive in table_acls without
+// TestACLStoreFollowsTable: the registry follows rows that arrive in a finalized table_acls without
 // the controller (replication, raft), through its watch.
 func TestACLStoreFollowsTable(t *testing.T) {
 	n := newACLNode(t, t.TempDir(), true)
@@ -309,12 +233,8 @@ func TestACLStoreFollowsTable(t *testing.T) {
 	go n.store.run(ctx)
 	d, _ := n.svc.Catalog().Table(server.TableACLsTable)
 	rec := &server.ACLRecord{Table: "unowned", Grants: map[string]server.Grant{}, Revision: 1}
-	ad, err := rec.SealedAd(n.store.key()) // as the leader wrote it
-	if err != nil {
-		t.Fatal(err)
-	}
 	tx := d.Begin()
-	tx.NewClassAd(server.ACLKey("unowned"), ad)
+	tx.NewClassAd(server.ACLKey("unowned"), rec.Ad())
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +446,7 @@ func TestACLLeaderFollowerReplication(t *testing.T) {
 	if _, err := leader.svc.Catalog().CreateTable("unowned"); err != nil {
 		t.Fatal(err)
 	}
-	follower := newACLNode(t, t.TempDir(), false)
+	follower := newFollowerNode(t, t.TempDir())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go follower.store.run(ctx)
@@ -535,8 +455,7 @@ func TestACLLeaderFollowerReplication(t *testing.T) {
 	var dials atomic.Int64
 	dial := func(context.Context) (*dbrpc.Client, error) {
 		dials.Add(1)
-		leader.announceFrom(t, h) // as startFollower does before every session
-		return leader.replicationClient(t, follower), nil
+		return leader.replicaClient(t, h), nil
 	}
 	r, err := leaderfollower.NewReplicator(followerConfig(follower, h, dial))
 	if err != nil {
@@ -546,11 +465,11 @@ func TestACLLeaderFollowerReplication(t *testing.T) {
 	aclWaitUntil(t, 20*time.Second, "the follower enforces the replicated ACL", func() bool {
 		return !follower.svc.ACLs().AccessFor(server.LevelWrite, peerOf(aclBob))("unowned").Select
 	})
-	if adopted, problem := follower.svc.ACLs().Adoption(); !adopted {
-		t.Errorf("follower did not adopt the replicated table: %s", problem)
+	if mode, _ := follower.svc.ACLs().Finalization(); mode != server.StoredFinalized {
+		t.Errorf("the follower is %s, not finalized", mode)
 	}
-	if k := follower.store.key(); k == nil || server.ACLKeyID(k) != server.ACLKeyID(leader.store.key()) {
-		t.Error("the follower does not hold the leader's key, so a promoted follower would not adopt the table")
+	if fm, _ := follower.store.marker.load(); fm == "" || fm != metaNonce(leader.store.contents().meta) {
+		t.Error("the follower did not record the leader's finalization, so a promoted follower would not apply it")
 	}
 	// A change on the leader reaches the follower, and a row written after the session started
 	// arrives through the same session.
@@ -604,7 +523,7 @@ func TestACLOlderFollowerReplicationStable(t *testing.T) {
 		Catalog: follower.svc.Catalog(), Logger: quietLog(),
 		Dial: func(context.Context) (*dbrpc.Client, error) {
 			dials.Add(1)
-			return leader.replicationClient(t, follower), nil
+			return leader.sessionClient(t, server.LevelDaemon, peerOf(aclDmn)), nil
 		},
 	})
 	if err != nil {
@@ -636,27 +555,29 @@ func TestACLOlderFollowerReplicationStable(t *testing.T) {
 	}
 }
 
-// announceFrom sends n the announcement a follower with runtime h sends before each session, and
-// has h take the key from the reply.
-func (n *aclNode) announceFrom(t *testing.T, h *haRuntime) {
+// newFollowerNode is a leader-follower follower's ACL machinery.
+func newFollowerNode(t *testing.T, dir string) *aclNode {
 	t.Helper()
-	req := aclAd(repl.ACLRequest{Action: "announce"})
-	req.InsertAttr("TableACL", server.ACLProtocolVersion)
-	resp := n.ctl.handle(req, peerOf(aclDmn), server.LevelDaemon, false)
-	if ok, _ := resp.EvaluateAttrBool("Ok"); !ok {
-		t.Fatalf("announcement refused: %s", resp)
-	}
-	h.takeACLKey(resp)
+	n := newACLNode(t, dir, false)
+	n.store.role = func() aclRole { return roleFollower }
+	n.store.writes = func() (bool, string) { return false, "<192.0.2.1:9618>" }
+	n.store.reload()
+	return n
 }
 
-// replicationClient opens a DAEMON connection to n, served as a follower's replication session
-// is, for follower f.
-func (n *aclNode) replicationClient(t *testing.T, f *aclNode) *dbrpc.Client {
+// replicaClient opens the identified replication session a follower with runtime h opens to n,
+// the leader: the hello on DBReplicate, its reply taken by h, then a session served as a replica.
+func (n *aclNode) replicaClient(t *testing.T, h *haRuntime) *dbrpc.Client {
 	t.Helper()
-	cp, sp := net.Pipe()
-	opts := n.svc.ServeOptionsFor(server.LevelDaemon, peerOf(aclDmn))
-	go func() { _ = n.svc.RPC().ServeConnOpts(dbrpc.NewStreamConn(sp), opts) }()
-	return dbrpc.NewClient(dbrpc.NewStreamConn(cp), dbrpc.WithPeerSessionAttrs(dbrpc.ServerSessionAttrs()))
+	lh := &haRuntime{aclStore: n.store}
+	req := classad.New()
+	req.InsertAttr(attrHelloVersion, server.ACLProtocolVersion)
+	resp, ok := lh.replicateHello(req, server.LevelDaemon, peerOf(aclDmn))
+	if !ok {
+		t.Fatalf("replication hello refused: %s", resp)
+	}
+	h.takeHelloReply(resp)
+	return n.infoClient(t, server.SessionInfo{Peer: peerOf(aclDmn), Level: server.LevelDaemon, Replica: true})
 }
 
 // followerConfig is the replicator configuration startFollower builds, over dial.
@@ -703,62 +624,56 @@ func writeRow(t *testing.T, svc *server.Service, table, key, text string) {
 	}
 }
 
-// TestACLMixedVersionMembers: a replication session that did not announce blocks statements that
-// narrow reads, naming it; once read-narrowing rules exist, such a session is refused replication;
-// an announced one is served.
+// TestACLMixedVersionMembers: a DAEMON session that copies tables without identifying as a replica
+// blocks statements that narrow reads, naming it; once read-narrowing rules exist it is refused
+// the copy of a narrowed table, while an identified replica is served it.
 func TestACLMixedVersionMembers(t *testing.T) {
 	n := newACLNode(t, t.TempDir(), true)
 	m := n.ctl.members
 	n.svc.SetSessionHook(m.sessionHook)
 
 	old := server.NewPeer("", aclDmn, "192.0.2.50:4000", true)
-	opts, closeOld := n.svc.SessionOptions(server.LevelDaemon, old)
-	opts.OnRead("WatchWire", []string{server.TableACLsTable}) // an old follower replicates table_acls like every table
+	opts, closeOld := n.svc.SessionOptions(server.SessionInfo{Peer: old, Level: server.LevelDaemon})
+	opts.OnRead("WatchWire", []string{"unowned"}) // an older follower watches every table
 	if ok, code, msg := n.run(t, "REVOKE SELECT ON unowned FROM PUBLIC", aclDmn, server.LevelDaemon); ok || code != server.CodeMemberNotReady || !strings.Contains(msg, "192.0.2.50") {
-		t.Errorf("narrowing with an old member connected: ok=%v code=%s msg=%s", ok, code, msg)
+		t.Errorf("narrowing with an older follower connected: ok=%v code=%s msg=%s", ok, code, msg)
 	}
 	if ok, _, msg := n.run(t, "GRANT INSERT ON unowned TO 'bob@ap.example'", aclDmn, server.LevelDaemon); !ok {
 		t.Errorf("a write-side statement is gated: %s", msg)
 	}
-	closeOld() // the old member disconnects
+	closeOld()
 	n.mustRun(t, "REVOKE SELECT ON unowned FROM PUBLIC", aclDmn, server.LevelDaemon)
 
-	// Read-narrowing rules exist now: an unannounced replication session is refused.
-	old2 := server.NewPeer("", aclDmn, "192.0.2.51:4000", true)
-	opts2, close2 := n.svc.SessionOptions(server.LevelDaemon, old2)
+	// Read-narrowing rules exist now: an unidentified copy of the narrowed table is refused, of
+	// another table not; an identified replica copies both.
+	opts2, close2 := n.svc.SessionOptions(server.SessionInfo{Peer: server.NewPeer("", aclDmn, "192.0.2.51:4000", true), Level: server.LevelDaemon})
 	defer close2()
-	opts2.OnRead("Snapshot", []string{server.TableACLsTable})
-	if opts2.TableAccess(server.TableACLsTable).Select || opts2.TableAccess("unowned").Select {
-		t.Error("an unannounced follower is served once read-narrowing rules exist")
+	if refused := opts2.OnRead("Snapshot", []string{"unowned"}); refused != "unowned" {
+		t.Errorf("an unidentified snapshot of a narrowed table: refused %q", refused)
 	}
-	// An announced one is served.
-	newer := server.NewPeer("", aclDmn, "192.0.2.52:4000", true)
-	n.ctl.handle(aclAd(repl.ACLRequest{Action: "announce"}), newer, server.LevelDaemon, false)
-	if m.isAnnounced(newer) {
-		t.Error("an announcement with no TableACL version was taken as support")
+	if refused := opts2.OnRead("Snapshot", []string{"claimed"}); refused != "" {
+		t.Errorf("an unidentified snapshot of another table refused %q", refused)
 	}
-	req := aclAd(repl.ACLRequest{Action: "announce"})
-	req.InsertAttr("TableACL", server.ACLProtocolVersion)
-	n.ctl.handle(req, newer, server.LevelDaemon, false)
-	opts3, close3 := n.svc.SessionOptions(server.LevelDaemon, newer)
+	if refused := opts2.OnRead("Query", []string{"unowned"}); refused != "" {
+		t.Errorf("a DAEMON query refused %q", refused)
+	}
+	opts3, close3 := n.svc.SessionOptions(server.SessionInfo{Peer: server.NewPeer("", aclDmn, "192.0.2.52:4000", true),
+		Level: server.LevelDaemon, Replica: true})
 	defer close3()
-	opts3.OnRead("WatchWire", []string{server.TableACLsTable})
-	if !opts3.TableAccess(server.TableACLsTable).Select || !opts3.TableAccess("unowned").Select {
-		t.Error("an announced follower is refused")
+	if opts3.OnRead != nil && opts3.OnRead("WatchWire", []string{"unowned"}) != "" {
+		t.Error("an identified replica was refused a narrowed table")
 	}
-	// Announcing needs DAEMON.
-	resp := n.ctl.handle(req, peerOf(aclBob), server.LevelWrite, false)
-	if ok, _ := resp.EvaluateAttrBool("Ok"); ok {
-		t.Error("a WRITE session announced replication support")
+	if !opts3.TableAccess("unowned").Select {
+		t.Error("an identified replica may not read a narrowed table")
 	}
 }
 
-// sessionClient serves a dbrpc connection to n as a DBSession connection from peer at level is
-// served -- session hooks included -- and closes the hooks when the connection ends.
-func (n *aclNode) sessionClient(t *testing.T, level server.Level, peer server.Peer) *dbrpc.Client {
+// infoClient serves a dbrpc connection to n as a DBSession or DBReplicate connection described by
+// info is served -- session hooks included -- and closes the hooks when the connection ends.
+func (n *aclNode) infoClient(t *testing.T, info server.SessionInfo) *dbrpc.Client {
 	t.Helper()
 	cp, sp := net.Pipe()
-	opts, closeHooks := n.svc.SessionOptions(level, peer)
+	opts, closeHooks := n.svc.SessionOptions(info)
 	go func() {
 		defer closeHooks()
 		_ = n.svc.RPC().ServeConnOpts(dbrpc.NewStreamConn(sp), opts)
@@ -768,17 +683,21 @@ func (n *aclNode) sessionClient(t *testing.T, level server.Level, peer server.Pe
 	return c
 }
 
-// TestACLReplicationMembersAreReplicas: only a DAEMON session that watches or snapshots
-// table_acls counts as a replication member. Listing tables, reading other tables, or querying
-// table_acls does not; Flight sessions never do; a member is forgotten when its connection
-// closes.
-func TestACLReplicationMembersAreReplicas(t *testing.T) {
+// sessionClient is infoClient for a plain DBSession connection from peer at level.
+func (n *aclNode) sessionClient(t *testing.T, level server.Level, peer server.Peer) *dbrpc.Client {
+	t.Helper()
+	return n.infoClient(t, server.SessionInfo{Peer: peer, Level: level})
+}
+
+// TestACLCopyingSessionsTracked: only a DAEMON session that copies a table (watch, its head,
+// snapshot) is tracked. Listing tables and queries are not; Flight sessions never carry the
+// hook; a session is forgotten when its connection closes; and a watch it opened before its table
+// was narrowed ends.
+func TestACLCopyingSessionsTracked(t *testing.T) {
 	n := newACLNode(t, t.TempDir(), true)
 	m := n.ctl.members
 	n.svc.SetSessionHook(m.sessionHook)
-	if _, err := n.svc.Catalog().CreateTable("unowned"); err != nil {
-		t.Fatal(err)
-	}
+	writeRow(t, n.svc, "unowned", "k", "A = 1")
 	ctx := context.Background()
 	admin := n.sessionClient(t, server.LevelDaemon, server.NewPeer("", aclDmn, "192.0.2.77:5000", true))
 	if _, err := admin.Tables(ctx); err != nil {
@@ -787,11 +706,8 @@ func TestACLReplicationMembersAreReplicas(t *testing.T) {
 	if _, err := admin.QueryTable(ctx, "unowned", "true", 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admin.QueryTable(ctx, server.TableACLsTable, "true", 0); err != nil {
-		t.Fatal(err)
-	}
 	if err := m.narrowGate(); err != nil {
-		t.Errorf("a DAEMON client that listed and queried tables counts as a replica: %v", err)
+		t.Errorf("a DAEMON client that listed and queried tables counts as a copier: %v", err)
 	}
 	f := flightOptionsFor(n.svc)(dbrpc.ServeOptions{ReadOnly: true, IncludePrivate: true, Privileged: true}, "192.0.2.78:1", aclDmn)
 	if f.OnRead != nil {
@@ -799,56 +715,95 @@ func TestACLReplicationMembersAreReplicas(t *testing.T) {
 	}
 
 	wctx, cancel := context.WithCancel(ctx)
-	replica := n.sessionClient(t, server.LevelDaemon, server.NewPeer("", aclDmn, "192.0.2.79:5000", true))
-	ch, stop, err := replica.WatchTable(wctx, server.TableACLsTable, nil)
+	copier := n.sessionClient(t, server.LevelDaemon, server.NewPeer("", aclDmn, "192.0.2.79:5000", true))
+	ch, stop, err := copier.WatchTable(wctx, "unowned", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	aclWaitUntil(t, 10*time.Second, "the watching session counts as a replica", func() bool { return m.narrowGate() != nil })
+	aclWaitUntil(t, 10*time.Second, "the watching session counts as a copier", func() bool { return m.narrowGate() != nil })
 	stop()
 	cancel()
 	for range ch {
 	}
-	_ = replica.Close()
-	aclWaitUntil(t, 10*time.Second, "the replica is forgotten once it closes", func() bool { return m.narrowGate() == nil })
+	_ = copier.Close()
+	aclWaitUntil(t, 10*time.Second, "the copier is forgotten once it closes", func() bool { return m.narrowGate() == nil })
+
+	// A watch open before its table is narrowed ends when it is. (The gate would refuse the
+	// statement with the copier connected; the registry is changed directly, as a statement
+	// racing the copier's first request would.)
+	copier2 := n.sessionClient(t, server.LevelDaemon, server.NewPeer("", aclDmn, "192.0.2.80:5000", true))
+	wctx2, cancel2 := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel2()
+	ch2, stop2, err := copier2.WatchTable(wctx2, "unowned", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop2()
+	writeRow(t, n.svc, "unowned", "k1", "A = 1")
+	for opened := false; !opened; {
+		select {
+		case ev, ok := <-ch2:
+			if !ok {
+				t.Fatal("the watch ended before the table was narrowed")
+			}
+			opened = ev.Key == "k1"
+		case <-wctx2.Done():
+			t.Fatal("the watch delivered nothing")
+		}
+	}
+	recs := []*server.ACLRecord{{Table: "unowned", Grants: map[string]server.Grant{}}}
+	if err := n.svc.ACLs().SetStored(server.StoredInput{Mode: server.StoredFinalized, Records: recs}); err != nil {
+		t.Fatal(err)
+	}
+	writeRow(t, n.svc, "unowned", "k2", "A = 2")
+	for {
+		select {
+		case ev, ok := <-ch2:
+			if !ok {
+				return
+			}
+			if ev.Key == "k2" {
+				t.Fatal("a row of a now-narrowed table reached an unidentified watch")
+			}
+		case <-wctx2.Done():
+			t.Fatal("the watch did not end")
+		}
+	}
 }
 
-// TestACLReplicationMembersBounded: the leader tracks a bounded number of replication sessions and
-// announcements; past the bound, sessions still block read-narrowing statements, and forgetting
-// them on close brings the count back.
-func TestACLReplicationMembersBounded(t *testing.T) {
+// TestACLCopyingSessionsBounded: the leader tracks a bounded number of copying sessions; past the
+// bound they still block read-narrowing statements, and forgetting them on close brings the count
+// back.
+func TestACLCopyingSessionsBounded(t *testing.T) {
 	n := newACLNode(t, t.TempDir(), true)
 	m := n.ctl.members
 	m.limit = 2
 	var closes []func()
 	for i := 0; i < 5; i++ {
-		p := server.NewPeer("", aclDmn, fmt.Sprintf("192.0.2.%d:1", 100+i), true)
-		m.announce(p, server.ACLProtocolVersion)
-		h := m.sessionHook(p, server.LevelDaemon)
-		h.OnRead("WatchWire", []string{server.TableACLsTable})
+		h := m.sessionHook(server.SessionInfo{Peer: server.NewPeer("", aclDmn, fmt.Sprintf("192.0.2.%d:1", 100+i), true),
+			Level: server.LevelDaemon})
+		h.OnRead("WatchWire", []string{"unowned"})
+		h.OnRead("Snapshot", []string{"claimed"}) // a second copy by the same session counts once
 		closes = append(closes, h.Close)
 	}
 	m.mu.Lock()
-	nAnn, nAct, nUn := len(m.announced), len(m.active), m.untracked
+	nAct, nUn := len(m.copiers), m.untracked
 	m.mu.Unlock()
-	if nAnn > 2 || nAct > 2 || nUn != 3 {
-		t.Fatalf("announced=%d active=%d untracked=%d, want at most 2, 2 and 3", nAnn, nAct, nUn)
+	if nAct != 2 || nUn != 3 {
+		t.Fatalf("copiers=%d untracked=%d, want 2 and 3", nAct, nUn)
 	}
 	if err := m.narrowGate(); err == nil {
-		t.Error("untracked replication sessions do not block read-narrowing statements")
+		t.Error("untracked copiers do not block read-narrowing statements")
 	}
 	for _, c := range closes {
 		c()
 		c() // closing twice changes nothing
 	}
 	m.mu.Lock()
-	nAct, nUn = len(m.active), m.untracked
+	nAct, nUn = len(m.copiers), m.untracked
 	m.mu.Unlock()
 	if nAct != 0 || nUn != 0 {
-		t.Fatalf("after every session closed: active=%d untracked=%d", nAct, nUn)
-	}
-	if err := m.narrowGate(); err != nil {
-		t.Errorf("narrowGate after every session closed: %v", err)
+		t.Fatalf("after every session closed: copiers=%d untracked=%d", nAct, nUn)
 	}
 }
 
@@ -859,7 +814,8 @@ func TestACLReplicationHooksConcurrent(t *testing.T) {
 	m := n.ctl.members
 	n.svc.SetSessionHook(m.sessionHook)
 	for i := 0; i < 50; i++ {
-		opts, closeHooks := n.svc.SessionOptions(server.LevelDaemon, server.NewPeer("", aclDmn, "192.0.2.1:1", true))
+		opts, closeHooks := n.svc.SessionOptions(server.SessionInfo{Peer: server.NewPeer("", aclDmn, "192.0.2.1:1", true),
+			Level: server.LevelDaemon})
 		var wg sync.WaitGroup
 		for _, fn := range []func(){
 			func() { opts.OnRead("WatchWire", []string{server.TableACLsTable}) },
@@ -896,72 +852,14 @@ func newBatch(table, key string, destroy bool) *consistent.Batch {
 // TestACLClaimRaceConsistent: N concurrent claims of one name across a 3-node raft cluster, with
 // leadership moved mid-race: exactly one owner on every node, and one acl.changed event.
 func TestACLClaimRaceConsistent(t *testing.T) {
-	var mu sync.Mutex
-	reg := map[string]*consistent.Coordinator{}
-	dial := func(_ context.Context, addr string, _ time.Duration) (*stream.Stream, error) {
-		mu.Lock()
-		target := reg[addr]
-		mu.Unlock()
-		if target == nil {
-			return nil, fmt.Errorf("no peer %q", addr)
-		}
-		a, b := net.Pipe()
-		go func() { _, _ = target.Layer().DeliverWait(stream.NewStream(b)) }()
-		return stream.NewStream(a), nil
-	}
-	type node struct {
-		*aclNode
-		coord *consistent.Coordinator
-		h     *haRuntime
-	}
-	var nodes []node
-	for i, id := range []string{"n1", "n2", "n3"} {
-		an := newACLNode(t, t.TempDir(), false)
-		h := &haRuntime{aclStore: an.store}
-		cc := consistent.CoordinatorConfig{
-			NodeID: id, Advertise: id, Catalog: an.svc.Catalog(), Dial: dial, DataDir: t.TempDir(),
-			Bootstrap: i == 0, Timeout: 10 * time.Second, Logger: quietLog(),
-		}
-		h.coordinatorHooks(an.svc, &cc)
-		c, err := consistent.NewCoordinator(cc)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = c.Close() })
-		mu.Lock()
-		reg[id] = c
-		mu.Unlock()
-		an.store.coord = func() *consistent.Coordinator { return c }
-		an.store.writes = func() (bool, string) {
-			if c.IsLeader() {
-				return true, ""
-			}
-			addr, _ := c.LeaderAddr()
-			return false, addr
-		}
-		h.coord = c
-		an.ctl.narrowGate = consistentNarrowGate(c, h.aclKeyID)
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
-		go an.store.run(ctx)
-		nodes = append(nodes, node{an, c, h})
-	}
-	if _, err := nodes[0].coord.WaitForLeader(10 * time.Second); err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"n2", "n3"} {
-		if err := nodes[0].coord.RegisterPeer(id, id); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Each member announces to the leader and takes its key, as announceLoop does.
-	for _, nd := range nodes[1:] {
-		resp := nodes[0].coord.HandleControl(consistent.BuildAnnounceRequest(nd.coord.NodeID(),
-			consistent.TableACLVersion, nd.h.aclKeyID()))
-		nd.h.takeACLKey(resp)
-		if nd.store.key() == nil {
-			t.Fatalf("%s did not get the leader's key", nd.coord.NodeID())
-		}
+	nodes, reg := newRaftCluster(t, "n1", "n2", "n3")
+	// The leader asks every voter its state and finalizes, as raftACLLoop does.
+	finalizeCluster(t, nodes[0].h, nodes[0].coord, func(id string) *consistent.Coordinator { return reg[id] })
+	for _, nd := range nodes {
+		nd := nd
+		aclWaitUntil(t, 20*time.Second, "every node records the cluster's finalization", func() bool {
+			return nd.svc.ACLs().Finalized()
+		})
 	}
 
 	// Every claimer retries against whichever node leads until it gets an answer that is not
@@ -1039,8 +937,8 @@ func TestACLClaimRaceConsistent(t *testing.T) {
 		return true
 	})
 	for _, nd := range nodes {
-		if adopted, problem := nd.svc.ACLs().Adoption(); !adopted {
-			t.Errorf("a node did not adopt the raft-written table: %s", problem)
+		if mode, problem := nd.svc.ACLs().Finalization(); mode != server.StoredFinalized {
+			t.Errorf("a node is %s: %s", mode, problem)
 		}
 	}
 }
@@ -1062,4 +960,98 @@ func TestACLFlightOptions(t *testing.T) {
 	if !dopts.TableAccess("unowned").Select || !dopts.IncludePrivate {
 		t.Error("a DAEMON Flight session lost DAEMON's reads")
 	}
+}
+
+// haMembersOf is an HTCONDORDB_HA_MEMBERS list.
+func haMembersOf(t *testing.T, entries ...string) *server.Identities {
+	t.Helper()
+	m, err := server.ParseIdentities(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// finalizeCluster runs the leader's table-ACL round, with each voter asked through its own
+// coordinator as a member, as the DBControl handler would.
+func finalizeCluster(t *testing.T, h *haRuntime, leader *consistent.Coordinator, coordOf func(string) *consistent.Coordinator) {
+	t.Helper()
+	ask := func(addr, confirm string) (consistent.VoterACL, error) {
+		c := coordOf(addr)
+		if c == nil {
+			return consistent.VoterACL{}, fmt.Errorf("no voter at %s", addr)
+		}
+		return consistent.ParseACLState(c.HandleControlGated(consistent.BuildACLStateRequest(confirm),
+			consistent.ControlCaller{Member: true, Addr: addr}, nil, nil))
+	}
+	h.raftACLRound(leader, ask)
+	h.raftACLRound(leader, ask) // confirms to voters that took the entry after the first
+}
+
+// raftNode is one member of a test consistent cluster.
+type raftNode struct {
+	*aclNode
+	coord *consistent.Coordinator
+	h     *haRuntime
+}
+
+// newRaftCluster starts a consistent cluster of ids over in-process pipes, the first bootstrapped
+// and leading, the others registered, each with the daemon's coordinator hooks and ACL store.
+func newRaftCluster(t *testing.T, ids ...string) ([]raftNode, map[string]*consistent.Coordinator) {
+	t.Helper()
+	var mu sync.Mutex
+	reg := map[string]*consistent.Coordinator{}
+	dial := func(_ context.Context, addr string, _ time.Duration) (*stream.Stream, error) {
+		mu.Lock()
+		target := reg[addr]
+		mu.Unlock()
+		if target == nil {
+			return nil, fmt.Errorf("no peer %q", addr)
+		}
+		a, b := net.Pipe()
+		go func() { _, _ = target.Layer().DeliverWait(stream.NewStream(b)) }()
+		return stream.NewStream(a), nil
+	}
+	var nodes []raftNode
+	for i, id := range ids {
+		an := newACLNode(t, t.TempDir(), false)
+		an.store.role = func() aclRole { return roleMember }
+		h := &haRuntime{aclStore: an.store, members: haMembersOf(t, aclDmn)}
+		cc := consistent.CoordinatorConfig{
+			NodeID: id, Advertise: id, Catalog: an.svc.Catalog(), Dial: dial, DataDir: t.TempDir(),
+			Bootstrap: i == 0, Timeout: 10 * time.Second, Logger: quietLog(),
+		}
+		h.coordinatorHooks(an.svc, &cc)
+		c, err := consistent.NewCoordinator(cc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		mu.Lock()
+		reg[id] = c
+		mu.Unlock()
+		an.store.coord = func() *consistent.Coordinator { return c }
+		an.store.writes = func() (bool, string) {
+			if c.IsLeader() {
+				return true, ""
+			}
+			addr, _ := c.LeaderAddr()
+			return false, addr
+		}
+		h.coord = c
+		an.ctl.narrowGate = h.aclNarrowGate(an.ctl.members)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go an.store.run(ctx)
+		nodes = append(nodes, raftNode{an, c, h})
+	}
+	if _, err := nodes[0].coord.WaitForLeader(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids[1:] {
+		if err := nodes[0].coord.RegisterPeer(id, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return nodes, reg
 }

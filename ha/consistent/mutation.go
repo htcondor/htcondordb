@@ -56,6 +56,11 @@ type Op struct {
 // on every replica.
 type Batch struct {
 	Ops []Op `json:"ops"`
+	// Finalize, when set, makes this entry the one that finalizes table ACLs with this nonce
+	// (CoordinatorConfig.FinalizeTable): the FSM empties that table and writes its meta row. Only
+	// the leader proposes one, once every voter supports table ACLs; a DBControl batch carrying
+	// one is refused.
+	Finalize string `json:"fin,omitempty"`
 }
 
 // NewBatch starts an empty batch.
@@ -115,8 +120,8 @@ func (b *Batch) DeleteAttributeIn(table, key, name string) *Batch {
 	return b
 }
 
-// Empty reports whether the batch has no operations.
-func (b *Batch) Empty() bool { return len(b.Ops) == 0 }
+// Empty reports whether the batch has no operations and finalizes nothing.
+func (b *Batch) Empty() bool { return len(b.Ops) == 0 && b.Finalize == "" }
 
 // Encode serializes the batch for the raft log.
 func (b *Batch) Encode() ([]byte, error) { return json.Marshal(b) }

@@ -62,14 +62,61 @@ type aclConfig struct {
 	claim  *identityMatcher // nil: claims disabled
 }
 
+// StoredMode is what this node can establish about TableACLsTable (see the daemon's finalization).
+type StoredMode uint8
+
+const (
+	// StoredFinalized: table ACLs are finalized here and TableACLsTable carries this node's
+	// finalization, so its records apply.
+	StoredFinalized StoredMode = iota
+	// StoredUnfinalized: table ACLs are not finalized, so no stored rule can be legitimate; any
+	// rows TableACLsTable holds are ignored, as a daemon without table ACLs ignores them.
+	StoredUnfinalized
+	// StoredUnverified: stored rules may exist, but this node cannot establish that
+	// TableACLsTable is the one it finalized. Its records are not applied, and below DAEMON every
+	// table they name is refused (Named, All).
+	StoredUnverified
+)
+
+func (m StoredMode) String() string {
+	switch m {
+	case StoredFinalized:
+		return "finalized"
+	case StoredUnfinalized:
+		return "unfinalized"
+	}
+	return "unverified"
+}
+
+// StoredInput is the stored input as the daemon read it from TableACLsTable.
+type StoredInput struct {
+	Mode StoredMode
+	// Problem says why Mode is not StoredFinalized.
+	Problem string
+	// Records are applied when Mode is StoredFinalized.
+	Records []*ACLRecord
+	// Named lists the tables an unverified TableACLsTable's rows name; All is set when some row
+	// names none that can be read.
+	Named []string
+	All   bool
+}
+
 // storedACLs is the stored input: the records of TableACLsTable as last loaded.
 type storedACLs struct {
-	// adopted is whether TableACLsTable is the daemon's (its token is trusted, or it holds no
-	// rows). Records of a table that is not adopted are ignored.
-	adopted bool
-	// problem says why the table is not adopted.
+	mode    StoredMode
 	problem string
-	records map[string]*storedRecord // folded table name -> record
+	records map[string]*storedRecord // folded table name -> record; finalized only
+	named   map[string]bool          // folded tables an unverified table_acls names
+	all     bool
+}
+
+// applied reports whether stored records apply.
+func (s *storedACLs) applied(enforce bool) bool { return enforce && s.mode == StoredFinalized }
+
+// withheld reports whether folded table k is refused below DAEMON because an unverified
+// table_acls names it.
+func (s *storedACLs) withheld(k string, enforce bool) bool {
+	return enforce && s.mode == StoredUnverified && (s.all || s.named[k])
 }
 
 type storedRecord struct {
@@ -83,7 +130,7 @@ type storedRecord struct {
 func NewTableACLs(owners *TableOwners) *TableACLs {
 	a := &TableACLs{owners: owners}
 	_ = a.SetConfig(DefaultACLConfig())
-	a.stored.Store(&storedACLs{adopted: true, records: map[string]*storedRecord{}})
+	a.stored.Store(&storedACLs{mode: StoredFinalized, records: map[string]*storedRecord{}})
 	return a
 }
 
@@ -135,10 +182,14 @@ func (a *TableACLs) Enforced() bool { return a.cfg.Load().Enforce }
 
 // SetStored replaces the stored input. Records that cannot be matched (an entry that does not
 // parse) are dropped with an error naming them; the rest are applied.
-func (a *TableACLs) SetStored(adopted bool, problem string, recs []*ACLRecord) error {
-	s := &storedACLs{adopted: adopted, problem: problem, records: map[string]*storedRecord{}}
+func (a *TableACLs) SetStored(in StoredInput) error {
+	s := &storedACLs{mode: in.Mode, problem: in.Problem, records: map[string]*storedRecord{},
+		named: map[string]bool{}, all: in.All}
+	for _, t := range in.Named {
+		s.named[foldTable(t)] = true
+	}
 	var bad []string
-	for _, r := range recs {
+	for _, r := range in.Records {
 		sr, err := compileRecord(r)
 		if err != nil {
 			bad = append(bad, err.Error())
@@ -175,11 +226,15 @@ func compileRecord(r *ACLRecord) (*storedRecord, error) {
 	return sr, nil
 }
 
-// Adoption reports whether TableACLsTable is adopted, and why not.
-func (a *TableACLs) Adoption() (adopted bool, problem string) {
+// Finalization reports what this node established about TableACLsTable, and why it is not
+// finalized.
+func (a *TableACLs) Finalization() (StoredMode, string) {
 	s := a.stored.Load()
-	return s.adopted, s.problem
+	return s.mode, s.problem
 }
+
+// Finalized reports whether table ACLs are finalized here and their records apply.
+func (a *TableACLs) Finalized() bool { return a.stored.Load().mode == StoredFinalized }
 
 // Record returns the stored record of table (applied or not), or nil.
 func (a *TableACLs) Record(table string) *ACLRecord {
@@ -278,7 +333,7 @@ func (a *TableACLs) effective(table string, os *ownersSnapshot, cfg *aclConfig, 
 		e.ConfigOwner = slices.Clone(cfgM.entries)
 	}
 	var sr *storedRecord
-	if st.adopted && cfg.Enforce {
+	if st.applied(cfg.Enforce) {
 		sr = st.records[k]
 	}
 	if r := st.records[k]; r != nil {
@@ -421,11 +476,16 @@ func (a *TableACLs) access(level Level, peer Peer, table string, match matchFunc
 	st := a.stored.Load()
 	k := foldTable(table)
 	var sr *storedRecord
-	if st.adopted && cfg.Enforce {
+	if st.applied(cfg.Enforce) {
 		sr = st.records[k]
 	}
 	ownerSource, ownerM, owner := ownerOf(os, sr, k)
 	reserved := strings.HasPrefix(k, ReservedPrefix) && a.exists != nil && !a.exists(table)
+	if level != LevelDaemon && st.withheld(k, cfg.Enforce) {
+		// table_acls names this table and this node cannot establish its rules: nothing below
+		// DAEMON until it can.
+		return dbrpc.TableAccess{Version: aclVersion(ownerSource, os.inproc[k], owner, nil, reserved, cfg.Enforce) ^ 0x7e1d}
+	}
 
 	var privs Privilege
 	if sr != nil && sr.rec.Grants != nil {
@@ -479,8 +539,7 @@ func ownerOf(os *ownersSnapshot, sr *storedRecord, k string) (string, *identityM
 // create, drop, truncate, rotate, change the primary key of, or otherwise reshape table. An
 // unowned table: yes, unless privileges are stored for it, which takes ADMINISTRATOR. A table an in-process writer owns: only a session granted to one of its
 // owners. An owned table (config or stored owner): only its owner. A reserved name no table has
-// yet: no. TableACLsTable when this daemon has not adopted it: DAEMON, so that it can be dropped
-// and the daemon can start a table of its own.
+// yet: no. A table an unverified table_acls names: DAEMON only.
 func (a *TableACLs) DDLGateFor(level Level, peer Peer) func(table string) bool {
 	match := connMatcher(peer)
 	return func(table string) bool {
@@ -489,13 +548,13 @@ func (a *TableACLs) DDLGateFor(level Level, peer Peer) func(table string) bool {
 		st := a.stored.Load()
 		k := foldTable(table)
 		var sr *storedRecord
-		if st.adopted && cfg.Enforce {
+		if st.applied(cfg.Enforce) {
 			sr = st.records[k]
 		}
 		ownerSource, ownerM, _ := ownerOf(os, sr, k)
 		switch {
-		case k == TableACLsTable && !st.adopted && level == LevelDaemon:
-			return true
+		case level != LevelDaemon && st.withheld(k, cfg.Enforce):
+			return false
 		case strings.HasPrefix(k, ReservedPrefix) && a.exists != nil && !a.exists(table):
 			return false
 		case ownerSource == SourceDaemon:
@@ -541,7 +600,10 @@ func (a *TableACLs) ReadNarrowed() bool {
 		return false
 	}
 	s := a.stored.Load()
-	if !s.adopted {
+	if s.mode == StoredUnverified {
+		return true // rules may exist that this node cannot read
+	}
+	if s.mode != StoredFinalized {
 		return false
 	}
 	for _, sr := range s.records {
@@ -555,6 +617,33 @@ func (a *TableACLs) ReadNarrowed() bool {
 			if g.Privileges&PrivDecrypt != 0 {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// TableNarrowed reports whether reads of table are narrowed below the default: an applied stored
+// record whose PUBLIC lacks SELECT or that grants DECRYPT, or an unverified table_acls that names
+// it. A replica that does not enforce table ACLs would serve such a table's rows to every reader.
+func (a *TableACLs) TableNarrowed(table string) bool {
+	if !a.Enforced() {
+		return false
+	}
+	s := a.stored.Load()
+	k := foldTable(table)
+	if s.withheld(k, true) {
+		return true
+	}
+	sr := s.records[k]
+	if s.mode != StoredFinalized || sr == nil || sr.rec.Grants == nil {
+		return false
+	}
+	if sr.rec.Grants[PrincipalPublic].Privileges&PrivSelect == 0 {
+		return true
+	}
+	for _, g := range sr.rec.Grants {
+		if g.Privileges&PrivDecrypt != 0 {
+			return true
 		}
 	}
 	return false

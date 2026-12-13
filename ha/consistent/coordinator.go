@@ -1,6 +1,7 @@
 package consistent
 
 import (
+	"errors"
 	"fmt"
 	"github.com/PelicanPlatform/classad/classad"
 	"log/slog"
@@ -50,9 +51,20 @@ type CoordinatorConfig struct {
 	// must not change through this path either. Must be safe for concurrent use.
 	TableWritable func(table string) bool
 
-	// AnnounceReply, if set, adds to the reply to a member's announcement (OpAnnounce) what the
-	// leader hands its members: the daemon's table-ACL key.
-	AnnounceReply func(resp *classad.ClassAd)
+	// ACLState, if set, answers the leader's table-ACL state request (OpACLState): this member's
+	// table-ACL version and the finalization nonce it has recorded, after taking confirm (when
+	// not "") as the cluster's.
+	ACLState func(confirm string) (version int, nonce string)
+	// Finalized reports whether the cluster has finalized table ACLs, after which a member that
+	// does not support them is refused registration.
+	Finalized func() bool
+	// FinalizeTable, FinalizeMeta and OnFinalize apply a Finalize entry (Batch.Finalize): the FSM
+	// empties FinalizeTable, writes FinalizeMeta(nonce) under FinalizeKey, and then calls
+	// OnFinalize(nonce) on this node.
+	FinalizeTable string
+	FinalizeKey   string
+	FinalizeMeta  func(nonce string) *classad.ClassAd
+	OnFinalize    func(nonce string)
 
 	// Timeout bounds raft Apply / membership operations (default 10s).
 	Timeout time.Duration
@@ -76,8 +88,6 @@ type Coordinator struct {
 
 	mu      sync.Mutex
 	members map[raft.ServerID]raft.ServerAddress // registered members (bootstrap tracking)
-	// aclMembers holds what each member announced (OpRegister, OpAnnounce).
-	aclMembers map[string]MemberACL
 }
 
 // NewCoordinator constructs the raft node, its CEDAR transport, and (on the
@@ -114,6 +124,7 @@ func NewCoordinator(cfg CoordinatorConfig) (*Coordinator, error) {
 	hlog := hclog.New(&hclog.LoggerOptions{Name: "raft", Level: hclog.Warn, Output: os.Stderr})
 
 	fsm := NewFSM(cfg.Catalog, cfg.DefaultTable)
+	fsm.finalize = finalizer{table: cfg.FinalizeTable, key: cfg.FinalizeKey, meta: cfg.FinalizeMeta, then: cfg.OnFinalize}
 	layer := NewStreamLayer(cfg.Advertise, cfg.Dial)
 	trans := raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{
 		Stream:  layer,
@@ -147,17 +158,16 @@ func NewCoordinator(cfg CoordinatorConfig) (*Coordinator, error) {
 	}
 
 	c := &Coordinator{
-		cfg:        cfg,
-		log:        log,
-		timeout:    timeout,
-		fsm:        fsm,
-		layer:      layer,
-		trans:      trans,
-		raft:       r,
-		store:      store,
-		snaps:      snaps,
-		members:    map[raft.ServerID]raft.ServerAddress{},
-		aclMembers: map[string]MemberACL{},
+		cfg:     cfg,
+		log:     log,
+		timeout: timeout,
+		fsm:     fsm,
+		layer:   layer,
+		trans:   trans,
+		raft:    r,
+		store:   store,
+		snaps:   snaps,
+		members: map[raft.ServerID]raft.ServerAddress{},
 	}
 
 	if err := c.maybeBootstrap(); err != nil {
@@ -263,21 +273,41 @@ func (c *Coordinator) Voters() []string {
 	return out
 }
 
-// MemberACL is what a member last announced about table ACLs.
-type MemberACL struct {
-	// Version is the table-ACL version it enforces.
-	Version int
-	// KeyID names the table-ACL key it holds ("" for none).
-	KeyID string
+// VoterAddrs returns each voter's id and registered raft address.
+func (c *Coordinator) VoterAddrs() map[string]string {
+	f := c.raft.GetConfiguration()
+	if f.Error() != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for _, s := range f.Configuration().Servers {
+		if s.Suffrage == raft.Voter {
+			out[string(s.ID)] = string(s.Address)
+		}
+	}
+	return out
 }
 
-// AnnouncedTableACL returns what member id last announced to this node about table ACLs, and
-// whether it announced anything.
-func (c *Coordinator) AnnouncedTableACL(id string) (MemberACL, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	m, ok := c.aclMembers[id]
-	return m, ok
+// serverAddr is the raft address of server id, of any suffrage.
+func (c *Coordinator) serverAddr(id string) (string, bool) {
+	f := c.raft.GetConfiguration()
+	if f.Error() != nil {
+		return "", false
+	}
+	for _, s := range f.Configuration().Servers {
+		if string(s.ID) == id {
+			return string(s.Address), true
+		}
+	}
+	return "", false
+}
+
+// Finalize proposes the entry that finalizes table ACLs with nonce (Batch.Finalize).
+func (c *Coordinator) Finalize(nonce string) error {
+	if nonce == "" {
+		return errors.New("consistent: finalizing needs a nonce")
+	}
+	return c.Apply(&Batch{Finalize: nonce})
 }
 
 // IsLeader reports whether this node is the current raft leader.
@@ -296,6 +326,14 @@ func (c *Coordinator) LeaderAddr() (addr string, id string) {
 func (c *Coordinator) RegisterPeer(id, addr string) error {
 	if !c.IsLeader() {
 		return raft.ErrNotLeader
+	}
+	// The raft configuration, not this leader's memory, says who is a member: it survives a
+	// leader change. A known id keeps its address.
+	if have, known := c.serverAddr(id); known {
+		if have != addr {
+			return fmt.Errorf("consistent: member %s is registered at %s; refusing to move it to %s", id, have, addr)
+		}
+		return nil
 	}
 	c.mu.Lock()
 	if _, known := c.members[raft.ServerID(id)]; known {

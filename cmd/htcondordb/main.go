@@ -424,6 +424,7 @@ func run() error {
 	// writes it; its records apply only when its adoption token is this daemon's.
 	dropStrayCatalogTables(svc.Catalog(), d.Slog())
 	aclStore := newACLStore(svc.Catalog(), svc.ACLs(), dbDir, d.Slog())
+	aclStore.role = ha.aclRole
 	ha.aclStore = aclStore
 	if oerr := claimACLTable(svc.Owners()); oerr != nil {
 		return oerr

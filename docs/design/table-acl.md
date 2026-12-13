@@ -194,7 +194,7 @@ by FS on the htcondordb host as root or the daemon's own user, may always run ev
 on every table, locked or not. No `WITH GRANT OPTION`: only owners and operators grant.
 
 A refused statement changes nothing. Errors carry a stable code (`NotOwner`, `ConfigControlled`,
-`DaemonOwned`, `Locked`, `RevisionMismatch`, `ClaimNotAllowed`, `NotAdopted`, `BadPolicy`,
+`DaemonOwned`, `Locked`, `RevisionMismatch`, `ClaimNotAllowed`, `NotFinalized`, `BadPolicy`,
 `Unsupported`) beside the text.
 
 ### 4.3 What each privilege covers
@@ -527,7 +527,7 @@ are no new `htcondordb-cli` subcommands; htcondordb-cli runs SQL and wires `ACLC
 
 Why not the `DBSession` path: `dbrpc` carries no SQL, so "the query path" would mean new admin
 actions in `dbrpc`. Their levels are static per action (`requestLevels`), while these decisions
-depend on ownership, `ALLOW_*` identity matching, the audit journal and the ACL key, all
+depend on ownership, `ALLOW_*` identity matching, the audit journal and finalization, all
 of which live in htcondordb; and they would add to a protocol other people's clients speak. The
 cost is that the REPL dials a second connection for an ACL statement, as it does for
 `CREATE SCHEDULE`. `SET ROLE` is the exception (§7.2).
@@ -610,7 +610,7 @@ without one, entries with a host part are reported as "depends on host".
   have its own permissive policy);
 - a derivative readable more widely than its base;
 - `DECRYPT` on a table with nothing sealed;
-- `table_acls` not adopted;
+- table ACLs not finalized (unfinalized or unverified);
 - HA members whose effective-ACL digest differs (each node reports its digest in `DBSyncStatus`);
 - enforcement off (§11.2).
 
@@ -692,35 +692,52 @@ Why a table rather than per-table metadata files (`indexcfg.json`, `archiveconfi
 - **An ACL must exist before its table does** (the claim, §8), and must survive `DROP`. Metadata
   in a table's directory does neither.
 
-**Provenance.** `table_acls` reaches a node by replication, through the raft log, and in
-snapshots, and each of those can also carry rows no ACL-aware daemon wrote: a daemon from before
-table ACLs treats `table_acls` as an ordinary table that any WRITE session can fill, read and copy.
-So a row never vouches for itself. Every row the daemon writes carries `Seal`, an HMAC-SHA256 of
-the row's canonical form (the meta row's key id, or the record as parsed, so re-encoding on the
-way does not change it) under the ACL key: random bytes kept in `table_acls.trust` under
-`HTCONDORDB_DIR` and in no table. The meta row names the key by `KeyID`, a hash of it.
+**Finalization.** `table_acls` reaches a node by replication, through the raft log and in
+snapshots, and a daemon from before table ACLs treats it as an ordinary table that any WRITE
+session can fill. So stored rules are legitimate only after *finalization*, the upgrade step after
+which only an ACL-aware daemon writes `table_acls`, in the manner of CockroachDB's cluster-version
+finalization:
 
-A node adopts `table_acls` when it holds no rows, or when every row's seal verifies under its key.
-The key is made only by a node's own first write of an empty `table_acls` (standalone, a
-leader-follower leader at start-up, a raft leader on a member's first announcement). Another node
-takes it only from its leader: a follower in the reply to the `DBTableACL` announcement it makes
-before each replication session, a raft member in the reply to its `DBControl` announcement. Both
-replies go to DAEMON sessions only. A leader from before table ACLs answers neither, so its
-followers and members hold no key and adopt nothing it replicates. A row a client wrote through
-such a leader, a snapshot taken before table ACLs, and a snapshot from a daemon with another key
-all fail the seal.
+- **Standalone and a leader-follower leader** finalize when they first create `table_acls`
+  themselves, at start-up: they write its meta row (`Finalized`, a random `Nonce`) and record the
+  nonce in `table_acls.finalized` under `HTCONDORDB_DIR`. That file is written through an
+  `os.Root` by an exclusively created, synced temporary file renamed into place, and is used only
+  when it is a regular file owned by the daemon's user and not open to others.
+- **A leader-follower follower** takes its configured leader's word: it opens each replication
+  session on `DBReplicate` with a hello stating its table-ACL version, and the leader answers with
+  its own state and nonce. The follower records the nonce once the replicated meta row carries it.
+- **A consistent cluster** finalizes by a raft entry (`Batch.Finalize`). The leader proposes it only
+  after asking every voter, at the voter's registered raft address, over a DAEMON-authenticated
+  `DBControl` request (`aclstate`), and hearing that each supports table ACLs. The FSM empties
+  `table_acls` -- no rule written before finalization can be legitimate -- writes the meta row,
+  and records the nonce on each node. The leader then confirms the nonce to every voter in the
+  same request, so a voter that installed a snapshot, or lost its record, records it again. After
+  finalization, registration refuses a member that does not state table-ACL support. Finalization
+  needs `HTCONDORDB_HA_MEMBERS` (§14).
 
-A `table_acls` that is not adopted makes the daemon log at Error, serve config-only ACLs, report it
-in lint, and refuse every ACL statement with `NotAdopted`. It does not stop the daemon: a daemon
-that will not start cannot be used to repair what stops it. The recovery is `DROP TABLE
-table_acls` from a DAEMON session, which the DDL gate admits only while the table is not adopted;
-the next statement starts a table under the node's key. A snapshot restored on another host keeps
-its records when that host's `table_acls.trust` is copied into the database directory first.
+Statements are refused (`NotFinalized`) until a node is finalized. A node's state is one of:
 
-Known limit: a seal does not say which revision of a row is current. A client of a leader from
-before table ACLs that read a sealed row could write that row back after it changed. Mixed-version
-clusters exist only during an upgrade, and the gate in §14 refuses read-narrowing statements while
-any member has not announced.
+| State | When | Effect |
+|-------|------|--------|
+| finalized | its record's nonce is the one the meta row carries | records apply |
+| unfinalized | no finalization happened that it knows of, and either `table_acls` holds no rules or its leader is known not to have finalized | rows are ignored |
+| unverified | rules may exist but it cannot establish them: a lost record, a restored snapshot from before table ACLs or another daemon, a meta row it was never confirmed, a leader that did not answer | nothing applies, and below DAEMON every table the rows name is refused (every table, when a row names none); logged at Error |
+
+Ignoring rows where no rule can be legitimate does not widen anything: a leader from before table
+ACLs, and a cluster that has not finalized, ignore those rows themselves. Where a rule may be
+legitimate but cannot be established, the node fails closed. `HTCONDORDB_ACL_ENFORCE = false`
+ignores all of it, as it ignores every stored record.
+
+Recovery is an explicit DAEMON (or local root) action, audited: `.acl finalize` records the
+`table_acls` a node holds as finalized after an administrator has inspected it, and `.acl discard`
+removes its rows, logging each, and finalizes it empty. On a consistent member, `finalize` only
+records a finalization the cluster's meta row already carries, and `discard` is refused: the rows
+are every member's, and replicated ones are never removed by one node's recovery. A follower runs
+neither; it follows its leader.
+
+Downgrading below the release that finalized is not supported, as in CockroachDB: an older daemon
+would treat `table_acls` as an ordinary table. Phase 2 adds rows (policies, RLS flags,
+impersonation grants) to the same table under the same finalization.
 
 ### 12.2 The registry
 
@@ -795,18 +812,21 @@ and the record's `ChangedBy`/`ChangedAt`/`Revision` remain.
   differ per identity: a service sees what its own identity may see. Any cache shared across users
   must key on the acting identity, or on nothing finer than what every user may see. Per-viewer
   answers through a shared service identity need impersonation (§7).
-- **Mixed-version HA.** A leader-follower follower announces its ACL support on `DBTableACL`
-  (DAEMON only) before it opens each replication session; the leader keys the announcement by the
-  follower's identity and host, and recognises a replication session as a DAEMON `DBSession` that
-  watches or snapshots `table_acls` -- what every follower of any version does, and what listing
-  tables does not. The leader tracks a bounded number of sessions and announcements and forgets a
-  session when it closes. A consistent member announces over `DBControl` (DAEMON only) with the id
-  of the ACL key it holds. Read-side enforcement switches on only once every member has: while any
-  connected member has not, the leader refuses the statements that narrow reads
-  (`REVOKE SELECT`, `GRANT DECRYPT`, `ENABLE ROW LEVEL SECURITY`, policies on a table with RLS on)
-  with an error naming the member. Once read-side rules exist, a follower that does not announce
-  support is refused replication, with the reason logged on both sides, because it would serve
-  those rows to everyone. Write-side rules need no gate: writes go to the leader.
+- **Mixed-version HA.** `HTCONDORDB_HA_MEMBERS` names the identities of the cluster's HTCondorDB
+  daemons; `DBReplicate` hellos, `DBControl` registration and the leader's `aclstate` request are
+  served only to them (a DAEMON session alone is not enough: every HTCondor daemon in a pool may
+  hold DAEMON). Unset, those admit any DAEMON peer as before, and a consistent cluster does not
+  finalize. A registration never moves an existing voter to another address.
+  A leader-follower follower identifies itself in its replication hello; the leader serves that
+  session as an identified replica. Any other DAEMON session that copies tables (watch, watch head,
+  snapshot) -- an older follower -- is unidentified: it is refused the copy of every table whose
+  reads are narrowed (`PUBLIC` lacks `SELECT`, a `DECRYPT` grant, or an unverified `table_acls`
+  names it), a watch it opened before its table was narrowed ends, and while one is connected the
+  leader refuses the statements that narrow reads (`REVOKE SELECT`, `GRANT DECRYPT`, later RLS),
+  naming it. Sessions are tracked per connection, bounded, and forgotten when they close; queries
+  at DAEMON are unaffected. A consistent cluster finalizes only when every voter supports table ACLs
+  and refuses older members afterwards, so it needs no such gate. Write-side rules need no gate:
+  writes go to the leader.
 - **Federation.** ACLs are per daemon, so hub and spokes upgrade independently.
 - **Backup and restore to an older version.** A snapshot includes `table_acls`. A release without
   ACL support treats it as a table and enforces only config owners; read-side rules have no older
@@ -814,16 +834,16 @@ and the record's `ChangedBy`/`ChangedAt`/`Revision` remain.
 - **Phases 0 and 1 land together.** `table_acls` is daemon-owned and the catalog names
   (`htcondordb_acl`, `htcondordb_policies`, `htcondordb_rls`, `htcondordb_impersonation`,
   `htcondordb_acl_lint`) and the `htcondordb_` prefix are reserved for new tables in the same
-  release that reads `table_acls`. Mixed versions are handled by provenance (§12.1), not by
-  release ordering: a row an older release let a client write into `table_acls` -- before an
-  upgrade, on a downgraded node, or on an older leader -- carries no seal under the daemon's key
-  and is never applied. Existing tables with the prefix keep working and are listed by lint.
+  release that reads `table_acls`. Mixed versions are handled by finalization (§12.1), not by
+  release ordering: a row an older release let a client write into `table_acls` is either ignored
+  (no rule could be legitimate there) or, where rules may exist, makes the node fail closed.
+  Existing tables with the prefix keep working and are listed by lint.
 - **`HTCONDORDB_TABLE_<NAME>_OWNER`** keeps its meaning and becomes the config source of `Owner`.
 
 ## 15. Phased plan and tests
 
 **Phase 0 — reserve and explain (htcondordb only), released with phase 1.** `table_acls`
-daemon-owned with sealed rows (§12.1); catalog names and prefix reserved; `server.Peer` split into `Session`/`Acting` (§7.3);
+daemon-owned, written only after finalization (§12.1); catalog names and prefix reserved; `server.Peer` split into `Session`/`Acting` (§7.3);
 catalog tables over today's config and in-process owners; `.acl`, `.access explain`; `repl` parses
 the new statements and reports them unsupported. No behaviour change.
 
@@ -834,7 +854,7 @@ the new statements and reports them unsupported. No behaviour change.
 that names a table), a read inventory `tableReadTargets` beside `tableWriteTarget` (an opcode in
 neither, nor in an explicit "names no table" list, is refused for a session with any non-full
 answer), `ErrTableNotReadable`, watch termination on change, the catalog hook. Flight builds
-options through the server. HA ordering, replay and the member announcement. htcondor-iri claims
+options through the server. HA ordering, replay, the replication hello and finalization. htcondor-iri claims
 its tables.
 
 **Phase 2 — row-level security and impersonation.** RLS flags, policies, identity functions,
@@ -877,11 +897,13 @@ projects; writer counting, HA digests, derivative and archive-filter checks.
 - **Claim races.** N concurrent claims, standalone and in a 3-node consistent cluster with a forced
   leader change mid-claim: exactly one owner, one `acl.changed` event.
 - **HA mixed-version.** A change on the leader is enforced on the follower after replication; a
-  promoted follower keeps it; a non-announcing member blocks read-narrowing statements; a
-  non-announcing follower is refused replication once read-side rules exist.
-- **Provenance.** A `table_acls` written by a client -- before an upgrade, through an older leader
-  or raft leader, or in a restored snapshot -- is not adopted, the daemon still starts, and a
-  DAEMON session can drop it.
+  promoted follower keeps it; an unidentified copying session blocks read-narrowing statements and
+  is refused narrowed tables; a consistent cluster finalizes only when every voter supports table
+  ACLs, and then refuses an older member.
+- **Finalization.** A `table_acls` written by a client -- before an upgrade, through an older leader
+  or raft leader, or in a restored snapshot -- and a lost finalization record never widen reads:
+  rows are ignored where no rule can be legitimate and fail closed otherwise; the daemon still
+  starts, and `.acl finalize` / `.acl discard` recover.
 - **Audit.** Every change and refusal yields exactly one journal record with both identities.
 
 ## 16. Open questions for Brian

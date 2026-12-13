@@ -201,7 +201,7 @@ Config owners (`HTCONDORDB_TABLE_<NAME>_OWNER`) keep the full entry syntax.
 entries match.
 
 A refusal carries a code: `NotOwner`, `ConfigControlled`, `DaemonOwned`,
-`Locked`, `RevisionMismatch`, `ClaimNotAllowed`, `NotAdopted`, `NotLeader`,
+`Locked`, `RevisionMismatch`, `ClaimNotAllowed`, `NotFinalized`, `NotLeader`,
 `MemberNotReady`, `EnforcementOff` or `BadRequest`.
 
 ### The default
@@ -263,21 +263,35 @@ Leader-follower followers replicate it before every other table; in consistent
 mode a statement is a raft batch proposed by the leader. Other nodes refuse
 statements with `NotLeader` and the leader's address.
 
-Every row of `table_acls` carries a seal made with the ACL key, which the daemon
-keeps in `table_acls.trust` under the database directory and in no table. A
-follower takes the key from its leader when it announces itself before each
-replication session; a raft member takes it from the raft leader. A leader from
-before table ACLs has no key to give.
+Stored rules apply only once table ACLs are *finalized* on a node, and
+statements are refused (`NotFinalized`) until then:
 
-A `table_acls` holding a row whose seal the daemon's key does not verify is not
-adopted: the daemon logs it at Error, applies no stored record, refuses every
-statement with `NotAdopted`, and reports it in `htcondordb_acl_lint`. This
-covers rows replicated from, or committed through, a leader from before table
-ACLs, and a restored snapshot taken before table ACLs or on a daemon with
-another key. To recover, a DAEMON session drops the table (`DROP TABLE
-table_acls`); the next statement starts a new one. To keep the records of a
-snapshot restored on another host, copy that host's `table_acls.trust` into the
-database directory before starting the daemon.
+- standalone, and a leader-follower leader, finalize when they first create
+  `table_acls`, and record it in `table_acls.finalized` under the database
+  directory;
+- a leader-follower follower opens its replication session on `DBReplicate`
+  with a hello, and follows the finalization its leader reports;
+- a consistent cluster's leader finalizes, by a raft entry, once every voter
+  reports that it supports table ACLs; that entry empties `table_acls`. After
+  it, a member without table-ACL support cannot register. This needs
+  `HTCONDORDB_HA_MEMBERS`.
+
+A node that cannot establish its `table_acls` -- its finalization record lost,
+a snapshot from before table ACLs or another daemon restored, a leader that did
+not answer the hello -- applies none of its rules, refuses below DAEMON every
+table they name, logs at Error, and reports it in `htcondordb_acl_lint`. Rows a
+client wrote into `table_acls` where no rule can be legitimate (a cluster that
+has not finalized, a leader from before table ACLs) are ignored, as that leader
+ignores them. To recover, a DAEMON or local root session runs `.acl finalize`
+(keep the rows after inspecting them) or `.acl discard` (remove them, each
+logged). A consistent member only records a finalization its cluster already
+carries, and does not discard. Downgrading below the release that finalized is
+not supported.
+
+In leader-follower mode a DAEMON session that copies tables without the hello
+-- an older follower -- is refused the copy of every table whose reads are
+narrowed, and while one is connected the leader refuses statements that narrow
+reads.
 
 New tables may not take a name beginning `htcondordb_`, or `table_acls`.
 Existing tables with such a name keep working and are listed by lint.
@@ -311,12 +325,14 @@ it is off, only DAEMON and local root sessions run ACL statements.
 
 ### Mixed versions in HA
 
-A follower states its ACL support to the leader on `DBTableACL` before each
-replication session, and a consistent member to the raft leader on `DBControl`.
-While a connected member has not, the leader refuses `REVOKE SELECT` and
-`GRANT DECRYPT` with `MemberNotReady`, naming it. Once such rules exist, a
-leader-follower follower that has not stated support is refused replication,
-logged at Error on the leader.
+Set `HTCONDORDB_HA_MEMBERS` to the identities of the cluster's HTCondorDB
+daemons before using table ACLs in HA. A leader-follower follower identifies
+itself in its `DBReplicate` hello. A DAEMON session that copies tables without
+one -- an older follower -- is refused the copy of each table whose reads are
+narrowed, and while one is connected the leader refuses `REVOKE SELECT` and
+`GRANT DECRYPT` with `MemberNotReady`, naming it. A consistent cluster finalizes
+only once every voter supports table ACLs, and afterwards refuses to register
+a member that does not.
 
 ### Audit
 
@@ -331,7 +347,7 @@ The daemon log gets the same facts at Info.
 | Command | Int | Level | Purpose |
 |---------|-----|-------|---------|
 | `DBSession` | 74000 | READ | The multiplexed DB RPC session. |
-| `DBReplicate` | 74001 | DAEMON | (reserved) dedicated commit stream. |
+| `DBReplicate` | 74001 | DAEMON (`HTCONDORDB_HA_MEMBERS`) | a leader-follower follower's replication session: a hello, then dbrpc ([table privileges](#mixed-versions-in-ha)). |
 | `DBRaft` | 74002 | DAEMON | Raft transport tunneled over CEDAR. |
 | `DBControl` | 74003 | WRITE | Consistent-mode control (leader discovery, peer registration, write-batch apply). |
 | `DBSyncControl` | 74004 | DAEMON | Sync control: `resync` a schedd-sync tailer or exporter; `truncate`/`rotate`/`retention.set` an owned table through its owner; `owner` (who owns a table); `retire` a federation hub's source. |

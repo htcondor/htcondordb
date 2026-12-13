@@ -18,6 +18,37 @@ import (
 type FSM struct {
 	cat          *db.Catalog
 	defaultTable string // table an op with an empty Table name targets
+	finalize     finalizer
+}
+
+// finalizer applies a Finalize entry (CoordinatorConfig.FinalizeTable and its siblings).
+type finalizer struct {
+	table, key string
+	meta       func(nonce string) *classad.ClassAd
+	then       func(nonce string)
+}
+
+// apply empties the table and writes its meta row, then tells this node.
+func (z finalizer) apply(cat *db.Catalog, nonce string) error {
+	if z.table == "" || z.meta == nil {
+		return fmt.Errorf("consistent: a finalize entry, and no table to finalize")
+	}
+	d, err := cat.EnsureTable(z.table)
+	if err != nil {
+		return fmt.Errorf("consistent: ensuring table %q: %w", z.table, err)
+	}
+	tx := d.Begin()
+	for _, k := range d.Keys() {
+		tx.DestroyClassAd(k)
+	}
+	tx.NewClassAd(z.key, z.meta(nonce))
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if z.then != nil {
+		z.then(nonce)
+	}
+	return nil
 }
 
 // NewFSM builds an FSM over cat. defaultTable is where table-unqualified ops apply
@@ -44,6 +75,9 @@ func (f *FSM) Apply(l *raft.Log) interface{} {
 // Order within a table is preserved; a batch that touches only one table is one atomic
 // transaction, as before.
 func (f *FSM) applyBatch(b *Batch) error {
+	if b.Finalize != "" {
+		return f.finalize.apply(f.cat, b.Finalize)
+	}
 	byTable := map[string][]Op{}
 	var order []string
 	for _, op := range b.Ops {

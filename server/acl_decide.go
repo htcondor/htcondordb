@@ -69,7 +69,7 @@ const (
 	CodeLocked           = "Locked"
 	CodeRevisionMismatch = "RevisionMismatch"
 	CodeClaimNotAllowed  = "ClaimNotAllowed"
-	CodeNotAdopted       = "NotAdopted"
+	CodeNotFinalized     = "NotFinalized"
 	CodeBadPolicy        = "BadPolicy"
 	CodeUnsupported      = "Unsupported"
 	// CodeNotLeader: the node does not take ACL statements; the message names the one that does.
@@ -119,9 +119,8 @@ type ACLChange struct {
 // Decide does not write anything; the caller writes the After records under Lock.
 func (a *TableACLs) Decide(st ACLStatement, caller ACLCaller, now time.Time, narrowGate func() error) ([]ACLChange, error) {
 	s := a.stored.Load()
-	if !s.adopted {
-		return nil, aclErr(CodeNotAdopted, "%s is not adopted by this daemon (%s); drop or rename it, "+
-			"then run the statement again", TableACLsTable, s.problem)
+	if s.mode != StoredFinalized {
+		return nil, aclErr(CodeNotFinalized, "table ACLs are not finalized on this node (%s): %s", s.mode, s.problem)
 	}
 	cfg := a.cfg.Load()
 	if !cfg.Enforce && !caller.superuser() {

@@ -108,3 +108,30 @@ func (m *identityMatcher) admitsIdentity(id Identity, addr string) bool {
 	}
 	return m.policy.Authorize(string(authz.PermWrite), addr, id.User)
 }
+
+// Identities is a list of identity entries, matched as ALLOW_WRITE user entries are (see
+// identityMatcher). The daemon's HA member list is one.
+type Identities struct{ m *identityMatcher }
+
+// ParseIdentities parses entries; none gives a list nothing matches.
+func ParseIdentities(entries []string) (*Identities, error) {
+	if len(entries) == 0 {
+		return &Identities{}, nil
+	}
+	m, err := newIdentityMatcher(entries)
+	if err != nil {
+		return nil, err
+	}
+	return &Identities{m: m}, nil
+}
+
+// Empty reports whether the list names no one.
+func (i *Identities) Empty() bool { return i == nil || i.m == nil }
+
+// Admits reports whether peer's authenticated session identity is one the list names.
+func (i *Identities) Admits(peer Peer) bool {
+	if i.Empty() {
+		return false
+	}
+	return i.m.admitsIdentity(peer.Session, peer.Addr)
+}
