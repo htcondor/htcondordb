@@ -83,6 +83,12 @@ type ReplicatorConfig struct {
 	// goes on; a table in Replay hands its rows over again in the next session.
 	OnUpsert func(table, key string, ad *classad.ClassAd) error
 
+	// OnChange, if set, is called after each change applied to a local table -- an upsert, a
+	// delete, a reset, or the rows a replay dropped -- on the replicating goroutine, before the
+	// next event of that table. It is how a follower brings what derives from a table (its
+	// table ACLs) up to date before rows that depend on it arrive.
+	OnChange func(table string)
+
 	// Replay lists tables read from the leader from the start in every session, their persisted
 	// cursors ignored, so every row passes OnUpsert again. The local copy is not cleared first:
 	// rows are replaced in place, and rows the leader no longer has are deleted once the replay
@@ -413,6 +419,9 @@ func (r *Replicator) watchTable(ctx context.Context, client *dbrpc.Client, table
 						return err
 					}
 					replayed = nil
+					if r.cfg.OnChange != nil {
+						r.cfg.OnChange(table)
+					}
 				}
 			}
 			if err := r.applyEvent(local, table, ev); err != nil {
@@ -458,6 +467,9 @@ func (r *Replicator) applyEvent(local *db.DB, table string, ev watchfeed.Event) 
 	}
 	r.applied.Add(1)
 	r.setCursor(table, ev.Cursor)
+	if r.cfg.OnChange != nil && (ev.Kind == wkReset || ev.Kind == wkUpsert || ev.Kind == wkDelete) {
+		r.cfg.OnChange(table)
+	}
 	return nil
 }
 

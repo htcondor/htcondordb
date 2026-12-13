@@ -584,7 +584,7 @@ func (n *aclNode) replicaClient(t *testing.T, h *haRuntime) *dbrpc.Client {
 func followerConfig(f *aclNode, h *haRuntime, dial func(context.Context) (*dbrpc.Client, error)) leaderfollower.ReplicatorConfig {
 	return leaderfollower.ReplicatorConfig{
 		Catalog: f.svc.Catalog(), Dial: dial, Logger: quietLog(),
-		First: []string{server.TableACLsTable}, OnUpsert: h.observeReplicated,
+		First: []string{server.TableACLsTable}, OnUpsert: h.observeReplicated, OnChange: h.aclTableChanged,
 		Replay: []string{server.TableACLsTable}, Skip: server.IsCatalogTable,
 	}
 }

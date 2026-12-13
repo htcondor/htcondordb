@@ -245,6 +245,9 @@ func (h *haRuntime) startFollower(ctx context.Context, d *daemon.Daemon, cfg *co
 		// Trust the schedule_meta record the leader sent: only its daemon writes it there. It is
 		// re-read in every session, so a follower upgraded after the record arrived sees it too.
 		OnUpsert: h.observeReplicated,
+		// The table ACLs follow a change to table_acls before the replicator applies anything
+		// else: table_acls is First, so no row of a narrowed table lands before its rule does.
+		OnChange: h.aclTableChanged,
 		Replay:   append(schedule.ReplicationReplay(), server.TableACLsTable),
 	})
 	if err != nil {
@@ -257,6 +260,13 @@ func (h *haRuntime) startFollower(ctx context.Context, d *daemon.Daemon, cfg *co
 		}
 	}()
 	return nil
+}
+
+// aclTableChanged re-reads table_acls, synchronously, when replication changed it.
+func (h *haRuntime) aclTableChanged(table string) {
+	if h.aclStore != nil && strings.EqualFold(table, server.TableACLsTable) {
+		h.aclStore.reload()
+	}
 }
 
 // observeReplicated hands a replicated row to the schedule trust store.

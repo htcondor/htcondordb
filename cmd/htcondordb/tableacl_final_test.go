@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -694,4 +696,56 @@ ended:
 	if w := h.aclStore.leader.Load(); w.nonce != metaNonce(n.store.contents().meta) {
 		t.Error("the new hello does not carry the new finalization")
 	}
+}
+
+// TestACLFollowerNoWideWindow: a new follower replicating a leader's narrowed table never serves
+// its rows to a reader below DAEMON, not even between table_acls arriving and the data arriving.
+func TestACLFollowerNoWideWindow(t *testing.T) {
+	leader := newACLNode(t, t.TempDir(), true)
+	for i := 0; i < 50; i++ {
+		writeRow(t, leader.svc, "secrets", fmt.Sprintf("k%d", i), `Owner = "alice"`)
+	}
+	leader.mustRun(t, "REVOKE SELECT ON secrets FROM PUBLIC", aclDmn, server.LevelDaemon)
+	follower := newFollowerNode(t, t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go follower.store.run(ctx)
+	time.Sleep(100 * time.Millisecond) // the store follows a follower that has no table_acls yet
+
+	var wide atomic.Int64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			if d, ok := follower.svc.Catalog().Table("secrets"); ok && len(d.Keys()) > 0 {
+				if bobSelects(follower, "secrets") {
+					wide.Add(1)
+				}
+				if len(d.Keys()) == 50 && follower.svc.ACLs().Finalized() {
+					return
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	h := &haRuntime{aclStore: follower.store}
+	r, err := leaderfollower.NewReplicator(followerConfig(follower, h, func(context.Context) (*dbrpc.Client, error) {
+		return leader.replicaClient(t, h), nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = r.Run(ctx) }()
+	<-done
+	if n := wide.Load(); n > 0 {
+		t.Errorf("bob could read replicated rows of a narrowed table on %d samples", n)
+	}
+	if bobSelects(follower, "secrets") {
+		t.Error("bob reads secrets on the follower")
+	}
+}
+
+func bobSelects(n *aclNode, table string) bool {
+	return n.svc.ACLs().AccessFor(server.LevelRead, peerOf(aclBob))(table).Select
 }
