@@ -188,8 +188,12 @@ DAEMON.
 
 A claim records the session's exact identity as owner. The first claim wins; a
 repeated claim by the owner changes nothing. A claim works on a name no table
-has yet; only the owner may then create it. An owner is an identity: `OWNER TO`
-an entry with a `*`, and a claim by an identity containing one, are refused.
+has yet; only the owner may then create it.
+
+An owner, a claimer and a grantee are each one identity written `user@domain`:
+an entry list, a `/host` part, a bare host or network, and a pattern (`*`, `?`,
+`[`) are refused. `REVOKE` accepts any entry, to remove one stored earlier.
+Config owners (`HTCONDORDB_TABLE_<NAME>_OWNER`) keep the full entry syntax.
 
 `OWNER TO` moves the old owner's stored privileges to the new owner, except
 `DECRYPT`, which moves only when DAEMON or local root makes the transfer.

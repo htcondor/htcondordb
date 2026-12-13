@@ -1031,3 +1031,30 @@ func TestACLViewReadsFollowBase(t *testing.T) {
 		t.Errorf("CreateView over a base bob may not read: err = %v", err)
 	}
 }
+
+// TestACLPrincipalIsOneIdentity: an owner, a claimer and a grantee are each one user@domain
+// identity. An entry list, a host, a network, a bare name or a pattern is refused.
+func TestACLPrincipalIsOneIdentity(t *testing.T) {
+	svc := aclService(t)
+	a := svc.ACLs()
+	bad := []string{"192.0.2.0/24", "192.0.2.9", "ap.example", "bob@ap.example, mallory@evil.example",
+		"*/192.0.2.9", "bob@ap.example/192.0.2.0/24", "bob@ap.example/host", "b*@ap.example", "bob@", "@ap.example",
+		"bob@ap@example", "bob @ap.example", "bob@ap.example?"}
+	for _, p := range bad {
+		_, err := apply(t, a, ACLStatement{Kind: ACLOwner, Tables: []string{"claimed"}, OwnerTo: OwnerToPrincipals,
+			Principals: []string{p}}, as(LevelAdministrator, adminUser))
+		wantCode(t, "OWNER TO '"+p+"'", err, CodeBadRequest)
+		_, err = apply(t, a, grant(PrivSelect, "claimed", p), as(LevelDaemon, daemonID))
+		wantCode(t, "GRANT TO '"+p+"'", err, CodeBadRequest)
+	}
+	for _, u := range []string{"evil, 192.0.2.0/24", "evil@x, mallory@evil.example", "nodomain"} {
+		_, err := apply(t, a, ACLStatement{Kind: ACLOwner, Tables: []string{"claimed"}, OwnerTo: OwnerToSessionUser},
+			as(LevelWrite, u))
+		wantCode(t, "claim by "+u, err, CodeClaimNotAllowed)
+	}
+	if r := a.Record("claimed"); r != nil {
+		t.Errorf("a record was stored: %+v", r)
+	}
+	mustApply(t, a, grant(PrivSelect, "claimed", "carol@ap.example", PrincipalPublic), as(LevelDaemon, daemonID))
+	mustApply(t, a, revoke(PrivSelect, "claimed", "b*@ap.example"), as(LevelDaemon, daemonID)) // REVOKE cleans up anything
+}

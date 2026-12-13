@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // ACL statement kinds.
@@ -238,8 +239,19 @@ func grantKey(grants map[string]Grant, p string) string {
 	return p
 }
 
-// hasWildcard reports whether an identity entry is a pattern rather than one identity.
-func hasWildcard(entry string) bool { return strings.ContainsRune(entry, '*') }
+// singleIdentity reports whether p names exactly one identity, user@domain: one '@' with a
+// non-empty user and domain, and none of the characters an ALLOW_* entry list gives meaning to --
+// a separator (',', space), a host part ('/'), or a pattern ('*', '?', '[', ']'). An owner, a
+// claimer and a grantee must be one; REVOKE accepts any entry, to remove one stored earlier.
+func singleIdentity(p string) bool {
+	user, domain, ok := strings.Cut(p, "@")
+	if !ok || user == "" || domain == "" || strings.Contains(domain, "@") {
+		return false
+	}
+	return !strings.ContainsFunc(p, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune(",/*?[]()!", r)
+	})
+}
 
 // exactIdentity is a user identity as an entry matching only that identity: no host part.
 func exactIdentity(user string) string {
@@ -280,6 +292,13 @@ func (a *TableACLs) decideGrant(st ACLStatement, principals []string, caller ACL
 	}
 	if len(principals) == 0 {
 		return nil, aclErr(CodeBadRequest, "%s names no principal", verb)
+	}
+	if st.Kind == ACLGrant {
+		for _, p := range principals {
+			if p != PrincipalPublic && !singleIdentity(p) {
+				return nil, aclErr(CodeBadRequest, "%q is not one identity; a grantee is PUBLIC or written user@domain", p)
+			}
+		}
 	}
 	if st.Privileges&PrivDecrypt != 0 && !caller.superuser() {
 		return nil, aclErr(CodeNotOwner, "only DAEMON may %s DECRYPT", verb)
@@ -365,9 +384,9 @@ func (a *TableACLs) decideOwner(st ACLStatement, principals []string, caller ACL
 		if !caller.Peer.Session.named() {
 			return nil, aclErr(CodeClaimNotAllowed, "a session with no authenticated identity cannot own a table")
 		}
-		if hasWildcard(caller.Peer.Session.User) {
-			// Stored as an owner it would be a pattern, matching identities other than the claimer.
-			return nil, aclErr(CodeClaimNotAllowed, "the identity %q holds a wildcard and cannot own a table",
+		if !singleIdentity(exactIdentity(caller.Peer.Session.User)) {
+			// Stored as an owner it would be an entry matching identities other than the claimer.
+			return nil, aclErr(CodeClaimNotAllowed, "the identity %q is not one user@domain and cannot own a table",
 				caller.Peer.Session.User)
 		}
 		newOwner = []string{exactIdentity(caller.Peer.Session.User)}
@@ -398,8 +417,8 @@ func (a *TableACLs) decideOwner(st ACLStatement, principals []string, caller ACL
 			if p == PrincipalPublic {
 				return nil, aclErr(CodeBadRequest, "PUBLIC cannot own a table")
 			}
-			if hasWildcard(p) {
-				return nil, aclErr(CodeBadRequest, "%q is a pattern; an owner is an identity, written without a wildcard", p)
+			if !singleIdentity(p) {
+				return nil, aclErr(CodeBadRequest, "%q is not one identity; an owner is written user@domain", p)
 			}
 		}
 		if len(principals) == 0 {

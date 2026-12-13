@@ -137,9 +137,9 @@ with. A watch on a table whose ACL or policies changed ends with the error
 
 A principal in a statement is one of:
 
-- a single-quoted identity entry, matched exactly as `HTCONDORDB_TABLE_<NAME>_OWNER` entries are
-  now, by `identityMatcher` (`server/owner_identity.go`): an `authz.Policy` whose only setting is
-  `ALLOW_WRITE = <entry>`. So `'user@domain'`, `*` globs, the domain case-insensitive, an
+- a single-quoted identity, `'user@domain'`, matched as `HTCONDORDB_TABLE_<NAME>_OWNER` entries
+  are, by `identityMatcher` (`server/owner_identity.go`): an `authz.Policy` whose only setting is
+  `ALLOW_WRITE = <entry>`. The match ignores case. Config entries may also use `*` globs and an
   optional `/host` part;
 - `PUBLIC`;
 - `CURRENT_USER` or `SESSION_USER`, resolved to the exact identity when the statement runs;
@@ -150,8 +150,10 @@ A principal in a statement is one of:
 Entries never name levels (`DAEMON`, `ADMINISTRATOR`): levels come from `ALLOW_*`. The
 per-connection match cache the write gate keeps is shared by every privilege. Entries match without
 regard to case, so `GRANT` and `REVOKE` find an existing grant to an entry whatever case it was
-written in. An owner is an identity, never a pattern: `OWNER TO` an entry with `*`, and a claim by
-an identity containing `*`, are refused.
+written in. A stored owner, a claimer and a grantee are each one identity, `user@domain`, with no
+entry list, `/host` part, bare host or network, or pattern (`*`, `?`, `[`): stored entries are
+joined into one `ALLOW_WRITE` policy, where any of those would match identities the statement did
+not name. `REVOKE` accepts any entry. Config owners keep the full entry syntax.
 
 ## 4. Privileges and ownership in SQL
 
