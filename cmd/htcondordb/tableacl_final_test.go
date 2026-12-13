@@ -639,3 +639,59 @@ func okAd(ad *classad.ClassAd) bool {
 	ok, _ := ad.EvaluateAttrBool("Ok")
 	return ok
 }
+
+// TestACLRecoveryEndsReplicaSessions: after .acl discard (or finalize) on a leader-follower leader,
+// a follower's replication session -- whose hello carried the old finalization -- ends, so the
+// follower reconnects and takes the new one.
+func TestACLRecoveryEndsReplicaSessions(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), true)
+	(&haRuntime{mode: modeLeaderFollower, role: "leader", aclStore: n.store}).installSessionHook(n.svc, n.ctl.members)
+	writeRow(t, n.svc, "jobs", "k", `Owner = "alice"`)
+	replica := n.infoClient(t, server.SessionInfo{Peer: peerOf(aclDmn), Level: server.LevelDaemon, Replica: true})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ch, stop, err := replica.WatchTable(ctx, "jobs", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	writeRow(t, n.svc, "jobs", "k1", `Owner = "bob"`)
+	for ev := range ch {
+		if ev.Key == "k1" {
+			break
+		}
+	}
+	before := metaNonce(n.store.contents().meta)
+	if resp := n.ctl.handle(aclAd(repl.ACLRequest{Action: actionDiscard}), peerOf(aclDmn), server.LevelDaemon, false); !okAd(resp) {
+		t.Fatalf("discard: %s", resp)
+	}
+	if metaNonce(n.store.contents().meta) == before {
+		t.Fatal("discard kept the nonce")
+	}
+	writeRow(t, n.svc, "jobs", "k2", `Owner = "carol"`)
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				goto ended
+			}
+			if ev.Key == "k2" {
+				t.Fatal("the replica session went on under the old finalization")
+			}
+		case <-ctx.Done():
+			t.Fatal("the replica session did not end")
+		}
+	}
+ended:
+	if _, err := replica.QueryTable(ctx, "jobs", "true", 0); err == nil {
+		t.Error("the replica session still reads")
+	}
+	h := &haRuntime{aclStore: newFollowerNode(t, t.TempDir()).store}
+	fresh := n.replicaClient(t, h)
+	if _, err := fresh.QueryTable(ctx, "jobs", "true", 0); err != nil {
+		t.Errorf("a new replica session: %v", err)
+	}
+	if w := h.aclStore.leader.Load(); w.nonce != metaNonce(n.store.contents().meta) {
+		t.Error("the new hello does not carry the new finalization")
+	}
+}

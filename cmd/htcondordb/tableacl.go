@@ -710,6 +710,10 @@ func (ac *aclController) recoverACLs(action string, caller server.ACLCaller, dig
 		note = fmt.Sprintf("%s finalized as it stands (%d row(s), digest %s)", server.TableACLsTable, n, want)
 	}
 	store.reload()
+	if ac.members != nil {
+		// A follower's session carries the finalization its hello reported; this one replaced it.
+		ac.members.dropReplicas()
+	}
 	return note, nil
 }
 

@@ -289,7 +289,9 @@ has not finalized, a leader from before table ACLs) are ignored, as that leader
 ignores them. To recover, a DAEMON or local root session lists the rows with
 `.acl unverified` (they end with a count and a digest), then runs
 `.acl finalize <digest>` to keep exactly those rows, or `.acl discard` to remove
-them, each logged. Every recovery attempt, refused or not, is audited. A consistent member only records a finalization its cluster already
+them, each logged. Every recovery attempt, refused or not, is audited. On a
+leader-follower leader, finalize and discard end every follower's replication
+session, so each follower says hello again and takes the new finalization. A consistent member only records a finalization its cluster already
 carries, and does not discard. Downgrading below the release that finalized is
 not supported.
 

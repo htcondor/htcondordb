@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
@@ -48,6 +49,9 @@ type aclMembers struct {
 	untracked int
 	// limit is maxMembers, smaller in tests.
 	limit int
+	// helloGen counts the times the leader's finalization changed under its identified replicas
+	// (dropReplicas); a replica session opened under an earlier one is ended so it re-hellos.
+	helloGen atomic.Uint64
 }
 
 // replConn is one DAEMON connection.
@@ -79,7 +83,10 @@ func copyOp(op string) bool {
 // unidentified one that copies a table is tracked, is refused the copy of a table whose reads are
 // narrowed, and has its watches end when a table it watches becomes narrowed.
 func (m *aclMembers) sessionHook(info server.SessionInfo) server.ConnHooks {
-	if info.Level != server.LevelDaemon || info.Replica || inProcessChild(info.Peer) {
+	if info.Replica {
+		return m.replicaHooks()
+	}
+	if info.Level != server.LevelDaemon || inProcessChild(info.Peer) {
 		return server.ConnHooks{}
 	}
 	rc := &replConn{peer: info.Peer}
@@ -110,6 +117,27 @@ func (m *aclMembers) sessionHook(info server.SessionInfo) server.ConnHooks {
 		Close: func() { m.unregister(rc) },
 	}
 }
+
+// replicaHooks end an identified replica's session once the leader's finalization changes under it
+// (dropReplicas): its watches end and its reads are refused, so the follower reconnects and its
+// new hello carries the new finalization.
+func (m *aclMembers) replicaHooks() server.ConnHooks {
+	gen := m.helloGen.Load()
+	return server.ConnHooks{
+		Access: func(inner func(string) dbrpc.TableAccess) func(string) dbrpc.TableAccess {
+			return func(table string) dbrpc.TableAccess {
+				acc := inner(table)
+				if m.helloGen.Load() != gen {
+					return dbrpc.TableAccess{Version: acc.Version ^ 0x4e110}
+				}
+				return acc
+			}
+		},
+	}
+}
+
+// dropReplicas ends every identified replica session, so each follower says hello again.
+func (m *aclMembers) dropReplicas() { m.helloGen.Add(1) }
 
 // inProcessChild reports whether peer is this daemon's own supervised child (an exporter), which
 // authenticates with the family or parent session it was handed: it is not a replica of any
