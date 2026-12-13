@@ -86,24 +86,42 @@ func BuildApplyRequest(b *Batch) (*classad.ClassAd, error) {
 	return ad, nil
 }
 
-// HandleControl processes one control request and returns the response ad. It
-// never returns an error to the transport layer: failures are encoded in the
+// ControlCaller is who sent a control request.
+type ControlCaller struct {
+	// Local is a request this node makes of itself, over no connection.
+	Local bool
+	// Daemon is a connection authenticated at DAEMON level.
+	Daemon bool
+	// Addr is the connection's remote "host:port".
+	Addr string
+}
+
+// LocalCaller is this node asking itself.
+var LocalCaller = ControlCaller{Local: true}
+
+// trusted reports whether the caller may change the cluster: this node, or a DAEMON peer.
+func (cc ControlCaller) trusted() bool { return cc.Local || cc.Daemon }
+
+// HandleControl processes one control request this node makes of itself and returns the
+// response ad. It never returns an error to the transport layer: failures are encoded in the
 // response (Result=false, ErrorString, or Redirect).
 func (c *Coordinator) HandleControl(req *classad.ClassAd) *classad.ClassAd {
 	return c.HandleControlAs(req, c.cfg.TableWritable)
 }
 
-// HandleControlAs is HandleControl for one client connection: tableWritable, in place of
-// CoordinatorConfig.TableWritable, decides which tables an "apply" batch from that client may
-// write (the connection's dbrpc ServeOptions.TableWritable). Nil admits every table.
+// HandleControlAs is HandleControl with tableWritable, in place of
+// CoordinatorConfig.TableWritable, deciding which tables an "apply" batch may write. Nil admits
+// every table.
 func (c *Coordinator) HandleControlAs(req *classad.ClassAd, tableWritable func(table string) bool) *classad.ClassAd {
-	return c.HandleControlGated(req, tableWritable, nil)
+	return c.HandleControlGated(req, LocalCaller, tableWritable, nil)
 }
 
-// HandleControlGated is HandleControlAs with batchGate, when non-nil, asked about an "apply"
-// batch after tableWritable: an error refuses the whole batch with its text. It is how the table
-// privileges (INSERT, UPDATE, DELETE) reach this path.
-func (c *Coordinator) HandleControlGated(req *classad.ClassAd, tableWritable func(table string) bool, batchGate func(*Batch) error) *classad.ClassAd {
+// HandleControlGated handles a request from caller. tableWritable decides which tables an
+// "apply" batch may write (the connection's dbrpc ServeOptions.TableWritable; nil admits every
+// table), and batchGate, when non-nil, is asked about the batch after it: an error refuses the
+// whole batch with its text. It is how the table privileges (INSERT, UPDATE, DELETE) reach this
+// path. Registering a voter takes a DAEMON caller.
+func (c *Coordinator) HandleControlGated(req *classad.ClassAd, caller ControlCaller, tableWritable func(table string) bool, batchGate func(*Batch) error) *classad.ClassAd {
 	resp := classad.New()
 	op := attrString(req, AttrControlOp)
 	switch op {
@@ -113,6 +131,11 @@ func (c *Coordinator) HandleControlGated(req *classad.ClassAd, tableWritable fun
 		resp.InsertAttrString(AttrLeaderAddr, addr)
 		resp.InsertAttrString(AttrLeaderID, id)
 	case OpRegister:
+		if !caller.trusted() {
+			resp.InsertAttrBool(AttrResult, false)
+			resp.InsertAttrString(AttrErrorString, "register needs DAEMON: only a daemon of the pool joins the cluster")
+			return resp
+		}
 		c.noteTableACL(req)
 		c.handleRegister(req, resp)
 	case OpAnnounce:

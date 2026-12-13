@@ -375,7 +375,9 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 		// an identity-owned table admits it only when the client authenticated as an owner.
 		// Row writes are decided by the table privileges, as over dbrpc (server.TableACLs).
 		peer := server.PeerOf(c)
-		respAd := coord.HandleControlGated(reqAd, nil, batchPrivilegeGate(svc, svc.LevelOf(c), peer))
+		level := svc.LevelOf(c)
+		caller := consistent.ControlCaller{Daemon: level == server.LevelDaemon, Addr: c.RemoteAddr}
+		respAd := coord.HandleControlGated(reqAd, caller, nil, batchPrivilegeGate(svc, level, peer))
 		resp := message.NewMessageForStream(c.Stream)
 		if err := resp.PutClassAd(hctx, respAd); err != nil {
 			return err

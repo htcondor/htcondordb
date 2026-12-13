@@ -1,0 +1,67 @@
+package consistent
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/PelicanPlatform/classad/db"
+	"github.com/htcondor/cedar/stream"
+)
+
+func noPeers(context.Context, string, time.Duration) (*stream.Stream, error) {
+	return nil, errors.New("no peers")
+}
+
+// oneNode is a bootstrapped single-voter cluster that leads.
+func oneNode(t *testing.T) *Coordinator {
+	t.Helper()
+	cat, err := db.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	c, err := NewCoordinator(CoordinatorConfig{
+		NodeID: "n1", Advertise: "127.0.0.1:1", Catalog: cat, Dial: noPeers,
+		DataDir: t.TempDir(), Bootstrap: true, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	if _, err := c.WaitForLeader(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func hasVoter(c *Coordinator, id string) bool {
+	for _, v := range c.Voters() {
+		if v == id {
+			return true
+		}
+	}
+	return false
+}
+
+// TestRegisterNeedsDaemon: a register request from a connection below DAEMON adds no voter.
+func TestRegisterNeedsDaemon(t *testing.T) {
+	c := oneNode(t)
+	writer := ControlCaller{Addr: "192.0.2.5:4000"}
+	resp := c.HandleControlGated(BuildRegisterRequest("intruder", "192.0.2.5:9618"), writer, nil, nil)
+	if ok, _ := resp.EvaluateAttrBool(AttrResult); ok {
+		t.Fatal("a WRITE connection registered a voter")
+	}
+	if hasVoter(c, "intruder") {
+		t.Fatal("the voter was added")
+	}
+	daemon := ControlCaller{Daemon: true, Addr: "192.0.2.6:4000"}
+	resp = c.HandleControlGated(BuildRegisterRequest("n2", "192.0.2.6:9618"), daemon, nil, nil)
+	if ok, _ := resp.EvaluateAttrBool(AttrResult); !ok {
+		t.Fatalf("a DAEMON connection was refused: %s", attrString(resp, AttrErrorString))
+	}
+	if !hasVoter(c, "n2") {
+		t.Fatal("the DAEMON registration added no voter")
+	}
+}
