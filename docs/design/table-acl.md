@@ -724,7 +724,8 @@ finalization:
   directory so a restarted node has it before raft replays its log. No batch op can set it, so a
   meta row in `table_acls` is informational only. The leader, after a raft `Barrier` so that a
   Finalize entry an earlier leader committed is seen, marks itself finalizing -- registration
-  then refuses a member that does not state table-ACL support -- asks every voter at its
+  then refuses a member that does not state table-ACL support; a registration already past that
+  check finishes adding its voter first, under the same lock -- asks every voter at its
   registered raft address (`aclstate`, a `DBControl` request answered only for a member, which
   reports the voter's version and changes nothing), and proposes Finalize once all support table
   ACLs. The FSM applies the first Finalize entry only: it empties `table_acls` -- rows or a meta

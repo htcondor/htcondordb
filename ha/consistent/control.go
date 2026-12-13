@@ -162,11 +162,16 @@ func (c *Coordinator) HandleControlGated(req *classad.ClassAd, caller ControlCal
 			resp.InsertAttrString(AttrErrorString, "register is refused: only an HTCondorDB member of this cluster joins it")
 			return resp
 		}
+		c.membership.Lock()
+		defer c.membership.Unlock()
 		if v, _ := req.EvaluateAttrInt(AttrTableACL); v < TableACLVersion && c.finalizedOrFinalizing() {
 			resp.InsertAttrBool(AttrResult, false)
 			resp.InsertAttrString(AttrErrorString, "register is refused: this cluster has finalized table ACLs, or "+
 				"is finalizing them, and a member must support them; upgrade it first")
 			return resp
+		}
+		if c.registerChecked != nil {
+			c.registerChecked()
 		}
 		c.handleRegister(req, resp)
 	case OpACLState:

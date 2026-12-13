@@ -104,7 +104,7 @@ func TestRegisterAfterFinalizationNeedsSupport(t *testing.T) {
 		req.Delete(AttrTableACL)
 		return req
 	}
-	c.SetFinalizing(true)
+	c.StartFinalizing()
 	if resp := c.HandleControlGated(old("n2", "192.0.2.6:9618"), member, nil, nil); resultOK(resp) || hasVoter(c, "n2") {
 		t.Fatal("a member without table-ACL support joined a finalizing cluster")
 	}
@@ -294,4 +294,41 @@ func resultOK(resp interface {
 }) bool {
 	ok, _ := resp.EvaluateAttrBool(AttrResult)
 	return ok
+}
+
+// TestRegisterOrderedWithStartFinalizing: a registration that passed its table-ACL check before the
+// leader marked itself finalizing is finished before the leader takes the voter set it asks, so a
+// member without table-ACL support cannot join between the two unasked.
+func TestRegisterOrderedWithStartFinalizing(t *testing.T) {
+	c := finalizingNode(t)
+	checked, release := make(chan struct{}), make(chan struct{})
+	c.registerChecked = func() {
+		close(checked)
+		<-release
+	}
+	req := BuildRegisterRequest("n2", "192.0.2.6:9618")
+	req.Delete(AttrTableACL)
+	registered := make(chan *classad.ClassAd, 1)
+	go func() {
+		registered <- c.HandleControlGated(req, ControlCaller{Member: true, Addr: "192.0.2.6:4000"}, nil, nil)
+	}()
+	<-checked
+	voters := make(chan map[string]string, 1)
+	go func() { voters <- c.StartFinalizing() }()
+	var asked map[string]string
+	select {
+	case asked = <-voters:
+		// Taken while the registration was between its check and adding the voter.
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	if resp := <-registered; !resultOK(resp) {
+		t.Fatalf("registration: %s", attrString(resp, AttrErrorString))
+	}
+	if asked == nil {
+		asked = <-voters
+	}
+	if _, ok := asked["n2"]; !ok {
+		t.Errorf("finalization would ask %v, without the voter a registration was adding", asked)
+	}
 }

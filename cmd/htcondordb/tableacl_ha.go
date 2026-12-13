@@ -301,9 +301,8 @@ func (h *haRuntime) raftACLRound(coord *consistent.Coordinator, ask func(addr st
 	if _, done := coord.FinalRecord(); done {
 		return
 	}
-	coord.SetFinalizing(true)
 	ready := true
-	for id, addr := range coord.VoterAddrs() {
+	for id, addr := range coord.StartFinalizing() {
 		if id == coord.NodeID() {
 			continue
 		}

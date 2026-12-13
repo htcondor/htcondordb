@@ -92,8 +92,14 @@ type Coordinator struct {
 	store *raftboltdb.BoltStore // durable log + stable store
 	snaps raft.SnapshotStore
 
-	// finalizing is set while the leader prepares to finalize table ACLs (SetFinalizing).
+	// finalizing is set while the leader prepares to finalize table ACLs (StartFinalizing).
 	finalizing atomic.Bool
+	// membership orders a registration -- its table-ACL check and the voter it adds -- against
+	// StartFinalizing, so the voter set a finalization round asks holds every voter added while
+	// finalization was not yet marked.
+	membership sync.Mutex
+	// registerChecked, when set (tests), runs after a registration's table-ACL check.
+	registerChecked func()
 
 	mu      sync.Mutex
 	members map[raft.ServerID]raft.ServerAddress // registered members (bootstrap tracking)
@@ -336,8 +342,18 @@ func (c *Coordinator) Finalize(nonce string) error {
 // FinalRecord is the cluster's table-ACL finalization, as this node's FSM applied it.
 func (c *Coordinator) FinalRecord() (FinalRecord, bool) { return c.fsm.FinalRecord() }
 
-// SetFinalizing marks that the leader is about to propose finalization: from then on a member
-// without table-ACL support is refused registration, as it is after finalization.
+// StartFinalizing marks that the leader is about to propose finalization -- from then on a member
+// without table-ACL support is refused registration, as it is after finalization -- and returns
+// the voters (id to raft address) to ask. A registration already past its check is finished
+// first, so its voter is among them.
+func (c *Coordinator) StartFinalizing() map[string]string {
+	c.membership.Lock()
+	defer c.membership.Unlock()
+	c.finalizing.Store(true)
+	return c.VoterAddrs()
+}
+
+// SetFinalizing sets or clears the mark StartFinalizing sets.
 func (c *Coordinator) SetFinalizing(on bool) { c.finalizing.Store(on) }
 
 // CaughtUp reports whether this node's FSM has applied every command its raft log held when the
