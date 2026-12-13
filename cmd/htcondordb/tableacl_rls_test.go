@@ -1,0 +1,77 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/htcondor/htcondordb/server"
+)
+
+// TestRLSOverDBTableACL: row-level security and impersonation statements as htcondordb-cli sends
+// them: decided, stored in table_acls, reloaded from it, audited, and refused before finalization.
+func TestRLSOverDBTableACL(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), true)
+	if _, err := n.svc.Catalog().CreateTable("iri_metrics"); err != nil {
+		t.Fatal(err)
+	}
+	n.mustRun(t, "ALTER TABLE iri_metrics OWNER TO SESSION_USER", aclOwner, server.LevelWrite)
+	n.mustRun(t, "ALTER TABLE iri_metrics ENABLE ROW LEVEL SECURITY", aclOwner, server.LevelWrite)
+	n.mustRun(t, `CREATE POLICY instance_totals ON iri_metrics FOR SELECT USING (Kind != "userhour")`, aclOwner, server.LevelWrite)
+	n.mustRun(t, `CREATE POLICY own_rows ON iri_metrics FOR SELECT USING (same_user(User, current_user()))`, aclOwner, server.LevelWrite)
+	if ok, code, _ := n.run(t, `CREATE POLICY clock ON iri_metrics USING (time() > 0)`, aclOwner, server.LevelWrite); ok || code != server.CodeBadPolicy {
+		t.Errorf("a clock policy: ok=%v code=%s", ok, code)
+	}
+	if ok, code, _ := n.run(t, `ALTER TABLE iri_metrics FORCE ROW LEVEL SECURITY`, aclBob, server.LevelWrite); ok || code != server.CodeNotOwner {
+		t.Errorf("bob forces RLS: ok=%v code=%s", ok, code)
+	}
+
+	// The record lands in table_acls and the registry reloads it from there.
+	n.store.reload()
+	r := n.svc.ACLs().Record("iri_metrics")
+	if r == nil || !r.RLSEnabled || len(r.Policies) != 2 {
+		t.Fatalf("stored record: %+v", r)
+	}
+	acc := n.svc.ACLs().AccessFor(server.LevelWrite, peerOf(aclBob))("iri_metrics")
+	if acc.Rows == nil || len(acc.Rows.Policies) != 2 || !strings.Contains(acc.Rows.Policies[1].Using, aclBob) {
+		t.Fatalf("bob's bound policies: %+v", acc.Rows)
+	}
+
+	// IMPERSONATE: operators only; stored as its own row, reloaded.
+	if ok, code, _ := n.run(t, `GRANT IMPERSONATE ON USERS '*@ap.example' TO 'portal@ap.example'`, aclOwner, server.LevelWrite); ok || code != server.CodeNotOwner {
+		t.Errorf("an owner grants IMPERSONATE: ok=%v code=%s", ok, code)
+	}
+	n.mustRun(t, `GRANT IMPERSONATE ON USERS '*@ap.example' TO 'portal@ap.example'`, aclAdmin, server.LevelAdministrator)
+	n.store.reload()
+	if err := n.svc.ACLs().MayImpersonate(server.Identity{User: "portal@ap.example", Authenticated: true}, aclBob); err != nil {
+		t.Fatalf("after GRANT IMPERSONATE: %v", err)
+	}
+	if got := len(n.rec.of(auditImpersonationChanged)); got != 1 {
+		t.Errorf("%d impersonation audit records", got)
+	}
+	n.mustRun(t, `REVOKE IMPERSONATE ON USERS '*@ap.example' FROM 'portal@ap.example'`, aclAdmin, server.LevelAdministrator)
+	n.store.reload()
+	if err := n.svc.ACLs().MayImpersonate(server.Identity{User: "portal@ap.example", Authenticated: true}, aclBob); err == nil {
+		t.Fatal("after REVOKE IMPERSONATE the service still acts")
+	}
+	if mode, _ := n.svc.ACLs().Finalization(); mode != server.StoredFinalized {
+		t.Fatalf("an impersonation row left the node %s", mode)
+	}
+
+	// `.acl` recreates the policies.
+	show := n.svc.ACLs().Show("iri_metrics")
+	if !strings.Contains(show, "CREATE POLICY own_rows ON iri_metrics AS PERMISSIVE FOR SELECT TO PUBLIC USING (same_user(User, current_user()))") {
+		t.Errorf(".acl:\n%s", show)
+	}
+
+	// Before finalization every one of them is refused.
+	u := newACLNode(t, t.TempDir(), false)
+	if _, err := u.svc.Catalog().CreateTable("t"); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{"ALTER TABLE t ENABLE ROW LEVEL SECURITY", `CREATE POLICY p ON t USING (true)`,
+		`GRANT IMPERSONATE ON USERS '*@x' TO 'portal@x'`} {
+		if ok, code, _ := u.run(t, sql, aclDmn, server.LevelDaemon); ok || code != server.CodeNotFinalized {
+			t.Errorf("%s before finalization: ok=%v code=%s", sql, ok, code)
+		}
+	}
+}

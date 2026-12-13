@@ -429,6 +429,11 @@ Notes:
     reruns the roll-up every interval (needs ADMINISTRATOR); DROP SCHEDULE <name> stops it.
   - GRANT/REVOKE {SELECT|INSERT|UPDATE|DELETE|DECRYPT|ALL} ON <t> {TO|FROM} {PUBLIC|'<id>'};
     ALTER TABLE <t> OWNER TO {'<id>'|SESSION_USER|NONE}: table privileges, decided by the daemon.
+  - ALTER TABLE <t> {ENABLE|DISABLE|[NO] FORCE} ROW LEVEL SECURITY; CREATE|ALTER|DROP POLICY
+    <name> ON <t> ... USING (<expr>) WITH CHECK (<expr>): row-level security, policies in ClassAd
+    with current_user(), session_user(), same_user(a, b).
+  - GRANT|REVOKE IMPERSONATE ON USERS '<entry>' TO|FROM '<service>'; SET [LOCAL] ROLE '<user>';
+    RESET ROLE: a service connection acting for one of its users.
     Only INSERT ... SELECT may be scheduled, and one schedule owns its target table.
 
 Meta-commands:

@@ -29,6 +29,19 @@ type ACLSpec struct {
 	Principals []string
 	// OwnerTo is "principals", "session_user" or "none" for ALTER TABLE ... OWNER TO.
 	OwnerTo string
+
+	// Row-level security and impersonation (rls.go). RLS is "enable", "disable", "force" or
+	// "noforce"; the policy parts are CREATE/ALTER POLICY's, Using and Check as ClassAd text and
+	// UsingRaw and CheckRaw as written; Has* say which parts an ALTER POLICY gave. Users are
+	// IMPERSONATE's entries.
+	RLS                          string
+	PolicyName                   string
+	PolicyKind                   string
+	PolicyCommand                string
+	Using, UsingRaw              string
+	Check, CheckRaw              string
+	HasRoles, HasUsing, HasCheck bool
+	Users                        []string
 }
 
 // ACLRequest is what ExecConfig.ACLControl carries to the daemon.
@@ -51,6 +64,17 @@ type ACLRequest struct {
 	Op       string
 	// Digest, for finalize: the digest `.acl unverified` reported for the rows being kept.
 	Digest string
+
+	// Row-level security and impersonation (rls.go; see ACLSpec).
+	RLS                          string
+	PolicyName                   string
+	PolicyKind                   string
+	PolicyCommand                string
+	Using, WithCheck             string
+	UsingWritten, CheckWritten   string
+	Dialect                      string
+	HasRoles, HasUsing, HasCheck bool
+	Users                        []string
 }
 
 // ACLResponse is the daemon's answer.
@@ -70,6 +94,9 @@ var aclPrivileges = []string{"SELECT", "INSERT", "UPDATE", "DELETE", "DECRYPT", 
 // parseGrant parses the rest of GRANT/REVOKE (the verb consumed).
 func (p *parser) parseGrant(action string) (*Statement, error) {
 	verb := strings.ToUpper(action)
+	if p.takeKeyword("IMPERSONATE") {
+		return p.parseImpersonate(action)
+	}
 	spec := &ACLSpec{Action: action}
 	for {
 		t := p.next()
@@ -233,7 +260,7 @@ func (s *ACLSpec) Render() string {
 		}
 		return fmt.Sprintf("ALTER TABLE %s OWNER TO %s", tables[0], renderPrincipals(s.Principals))
 	}
-	return ""
+	return s.renderRLS()
 }
 
 func renderPrincipals(ps []string) string {
@@ -260,6 +287,10 @@ func renderTableName(t string) string {
 	if plain {
 		return t
 	}
+	if strings.Contains(t, `"`) {
+		// A double-quoted name cannot hold one; a single-quoted one doubles its quotes.
+		return "'" + strings.ReplaceAll(t, "'", "''") + "'"
+	}
 	return `"` + t + `"`
 }
 
@@ -272,9 +303,11 @@ func (e *Executor) execACL(st *Statement) (*Result, error) {
 	if e.aclCtl == nil {
 		return nil, ErrACLUnsupported
 	}
-	sp := st.ACL
-	resp, err := e.aclCtl(ACLRequest{Action: sp.Action, Tables: sp.Tables, Privileges: sp.Privileges,
-		Principals: sp.Principals, OwnerTo: sp.OwnerTo, Statement: sp.Render()})
+	req := st.ACL.Request()
+	if err := e.lowerPolicy(&req); err != nil {
+		return nil, err
+	}
+	resp, err := e.aclCtl(req)
 	if err != nil {
 		return nil, err
 	}

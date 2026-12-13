@@ -64,7 +64,7 @@ func apply(t *testing.T, a *TableACLs, st ACLStatement, caller ACLCaller) ([]ACL
 		all = append(all, r)
 	}
 	mode, problem := a.Finalization()
-	if err := a.SetStored(StoredInput{Mode: mode, Problem: problem, Records: all}); err != nil {
+	if err := a.SetStored(StoredInput{Mode: mode, Problem: problem, Records: all, Impersonations: a.Impersonations()}); err != nil {
 		t.Fatal(err)
 	}
 	return changes, nil

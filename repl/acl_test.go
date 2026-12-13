@@ -54,7 +54,7 @@ func TestParseACLStatements(t *testing.T) {
 		"GRANT SELECT ON t TO ''",
 		"GRANT SELECT ON t TO GROUP 'ops'",
 		"GRANT SELECT ON t TO PUBLIC WITH GRANT OPTION",
-		"GRANT IMPERSONATE ON USERS '*@x' TO 'svc@x'",
+		"GRANT IMPERSONATE ON USERS '*@x' TO PUBLIC",
 		"ALTER TABLE t OWNER TO PUBLIC",
 		"ALTER TABLE t OWNER 'a@x'",
 	} {

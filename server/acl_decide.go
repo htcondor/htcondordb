@@ -47,6 +47,19 @@ type ACLStatement struct {
 	// ExpectRevision, when non-zero, is the revision the caller read; a record at another
 	// revision refuses the statement with RevisionMismatch. Only for a one-table statement.
 	ExpectRevision int64
+
+	// Row-level security and impersonation (rls_decide.go).
+	//
+	// RLS is the ALTER TABLE ... ROW LEVEL SECURITY action: RLSEnable, RLSDisable, RLSForce or
+	// RLSNoForce.
+	RLS string
+	// Policy is the policy of CREATE POLICY and ALTER POLICY (for ALTER, only the parts set
+	// replace the stored ones); PolicyName names it for every policy statement.
+	Policy     *PolicySpec
+	PolicyName string
+	// Users are the identity entries of GRANT/REVOKE IMPERSONATE ON USERS; Principals names the
+	// grantee.
+	Users []string
 }
 
 // ACLCaller is who runs a statement.
@@ -170,7 +183,7 @@ func (a *TableACLs) Decide(st ACLStatement, caller ACLCaller, now time.Time, nar
 		case ACLOwner:
 			after, err = a.decideOwner(st, principals, caller, e, &editCfg, now)
 		default:
-			err = aclErr(CodeBadRequest, "unknown ACL statement %q", st.Kind)
+			after, err = a.decideRowSecurity(st, principals, caller, e, now, narrowGate)
 		}
 		if err != nil {
 			return nil, err

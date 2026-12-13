@@ -1082,5 +1082,6 @@ func aclRequestAd(r repl.ACLRequest) *classad.ClassAd {
 			req.InsertAttrString(name, v)
 		}
 	}
+	r.AddRowSecurityAttrs(req)
 	return req
 }

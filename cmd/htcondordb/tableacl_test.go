@@ -101,9 +101,7 @@ func stmt(t *testing.T, sql string) *classad.ClassAd {
 	if st.ACL == nil {
 		t.Fatalf("%q is not an ACL statement", sql)
 	}
-	sp := st.ACL
-	return aclAd(repl.ACLRequest{Action: sp.Action, Tables: sp.Tables, Privileges: sp.Privileges,
-		Principals: sp.Principals, OwnerTo: sp.OwnerTo, Statement: sp.Render()})
+	return aclAd(st.ACL.Request())
 }
 
 func aclAd(r repl.ACLRequest) *classad.ClassAd {
@@ -120,6 +118,7 @@ func aclAd(r repl.ACLRequest) *classad.ClassAd {
 			req.InsertAttrString(name, v)
 		}
 	}
+	r.AddRowSecurityAttrs(req)
 	return req
 }
 

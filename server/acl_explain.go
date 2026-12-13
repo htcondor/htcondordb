@@ -109,6 +109,7 @@ func (a *TableACLs) Show(table string) string {
 			fmt.Fprintf(&b, "GRANT %s ON %s TO %s;\n", r.Grants[p].Privileges, t, quotePrincipal(p))
 		}
 	}
+	writeRLS(&b, r)
 	return b.String()
 }
 
@@ -331,6 +332,7 @@ func (a *TableACLs) Lint() []LintFinding {
 			}
 		}
 	}
+	out = append(out, a.rlsLint()...)
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Table != out[j].Table {
 			return out[i].Table < out[j].Table
@@ -363,8 +365,7 @@ func (c *aclCatalog) Rows(name string) (map[string]*classad.ClassAd, bool) {
 	case CatalogACL:
 		return c.a.aclRows(), true
 	case CatalogPolicies, CatalogRLS, CatalogImpersonation:
-		// Row-level security and impersonation come later; the tables exist and are empty.
-		return map[string]*classad.ClassAd{}, true
+		return c.a.rlsCatalogRows(foldTable(name)), true
 	case CatalogACLLint:
 		if c.level < LevelAdministrator {
 			return nil, false

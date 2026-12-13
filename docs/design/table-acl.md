@@ -1,6 +1,6 @@
 # Design sketch: table privileges and row-level security, managed in SQL
 
-**Status:** phases 0 and 1 (§15) are built; phases 2 and 3 are not.
+**Status:** phases 0 and 1 (§15) are built; phase 2 is built except as §17 lists; phase 3 is not.
 **Problem owner:** "setting table owners and read/write/decrypt permissions programmatically in
 addition to config file. Seems like all these rules are going to be fiddly for a human to get
 right." Review direction: lay the ACLs out the way PostgreSQL does.
@@ -961,6 +961,9 @@ projects; writer counting, HA digests, derivative and archive-filter checks.
 
 ## 16. Open questions for Brian
 
+Phase 2 settled questions 1, 3, 4, 5 and 6 as the body proposes, and question 2 as a documented
+template; §17 records each.
+
 1. **Watch deletes under policies:** deliver deletes for every key (stateless; a subscriber sees
    the keys of deleted rows it never saw) or keep a per-watch set of delivered keys (memory per
    watch, lost on resume).
@@ -974,3 +977,114 @@ projects; writer counting, HA digests, derivative and archive-filter checks.
 5. **`DECRYPT` at ADMINISTRATOR:** DAEMON-only as proposed, or also ADMINISTRATOR.
 6. **One connection for ACL statements:** keep `DBTableACL` (proposed) or later route them through
    a `dbrpc` extension hook to save the REPL's second dial.
+
+## 17. Phase 2 as built
+
+### 17.1 Where each part lives
+
+- **classad `dbrpc`** combines and applies policies. `TableAccess.Rows` carries the policies that
+  apply to a connection on a table, already bound to its identity (`RowSecurity`, `RowPolicy`).
+  The acting opcodes are `opSetRole` and `opAs`, and the feature is `actinguser` (protocol 18).
+  `ServeOptions.Act` decides an acting request.
+- **htcondordb `server`** holds the policy model and its storage (`rls.go`), the expression rules and
+  binding (`rls_expr.go`), the statements (`rls_decide.go`), binding per identity (`rls_access.go`),
+  `.acl`, lint and the catalog tables (`rls_show.go`), and the `Act` hook (`impersonate.go`).
+- **`repl`** parses the statements (`rls.go`). `cmd/htcondordb/tableacl_rls.go` carries them over
+  `DBTableACL` and stores impersonation rows.
+
+### 17.2 Decisions
+
+1. **Watch deletes (Q1):** stateless. A row the policies do not admit is delivered as a delete of
+   its key, so a subscriber may see the delete of a key it never saw. The cost is one evaluation of
+   the bound `SELECT` expression per event per subscriber. `BenchmarkWatchRowPolicy` measures about
+   75 ns for one equality policy and 0.5 µs for three, with no allocation.
+2. **Stock policy for `jobs` and `history` (Q2):** a documented template only:
+   `CREATE POLICY own_jobs ON jobs FOR SELECT USING (same_user(User, current_user()))`. Nothing is
+   built in.
+3. **Clock functions (Q3):** refused (`time`, `formatTime`, `random`).
+4. **User functions (Q4):** refused. A policy may call only built-ins, less those that evaluate in
+   another scope or read an expression (`eval`, `unparse`, `countMatches`, `evalInEachContext`,
+   `textMatchAll`).
+5. **`DECRYPT` at ADMINISTRATOR (Q5):** DAEMON only, unchanged.
+6. **One connection for ACL statements (Q6):** `DBTableACL` stays. `SET ROLE` rides the query
+   connection.
+7. **Combination.** Permissive policies are OR'd and restrictive ones AND'd. A command with no
+   permissive policy admits nothing.
+   - One permissive policy is conjoined into the request's constraint as written, so its
+     equalities reach the planner.
+   - Two or more are each tested `=?= true`, because ClassAd's `error || true` is `error`. They are
+     then a filter, which `EXPLAIN` says.
+   - `UPDATE` and `DELETE` USING also require the `SELECT` policies (§5.4).
+   - WITH CHECK falls back to USING for `FOR ALL` and `FOR UPDATE`.
+8. **What a policy sees.** It is evaluated on the row as the session reads it: with sealed values
+   only under `DECRYPT`. A policy over a sealed attribute admits nothing to a session without
+   `DECRYPT`.
+9. **Binding.** `current_user()`, `session_user()`, `current_user_name()` and
+   `current_user_domain()` become literals. `current_user()` is `undefined` for an unauthenticated
+   session.
+   - `same_user(A, "lit")` becomes `((A == "lit") && (substr(A, 0, n) =?= "user@"))`: a probe, then
+     the exact user part.
+   - `same_user(A, B)` with neither side known checks both forms and compares the user parts with
+     `split`.
+   - Bound sets are cached per record revision and identity, up to 4096 per record.
+10. **Fail closed.** A stored policy that fails the expression rules when it is loaded stays in the
+    record, marked invalid. Every command it covers then admits nothing for the sessions it
+    applies to. Lint reports it, and `htcondordb_policies.Valid` is false.
+11. **Paths.**
+    - Every read opcode takes the `SELECT` expression into its constraint or filters per row.
+      `TestRowSecurityInventory` fails for a read opcode that does neither.
+    - `MatchSorted` passes the policy as the resource filter, so `LIMIT` counts admitted slots.
+    - Snapshot is refused under policies, as §5.8 says. So is `Diag`, `.stats` included, because
+      its codec and index statistics sample values; §5.8 kept `.stats`, and this is stricter.
+    - A request whose constraint is empty reads every admitted row; without policies the store
+      refuses an empty constraint.
+    - A read through a view is held to the view's policies and its base table's, evaluated on the
+      view's rows. A base policy over a column the view does not carry admits nothing.
+12. **Writes.**
+    - `Commit` judges every key against its pre-image and post-image, and one failing key fails the
+      whole commit. A key destroyed and written again in one transaction must pass both the delete
+      and the insert rules.
+    - `DeleteWhere` conjoins the `DELETE` expression, so rows it does not admit are skipped.
+    - Archive appends must pass `INSERT` WITH CHECK.
+    - Server-side `INSERT ... SELECT` builds its rows first. It judges each against the target's
+      `INSERT` rules, or `UPDATE` when the target holds its key, then writes all or none. A row
+      copy under target policies holds its rows to do this, within `CopyLimits`.
+13. **Acting.**
+    - The level is the lower of the service's and the user's. The user's is its `ALLOW_*` entries
+      from the service's host, inside the service credential's bounding set. A user without
+      `ALLOW_READ` is refused.
+    - Per table, the service and the user must both hold each privilege. `DECRYPT` needs both; a
+      DAEMON service counts as holding it.
+    - Rows are held to the user's policies with the service's own beneath them.
+    - dbrpc never serves an acting request `Privileged` or `IncludePrivate`.
+    - A revoked `IMPERSONATE` grant takes effect on the next request: every table refuses, and
+      watches end.
+    - Safe mode refuses every acting request.
+    - A transaction is used only under the identity that began it. `SET LOCAL ROLE` must come
+      before a transaction's first statement, and ends with it.
+14. **`IMPERSONATE` grants.**
+    - Each is a row `i:<grantee>` of `table_acls`, under the same finalization as table records.
+      Statements before finalization are refused with `NotFinalized`.
+    - The grantee is one `user@domain`. Entries are `user@domain` where either part may be a glob,
+      with no host part or list separator.
+    - Revoking every user keeps the row, so its revision carries on.
+    - Changes are journalled as `app.htcondordb.acl.impersonation.changed`. Acting decisions are
+      `app.htcondordb.role.set` (first use per connection and user) and
+      `app.htcondordb.role.refused`, with both identities.
+15. **Mixed versions.**
+    - `ENABLE` and `FORCE ROW LEVEL SECURITY`, and any policy change while RLS is on, are
+      read-narrowing statements for the HA gate.
+    - A table with RLS on is narrowed for the copy rules of §14.
+    - An older client sees a refused row write as `ErrTableReadOnly`; a newer one also gets
+      `ErrRowPolicy`.
+
+### 17.3 Not built yet
+
+- The `policy`-provenance categorical index (§5.7). An equality policy uses whatever index the
+  attribute already has.
+- Derivative inheritance (§5.8): continuous aggregates and schedule outputs do not copy their
+  base's policies yet.
+- Acting through Flight SQL, and adoption in htcondor-api and htcondor-iri. The Go client has
+  `WithActingUser` and `SetRole`.
+- Lint for policy attributes absent from sampled rows, for whole-table watches held by subject
+  sessions, and for derivatives readable more widely than their base.

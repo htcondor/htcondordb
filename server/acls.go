@@ -99,6 +99,8 @@ type StoredInput struct {
 	// names none that can be read.
 	Named []string
 	All   bool
+	// Impersonations are the stored IMPERSONATE grants, applied with Records.
+	Impersonations []*ImpersonationRecord
 }
 
 // storedACLs is the stored input: the records of TableACLsTable as last loaded.
@@ -108,6 +110,7 @@ type storedACLs struct {
 	records map[string]*storedRecord // folded table name -> record; finalized only
 	named   map[string]bool          // folded tables an unverified table_acls names
 	all     bool
+	imps    map[string]*storedImp // folded grantee -> IMPERSONATE grant; finalized only
 }
 
 // applied reports whether stored records apply.
@@ -123,6 +126,7 @@ type storedRecord struct {
 	rec    *ACLRecord
 	owner  *identityMatcher            // nil when the record sets no owner
 	grants map[string]*identityMatcher // principal (not PUBLIC) -> matcher
+	rls    *compiledRLS                // nil when the record stores no row-level security
 }
 
 // NewTableACLs returns the registry over owners, with the default configuration and no stored
@@ -198,6 +202,7 @@ func (a *TableACLs) SetStored(in StoredInput) error {
 			s.records[foldTable(r.Table)] = sr
 		}
 	}
+	s.imps, bad = compileImpersonations(in.Impersonations, bad)
 	a.stored.Store(s)
 	if len(bad) > 0 {
 		return fmt.Errorf("stored ACL records not applied: %s", strings.Join(bad, "; "))
@@ -239,6 +244,7 @@ func compileRecord(r *ACLRecord) (*storedRecord, error) {
 		}
 		sr.grants[p] = m
 	}
+	sr.rls = compileRLS(r)
 	if len(dropped) > 0 {
 		slices.Sort(dropped)
 		return sr, fmt.Errorf("table %q: not one identity, ignored: %s", r.Table, strings.Join(dropped, ", "))
@@ -526,7 +532,7 @@ func (a *TableACLs) access(level Level, peer Peer, table string, match matchFunc
 		Decrypt: privs&PrivDecrypt != 0,
 		Version: aclVersion(ownerSource, os.inproc[k], owner, sr, reserved, cfg.Enforce),
 	}
-	if level == LevelDaemon {
+	if level == LevelDaemon && !peer.IsActing() {
 		// What DAEMON reads never changes: every row, private attributes included. Its watches --
 		// a follower's replication among them -- must not end because a statement changed what
 		// other sessions may read.
@@ -536,6 +542,7 @@ func (a *TableACLs) access(level Level, peer Peer, table string, match matchFunc
 		// Read directly only at DAEMON; every other session reads the catalog tables.
 		out.Select, out.Decrypt = false, false
 	}
+	out.Rows = a.rowsFor(level, peer, sr, ownerM, match)
 	switch {
 	case reserved:
 		// a new table may not take a reserved name
@@ -635,6 +642,9 @@ func (a *TableACLs) ReadNarrowed() bool {
 		return false
 	}
 	for _, sr := range s.records {
+		if sr.rec.RLSEnabled {
+			return true
+		}
 		if sr.rec.Grants == nil {
 			continue
 		}
@@ -663,6 +673,9 @@ func (a *TableACLs) TableNarrowed(table string) bool {
 		return true
 	}
 	sr := s.records[k]
+	if s.mode == StoredFinalized && sr != nil && sr.rec.RLSEnabled {
+		return true
+	}
 	if s.mode != StoredFinalized || sr == nil || sr.rec.Grants == nil {
 		return false
 	}

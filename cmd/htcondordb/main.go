@@ -682,6 +682,7 @@ func run() error {
 		now: time.Now}
 	aclCtl.narrowGate = ha.aclNarrowGate(aclMembersReg)
 	registerACLControl(srv, aclCtl)
+	svc.SetRoleHook(roleAuditor(d.Audit(), d.Slog().Info))
 
 	// Last: the managers refused above because another one still held a table it has now let go.
 	d.OnReconfig(func(newCfg *config.Config) {

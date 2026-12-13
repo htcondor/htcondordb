@@ -121,6 +121,14 @@ type ACLRecord struct {
 	ChangedBy       string
 	ChangedByActing string
 	ChangedAt       time.Time
+
+	// Row-level security (rls.go): whether it is enabled and forced on the table's owner, who
+	// last changed either, and the table's policies.
+	RLSEnabled bool
+	RLSForced  bool
+	RLSBy      string
+	RLSAt      time.Time
+	Policies   []Policy
 }
 
 // Clone returns a deep copy.
@@ -130,6 +138,10 @@ func (r *ACLRecord) Clone() *ACLRecord {
 	}
 	c := *r
 	c.Owner = slices.Clone(r.Owner)
+	c.Policies = nil
+	for _, p := range r.Policies {
+		c.Policies = append(c.Policies, p.Clone())
+	}
 	if r.Grants != nil {
 		c.Grants = make(map[string]Grant, len(r.Grants))
 		for k, v := range r.Grants {
@@ -141,7 +153,7 @@ func (r *ACLRecord) Clone() *ACLRecord {
 
 // empty reports whether the record says nothing: no owner and no stored privileges.
 func (r *ACLRecord) empty() bool {
-	return r == nil || (len(r.Owner) == 0 && r.Grants == nil)
+	return r == nil || (len(r.Owner) == 0 && r.Grants == nil && !r.hasRLS())
 }
 
 // Principals returns the record's principals, PUBLIC first, then sorted.
@@ -227,6 +239,7 @@ func (r *ACLRecord) Ad() *classad.ClassAd {
 	ad.InsertAttrString(attrChangedBy, r.ChangedBy)
 	ad.InsertAttrString(attrChangedByActing, r.ChangedByActing)
 	ad.InsertAttr(attrChangedAt, r.ChangedAt.Unix())
+	r.rlsAd(ad)
 	return ad
 }
 
@@ -286,6 +299,9 @@ func ParseACLRecord(ad *classad.ClassAd) (*ACLRecord, error) {
 	r.ChangedBy, _ = ad.EvaluateAttrString(attrChangedBy)
 	r.ChangedByActing, _ = ad.EvaluateAttrString(attrChangedByActing)
 	r.ChangedAt = unixAttr(ad, attrChangedAt)
+	if err := r.parseRLS(ad); err != nil {
+		return nil, fmt.Errorf("table %q: %w", r.Table, err)
+	}
 	return r, nil
 }
 

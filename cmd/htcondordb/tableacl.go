@@ -214,13 +214,15 @@ type aclContents struct {
 	exists bool
 	meta   *classad.ClassAd
 	recs   []*server.ACLRecord
+	// imps are the IMPERSONATE grants (rows keyed i:<grantee>).
+	imps []*server.ImpersonationRecord
 	// named are the tables the records name; unreadable is set when a row is not a record of
 	// the table its key names.
 	named      []string
 	unreadable bool
 }
 
-func (c aclContents) empty() bool { return len(c.recs) == 0 && !c.unreadable }
+func (c aclContents) empty() bool { return len(c.recs) == 0 && len(c.imps) == 0 && !c.unreadable }
 
 func (s *aclStore) contents() aclContents {
 	d, ok := s.cat.Table(server.TableACLsTable)
@@ -235,6 +237,15 @@ func (s *aclStore) contents() aclContents {
 		}
 		if k == server.ACLMetaKey {
 			c.meta = ad
+			continue
+		}
+		if server.IsImpersonationKey(k) {
+			ir, err := server.ParseImpersonationRecord(ad)
+			if err != nil || server.ImpersonationKey(ir.Grantee) != k {
+				c.unreadable = true
+				continue
+			}
+			c.imps = append(c.imps, ir)
 			continue
 		}
 		r, err := server.ParseACLRecord(ad)
@@ -268,7 +279,7 @@ func (s *aclStore) read() server.StoredInput {
 		if c.unreadable {
 			s.log.Error("table ACLs: " + server.TableACLsTable + " holds a row that is not a record of the table its key names; it is ignored")
 		}
-		return server.StoredInput{Mode: server.StoredFinalized, Records: c.recs}
+		return server.StoredInput{Mode: server.StoredFinalized, Records: c.recs, Impersonations: c.imps}
 	}
 	if s.loading.Load() {
 		return server.StoredInput{Mode: server.StoredUnverified, All: true, Problem: "a raft snapshot is being restored"}
@@ -659,7 +670,10 @@ func (ac *aclController) handle(req *classad.ClassAd, peer server.Peer, level se
 		resp.InsertAttrBool("Ok", true)
 		resp.InsertAttrString("Note", note)
 		return resp
-	case server.ACLGrant, server.ACLRevoke, server.ACLOwner:
+	case server.ACLGrant, server.ACLRevoke, server.ACLOwner,
+		server.ACLRLS, server.ACLCreatePolicy, server.ACLAlterPolicy, server.ACLDropPolicy:
+	case server.ACLGrantImpersonate, server.ACLRevokeImpersonate:
+		return ac.handleImpersonation(req, peer, level, localRoot)
 	default:
 		return failCode(resp, server.CodeBadRequest, fmt.Sprintf("unknown ACL action %q", action))
 	}
@@ -855,6 +869,9 @@ func statementFromAd(req *classad.ClassAd) (server.ACLStatement, error) {
 		return st, err
 	}
 	if st.Principals, err = adStrings(req, "Principals"); err != nil {
+		return st, err
+	}
+	if err := rlsFromAd(req, &st); err != nil {
 		return st, err
 	}
 	names, err := adStrings(req, "Privileges")

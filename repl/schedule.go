@@ -232,6 +232,10 @@ func StatementKindName(st *Statement) string {
 		return "REVOKE"
 	case StmtAlterOwner:
 		return "ALTER TABLE ... OWNER TO"
+	case StmtRowSecurity:
+		return "a row-level security statement"
+	case StmtSetRole:
+		return "SET ROLE"
 	}
 	return "an unknown statement"
 }

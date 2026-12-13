@@ -229,6 +229,10 @@ type Executor struct {
 	// txTable is the table it bound to. txBuf accumulates ops in consistent mode, where
 	// there is no server-side transaction to hold open. See stage.
 	txActive bool
+	// role is the user SET ROLE made the connection act for ("" for none); localRole says it
+	// was SET LOCAL ROLE, reset when the transaction ends (rls.go).
+	role      string
+	localRole bool
 	tx       *dbrpc.Tx
 	txTable  string
 	txBuf    []WriteOp
@@ -493,6 +497,7 @@ func (e *Executor) InTransaction() bool { return e.txActive }
 
 // resetTxn clears transaction state, leaving the executor in autocommit mode.
 func (e *Executor) resetTxn() {
+	e.endLocalRole(e.opCtx())
 	e.txActive = false
 	e.tx = nil
 	e.txTable = ""
@@ -635,8 +640,10 @@ func (e *Executor) Exec(st *Statement) (*Result, error) {
 		return e.execExplain(st)
 	case StmtCreateSchedule, StmtDropSchedule, StmtAdoptSchedules:
 		return e.execSchedule(st)
-	case StmtGrant, StmtRevoke, StmtAlterOwner:
+	case StmtGrant, StmtRevoke, StmtAlterOwner, StmtRowSecurity:
 		return e.execACL(st)
+	case StmtSetRole:
+		return e.execRole(st)
 	default:
 		return nil, fmt.Errorf("unknown statement kind")
 	}

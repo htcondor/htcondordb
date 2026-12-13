@@ -1,0 +1,292 @@
+package server
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/PelicanPlatform/classad/dbrpc"
+)
+
+// How a table's row-level security reaches a connection: the stored policies compiled once per
+// record (compileRLS), and bound per acting identity (rowsFor) into the dbrpc RowSecurity the
+// connection's TableAccess carries.
+
+// compiledRLS is a record's row-level security, checked and ready to bind.
+type compiledRLS struct {
+	enabled, forced bool
+	policies        []compiledPolicy
+
+	mu    sync.Mutex
+	bound map[string]*dbrpc.RowSecurity // bindKey -> bound policies
+}
+
+// maxBoundIdentities bounds the bound sets a record keeps; past it they are rebuilt on demand.
+const maxBoundIdentities = 4096
+
+type compiledPolicy struct {
+	p      Policy
+	cmds   dbrpc.RowCommand
+	using  string // canonical, or "" for none
+	check  string
+	public bool
+	roles  []*identityMatcher
+	// invalid says why the policy cannot be applied: it failed the expression rules when it was
+	// loaded (a function this build does not have, say). Its commands then admit no row for a
+	// connection it applies to.
+	invalid string
+}
+
+// policyCommands maps a policy's command to dbrpc's.
+func policyCommands(cmd string) (dbrpc.RowCommand, bool) {
+	switch strings.ToUpper(cmd) {
+	case PolicyAll, "":
+		return dbrpc.RowAll, true
+	case PolicySelect:
+		return dbrpc.RowSelect, true
+	case PolicyInsert:
+		return dbrpc.RowInsert, true
+	case PolicyUpdate:
+		return dbrpc.RowUpdate, true
+	case PolicyDelete:
+		return dbrpc.RowDelete, true
+	}
+	return 0, false
+}
+
+// compileRLS checks a record's policies, as when a stored policy is loaded. A policy that fails
+// -- its expressions, or a role that is not PUBLIC or one identity -- is kept, marked invalid, so
+// it fails closed where it applies; the record is still applied.
+func compileRLS(r *ACLRecord) *compiledRLS {
+	if !r.hasRLS() {
+		return nil
+	}
+	c := &compiledRLS{enabled: r.RLSEnabled, forced: r.RLSForced}
+	for _, p := range r.Policies {
+		cp := compiledPolicy{p: p}
+		cmds, ok := policyCommands(p.Command)
+		cp.cmds = cmds
+		if !ok {
+			cp.invalid = fmt.Sprintf("unknown command %q", p.Command)
+			cp.cmds = dbrpc.RowAll
+		}
+		for _, side := range []struct {
+			text string
+			out  *string
+		}{{p.Using, &cp.using}, {p.WithCheck, &cp.check}} {
+			if side.text == "" || cp.invalid != "" {
+				continue
+			}
+			canon, err := CheckPolicyExpr(side.text)
+			if err != nil {
+				cp.invalid = err.Error()
+				continue
+			}
+			*side.out = canon
+		}
+		if p.Kind != PolicyPermissive && p.Kind != PolicyRestrictive && cp.invalid == "" {
+			cp.invalid = fmt.Sprintf("unknown kind %q", p.Kind)
+		}
+		for _, role := range p.Roles {
+			if role == PrincipalPublic {
+				cp.public = true
+				continue
+			}
+			m, err := newIdentityMatcher([]string{role})
+			if err != nil || !singleIdentity(role) {
+				// It matches nobody, and the policy admits nothing for anyone: a restrictive one
+				// may have been meant for everyone it could have named.
+				if cp.invalid == "" {
+					cp.invalid = fmt.Sprintf("role %q is not one identity", role)
+				}
+				cp.public = true
+				continue
+			}
+			cp.roles = append(cp.roles, m)
+		}
+		if len(p.Roles) == 0 {
+			cp.public = true
+		}
+		c.policies = append(c.policies, cp)
+	}
+	return c
+}
+
+// invalidPolicies lists the policies of the record that cannot be applied, and why.
+func (c *compiledRLS) invalidPolicies() map[string]string {
+	if c == nil {
+		return nil
+	}
+	out := map[string]string{}
+	for _, cp := range c.policies {
+		if cp.invalid != "" {
+			out[cp.p.Name] = cp.invalid
+		}
+	}
+	return out
+}
+
+// IsActing reports whether the connection runs as a user other than the one it authenticated
+// as (SET ROLE, or a request acting for a user).
+func (p Peer) IsActing() bool { return p.Acting != p.Session }
+
+// rowsFor is the row-level security peer is held to on the table sr records: nil when the table
+// has none enabled, for a DAEMON session not acting for anyone, and for the table's owner unless
+// FORCE (§5.5). The owner check reads the acting identity: a service acting for a user is not the
+// owner for that request.
+func (a *TableACLs) rowsFor(level Level, peer Peer, sr *storedRecord, ownerM *identityMatcher, match matchFunc) *dbrpc.RowSecurity {
+	if sr == nil || sr.rls == nil || !sr.rls.enabled {
+		return nil
+	}
+	acting := peer.IsActing()
+	if level == LevelDaemon && !acting {
+		return nil
+	}
+	owner := ownerM != nil && match(ownerM)
+	if owner && !sr.rls.forced {
+		return nil
+	}
+	c := sr.rls
+	var applies []int
+	for i := range c.policies {
+		cp := &c.policies[i]
+		ok := cp.public
+		for _, m := range cp.roles {
+			ok = ok || match(m)
+		}
+		if ok {
+			applies = append(applies, i)
+		}
+	}
+	key := fmt.Sprintf("%s\x00%v\x00%s\x00%v\x00%v\x00%v", peer.Acting.User, peer.Acting.Authenticated,
+		peer.Session.User, peer.Session.Authenticated, owner, applies)
+	c.mu.Lock()
+	if rs := c.bound[key]; rs != nil {
+		c.mu.Unlock()
+		return rs
+	}
+	c.mu.Unlock()
+
+	id := BindIdentity{Acting: peer.Acting, Session: peer.Session}
+	rs := &dbrpc.RowSecurity{Note: rlsNote(peer, owner, c.forced)}
+	for _, i := range applies {
+		cp := &c.policies[i]
+		rp := dbrpc.RowPolicy{Name: cp.p.Name, Restrictive: cp.p.Restrictive(), Commands: cp.cmds, Invalid: cp.invalid}
+		if rp.Invalid == "" {
+			var err error
+			if cp.using != "" {
+				if rp.Using, err = BindPolicyExpr(cp.using, id); err != nil {
+					rp.Invalid = err.Error()
+				}
+			}
+			if cp.check != "" && rp.Invalid == "" {
+				if rp.Check, err = BindPolicyExpr(cp.check, id); err != nil {
+					rp.Invalid = err.Error()
+				}
+			}
+		}
+		rs.Policies = append(rs.Policies, rp)
+	}
+	c.mu.Lock()
+	if c.bound == nil || len(c.bound) >= maxBoundIdentities {
+		c.bound = map[string]*dbrpc.RowSecurity{}
+	}
+	c.bound[key] = rs
+	c.mu.Unlock()
+	return rs
+}
+
+func rlsNote(peer Peer, owner, forced bool) string {
+	who := "unauthenticated"
+	if peer.Acting.named() {
+		who = exactIdentity(peer.Acting.User)
+	}
+	var why []string
+	if owner {
+		why = append(why, "owner, FORCE ROW LEVEL SECURITY")
+	} else {
+		why = append(why, "not owner")
+	}
+	why = append(why, "RLS enabled")
+	note := "acting as " + who
+	if peer.IsActing() && peer.Session.named() {
+		note += " for session " + exactIdentity(peer.Session.User)
+	}
+	return note + " (" + strings.Join(why, ", ") + ")"
+}
+
+// --- impersonation grants ---
+
+type storedImp struct {
+	rec   *ImpersonationRecord
+	users *identityMatcher
+}
+
+func compileImpersonations(in []*ImpersonationRecord, bad []string) (map[string]*storedImp, []string) {
+	out := map[string]*storedImp{}
+	for _, r := range in {
+		if len(r.Users) == 0 {
+			// Every user revoked: the row stays, so its revision carries on, and names nobody.
+			out[strings.ToLower(r.Grantee)] = &storedImp{rec: r}
+			continue
+		}
+		m, err := newIdentityMatcher(r.Users)
+		if err != nil {
+			bad = append(bad, fmt.Sprintf("impersonation grant to %q: %v", r.Grantee, err))
+			continue
+		}
+		out[strings.ToLower(r.Grantee)] = &storedImp{rec: r, users: m}
+	}
+	return out, bad
+}
+
+// Impersonation returns the stored IMPERSONATE grant to grantee, or nil.
+func (a *TableACLs) Impersonation(grantee string) *ImpersonationRecord {
+	if si := a.stored.Load().imps[strings.ToLower(grantee)]; si != nil {
+		return si.rec.Clone()
+	}
+	return nil
+}
+
+// Impersonations returns every stored IMPERSONATE grant.
+func (a *TableACLs) Impersonations() []*ImpersonationRecord {
+	s := a.stored.Load()
+	out := make([]*ImpersonationRecord, 0, len(s.imps))
+	for _, k := range sortedPrincipals(s.imps) {
+		out = append(out, s.imps[k].rec.Clone())
+	}
+	return out
+}
+
+// MayImpersonate decides whether a connection authenticated as session may act as user: table
+// ACLs enforced and finalized, user one exact identity, and an IMPERSONATE grant to session's
+// exact identity whose entries name user. The error says why not.
+func (a *TableACLs) MayImpersonate(session Identity, user string) error {
+	if !a.Enforced() {
+		return fmt.Errorf("table ACLs are not enforced (HTCONDORDB_ACL_ENFORCE = false), so no connection acts for a user")
+	}
+	s := a.stored.Load()
+	if s.mode != StoredFinalized {
+		return fmt.Errorf("table ACLs are not finalized on this node (%s)", s.mode)
+	}
+	if !session.named() {
+		return fmt.Errorf("an unauthenticated session cannot act for a user")
+	}
+	if !singleIdentity(user) {
+		return fmt.Errorf("%q is not one identity; an acting user is written user@domain", user)
+	}
+	si := s.imps[strings.ToLower(exactIdentity(session.User))]
+	if si == nil || si.users == nil || !si.users.admitsIdentity(Identity{User: user, Authenticated: true}, "") {
+		return fmt.Errorf("%s holds no IMPERSONATE grant naming %s", exactIdentity(session.User), user)
+	}
+	return nil
+}
+
+// impersonationVersion changes whenever session's IMPERSONATE grant does.
+func (a *TableACLs) impersonationVersion(session Identity) uint64 {
+	si := a.stored.Load().imps[strings.ToLower(exactIdentity(session.User))]
+	if si == nil {
+		return 0x51
+	}
+	return uint64(si.rec.Revision)<<8 | 0x52
+}

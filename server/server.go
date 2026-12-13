@@ -265,6 +265,9 @@ type Config struct {
 // Service is the htcondordb database service. It serves a catalog of named
 // tables; the default table always exists.
 type Service struct {
+	// roleHook is told of every acting decision (SetRoleHook).
+	roleHook roleHookPtr
+
 	cat          *db.Catalog
 	rpc          *dbrpc.Server
 	defaultTable string
@@ -589,6 +592,8 @@ func (s *Service) serveConn(ctx context.Context, c *cedarserver.Conn, replica bo
 	if hook := s.queryLogHook(peerUser(c), peer.Acting.User, c.RemoteAddr); hook != nil {
 		opts.QueryLog = hook
 	}
+	// SET ROLE and requests acting for a user (impersonate.go).
+	opts.Act = s.actFor(c, level, peer)
 
 	// Logged at Info so an operator can see, per connection, the identity that
 	// authenticated and the access level it was granted -- the answer to "why am
