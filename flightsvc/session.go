@@ -171,13 +171,42 @@ func (s *Sessions) For(ctx context.Context) (*dbrpc.Client, func(), error) {
 	return client, release, err
 }
 
-// ForScoped is For plus whether this RPC's session sees private attributes.
-//
-// That bit is not derivable from the client: it is a property of the ServeOptions the SERVER
-// side of the loopback was given, which the client never learns. It is reported here because
-// it is the one thing that makes two identities derive different schemas from the same table,
-// so anything caching a derivation has to key on it.
-func (s *Sessions) ForScoped(ctx context.Context) (*dbrpc.Client, *dbrpc.LocalSession, bool, func(), error) {
+// Scope is what one RPC's session may read: which tables, and whether private attributes are
+// served on each. It is not derivable from the client: it is a property of the ServeOptions the
+// SERVER side of the loopback was given, which the client never learns. Anything that caches what
+// was derived from a table's rows keys on it (Scope.key).
+type Scope struct {
+	// includePrivate is the session's ServeOptions.IncludePrivate.
+	includePrivate bool
+	// access is the session's ServeOptions.TableAccess; nil when reads are decided by level alone.
+	access func(string) dbrpc.TableAccess
+	// who names the identity and host the session was authorized as.
+	who string
+}
+
+// private reports whether the session may be served table's private attributes. It errs toward
+// yes (a view's base may still withhold them), which is the direction that keeps a derivation
+// out of what is shared with, or remembered for, sessions that are not.
+func (sc Scope) private(table string) bool {
+	return sc.includePrivate || (sc.access != nil && sc.access(table).Decrypt)
+}
+
+// perTable reports whether reads are decided per table, so a table's schema must be checked as
+// readable before it is served from a cache.
+func (sc Scope) perTable() bool { return sc.access != nil }
+
+// key is the schema cache key for table. Under per-table decisions an entry is shared only by
+// sessions of one identity: what one may read and decrypt says nothing about another.
+func (sc Scope) key(table string) schemaKey {
+	k := schemaKey{table: table, private: sc.private(table)}
+	if sc.perTable() {
+		k.who = sc.who
+	}
+	return k
+}
+
+// ForScoped is For plus this RPC's session's Scope.
+func (s *Sessions) ForScoped(ctx context.Context) (*dbrpc.Client, *dbrpc.LocalSession, Scope, func(), error) {
 	return s.forScoped(ctx)
 }
 
@@ -199,18 +228,18 @@ func (s *Sessions) forWithIdentity(ctx context.Context) (*dbrpc.Client, string, 
 }
 
 // forScoped is openSession without the identity.
-func (s *Sessions) forScoped(ctx context.Context) (*dbrpc.Client, *dbrpc.LocalSession, bool, func(), error) {
-	client, local, _, private, release, err := s.openSession(ctx)
-	return client, local, private, release, err
+func (s *Sessions) forScoped(ctx context.Context) (*dbrpc.Client, *dbrpc.LocalSession, Scope, func(), error) {
+	client, local, _, scope, release, err := s.openSession(ctx)
+	return client, local, scope, release, err
 }
 
 // openSession authenticates, authorizes, and opens one loopback session, reporting the identity it
-// authenticated as and whether the session was served with private attributes included.
-func (s *Sessions) openSession(ctx context.Context) (*dbrpc.Client, *dbrpc.LocalSession, string, bool, func(), error) {
+// authenticated as and the session's Scope.
+func (s *Sessions) openSession(ctx context.Context) (*dbrpc.Client, *dbrpc.LocalSession, string, Scope, func(), error) {
 	md, _ := metadata.FromIncomingContext(ctx)
 	user, limits, err := authenticateScoped(ctx, s.authn, md)
 	if err != nil {
-		return nil, nil, "", false, nil, status.Errorf(codes.Unauthenticated, "%s: %v", s.authn.Name(), err)
+		return nil, nil, "", Scope{}, nil, status.Errorf(codes.Unauthenticated, "%s: %v", s.authn.Name(), err)
 	}
 	// An empty user is the anonymous peer, not a failure: the policy below decides whether
 	// it may read, exactly as it does for an anonymous CEDAR peer.
@@ -219,11 +248,11 @@ func (s *Sessions) openSession(ctx context.Context) (*dbrpc.Client, *dbrpc.Local
 	// level is outside the session's bounding set before it consults ALLOW_READ. A SciToken is
 	// always bounded, so one that names no condor level is refused here as it is over CEDAR.
 	if !cedarsec.AuthorizationLimitsPermit(limits, []string{"READ"}) {
-		return nil, nil, "", false, nil, status.Errorf(codes.PermissionDenied,
+		return nil, nil, "", Scope{}, nil, status.Errorf(codes.PermissionDenied,
 			"the credential's authorization limits %v do not include READ", limits)
 	}
 	if !s.authz("READ", addr, user) {
-		return nil, nil, "", false, nil, status.Errorf(codes.PermissionDenied, "%s is not authorized to read",
+		return nil, nil, "", Scope{}, nil, status.Errorf(codes.PermissionDenied, "%s is not authorized to read",
 			describeUser(user))
 	}
 
@@ -252,7 +281,7 @@ func (s *Sessions) openSession(ctx context.Context) (*dbrpc.Client, *dbrpc.Local
 		// leaves that one reading as unknown, which is the safe reading and is what a
 		// networked client would also get. Worth saying out loud, because silence here
 		// is indistinguishable from everything being wired.
-		return nil, nil, "", false, nil, fmt.Errorf(
+		return nil, nil, "", Scope{}, nil, fmt.Errorf(
 			"dbrpc advertises no %v, which a client asks for; the loopback would read them as unknown",
 			missing)
 	}
@@ -270,7 +299,8 @@ func (s *Sessions) openSession(ctx context.Context) (*dbrpc.Client, *dbrpc.Local
 	s.open[sess] = struct{}{}
 	s.mu.Unlock()
 
-	return client, local, user, opts.IncludePrivate, func() {
+	scope := Scope{includePrivate: opts.IncludePrivate, access: opts.TableAccess, who: user + "\x00" + addr}
+	return client, local, user, scope, func() {
 		s.mu.Lock()
 		delete(s.open, sess)
 		s.mu.Unlock()

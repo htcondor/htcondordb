@@ -212,6 +212,10 @@ HTCONDORDB_FLIGHT_SCHEMA_TTL = 0
 Read the schema that arrives with the stream, which is what every Arrow reader does, rather than
 caching the one `execute_schema` reported.
 
+A cached schema is served only to a caller that may read the table (table privileges), and an
+entry derived by a caller holding `DECRYPT` is shared with no caller without it. Column types the
+endpoint remembers across restarts never include a private attribute.
+
 ## Arrow without a server
 
 For a one-off extract there is no need for the endpoint at all — the CLI writes an Arrow IPC

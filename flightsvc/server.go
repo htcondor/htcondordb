@@ -64,15 +64,15 @@ const defaultSchemaName = "htcondordb"
 type Server struct {
 	flightsql.BaseServer
 
-	// dbFor returns a client for this RPC, whether that client's session sees private
-	// attributes, and a release to call when the RPC's work -- including any stream it
-	// started -- is finished.
+	// dbFor returns a client for this RPC, the Scope of that client's session, and a release
+	// to call when the RPC's work -- including any stream it started -- is finished.
 	//
-	// The privilege bit comes back with the client because it is decided by the same act
-	// of authorizing it, and because it is the only identity-dependent input to a schema
-	// derivation: an unprivileged type report has the private attributes filtered out, so
-	// a derived schema may not be shared across that line (see schemaCache).
-	dbFor func(context.Context) (*dbrpc.Client, *dbrpc.LocalSession, bool, func(), error)
+	// The scope comes back with the client because it is decided by the same act of
+	// authorizing it, and because it is the only identity-dependent input to a schema
+	// derivation: an unprivileged type report has the private attributes filtered out, and a
+	// session may not read every table, so a derived schema may not be shared across either
+	// line (see schemaCache).
+	dbFor func(context.Context) (*dbrpc.Client, *dbrpc.LocalSession, Scope, func(), error)
 	alloc memory.Allocator
 	// derive carries the type declarations -- epoch attributes, and the overrides for
 	// attributes whose type inference cannot decide (see arrowtype.Override).
@@ -188,9 +188,9 @@ func NewServer(db *dbrpc.Client, derive arrowtype.Options, alloc memory.Allocato
 		// the caller chose it when it built the client -- so the scope is reported as
 		// unprivileged, which is the conservative key: it never shares an entry with a
 		// privileged derivation, and with a single client there is nobody to share with.
-		dbFor: func(context.Context) (*dbrpc.Client, *dbrpc.LocalSession, bool, func(), error) {
+		dbFor: func(context.Context) (*dbrpc.Client, *dbrpc.LocalSession, Scope, func(), error) {
 			// A fixed client has no session of its own to read in process through.
-			return db, nil, false, func() {}, nil
+			return db, nil, Scope{}, func() {}, nil
 		},
 		alloc: alloc, derive: derive, prep: newPrepared(),
 	}
@@ -333,7 +333,7 @@ func (s *Server) GetFlightInfoTables(_ context.Context, cmd flightsql.GetTables,
 // honouring rather than refusing: a catalog browser that cannot see column types is not much
 // of a catalog browser.
 func (s *Server) DoGetTables(ctx context.Context, cmd flightsql.GetTables) (*arrow.Schema, <-chan flight.StreamChunk, error) {
-	db, _, private, release, err := s.dbFor(ctx)
+	db, _, scope, release, err := s.dbFor(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -358,7 +358,7 @@ func (s *Server) DoGetTables(ctx context.Context, cmd flightsql.GetTables) (*arr
 		if !cmd.GetIncludeSchema() {
 			continue
 		}
-		sch, _, derr := s.tableSchemaWith(ctx, db, name, private)
+		sch, _, derr := s.tableSchemaWith(ctx, db, name, scope)
 		if derr != nil {
 			// A table whose schema cannot be derived is still a table; reporting it
 			// with no schema is more useful than failing the whole listing, which
