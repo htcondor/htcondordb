@@ -669,8 +669,9 @@ func (s *Service) ServeOptionsFor(level Level, peer Peer) dbrpc.ServeOptions {
 type ConnHooks struct {
 	// Access wraps the connection's TableAccess.
 	Access func(func(string) dbrpc.TableAccess) func(string) dbrpc.TableAccess
-	// OnRead is the connection's dbrpc ServeOptions.OnRead: the tables each request reads.
-	OnRead func(op string, tables []string)
+	// OnRead is the connection's dbrpc ServeOptions.OnRead: the tables each request reads, and
+	// the one of them, if any, it may not read.
+	OnRead func(op string, tables []string) (refused string)
 	// Close is called once the connection has closed.
 	Close func()
 }

@@ -141,10 +141,11 @@ func (m *aclMembers) sessionHook(peer server.Peer, level server.Level) server.Co
 				return acc
 			}
 		},
-		OnRead: func(op string, tables []string) {
+		OnRead: func(op string, tables []string) string {
 			if replicationRead(op, tables) {
 				m.register(rc)
 			}
+			return ""
 		},
 		Close: func() { m.unregister(rc) },
 	}
