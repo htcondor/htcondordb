@@ -28,8 +28,8 @@ require (
 	github.com/hashicorp/go-hclog v1.6.3
 	github.com/hashicorp/raft v1.8.0
 	github.com/hashicorp/raft-boltdb/v2 v2.4.2
-	github.com/htcondor/cedar v0.7.24
-	github.com/htcondor/golang-htcondor v0.31.0
+	github.com/htcondor/cedar v0.7.25
+	github.com/htcondor/golang-htcondor v0.32.0
 	github.com/klauspost/compress v1.20.5
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
@@ -38,8 +38,8 @@ require (
 	go.opentelemetry.io/otel/sdk v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
 	go.opentelemetry.io/proto/otlp v1.11.1
-	golang.org/x/sys v0.50.0
-	google.golang.org/grpc v1.85.0
+	golang.org/x/sys v0.51.0
+	google.golang.org/grpc v1.85.1
 	google.golang.org/protobuf v1.36.12
 )
 

@@ -604,7 +604,10 @@ func (s *Scheduler) startLocked(e *entry, now time.Time) {
 		defer s.wg.Done()
 		defer cancel()
 		rows, err := s.cfg.Run(ctx, def, st)
-		s.finish(e, target, now, rows, err, ctx.Err() != nil)
+		// s.ctx is read as well as ctx: cancelling s.ctx closes its Done before it cancels
+		// runCtx, so a runner that returned on the shutdown context can get here while ctx
+		// still reports no error.
+		s.finish(e, target, now, rows, err, ctx.Err() != nil || s.ctx.Err() != nil)
 	}()
 }
 

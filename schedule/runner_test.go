@@ -170,6 +170,64 @@ func TestCloseDoesNotWaitOutAMutableReduce(t *testing.T) {
 	}
 }
 
+// A run whose runner returns the moment the shutdown context is done -- as LoopbackRunner does
+// for a reduce over a mutable table -- is resumed, not failed, however soon after that the
+// scheduler records it. Cancelling the shutdown context closes its Done before it cancels its
+// children, a run's own context among them; each runner hangs many more children on it, so
+// the runs finish while Close is still cancelling.
+func TestCloseResumesRunsThatReturnOnShutdown(t *testing.T) {
+	const n, children = 4, 5000
+	f := newFixture(t)
+	for i := range n {
+		tgt, err := f.cat.CreateTable(fmt.Sprintf("daily%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tgt.SetPrimaryKey([]string{"Day", "Owner"}); err != nil {
+			t.Fatal(err)
+		}
+		f.mustCreate(fmt.Sprintf("s%d", i), "1h", fmt.Sprintf(
+			`INSERT INTO daily%d SELECT Day, Owner, COUNT(*) AS Jobs FROM jobs GROUP BY Day, Owner`, i))
+	}
+	var (
+		started sync.WaitGroup
+		mu      sync.Mutex
+		cancels []context.CancelFunc
+	)
+	started.Add(n)
+	f.sched.cfg.Run = func(ctx context.Context, _ Definition, _ *repl.Statement) (int, error) {
+		sd := ShutdownContext(ctx)
+		mine := make([]context.CancelFunc, 0, children)
+		for range children {
+			_, cancel := context.WithCancel(sd)
+			mine = append(mine, cancel)
+		}
+		// Released after Close: a cancel here would wait for the parent's lock, which its
+		// cancellation holds until every child is cancelled.
+		mu.Lock()
+		cancels = append(cancels, mine...)
+		mu.Unlock()
+		started.Done()
+		<-sd.Done()
+		return 0, sd.Err()
+	}
+	f.sched.Tick(t0)
+	started.Wait()
+	f.sched.Close()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	tbl, _ := f.cat.Table(repl.ScheduleTable)
+	for i := range n {
+		row, _ := tbl.LookupClassAd(Key(fmt.Sprintf("s%d", i)))
+		resume, _ := row.EvaluateAttrBool(AttrResume)
+		fails, _ := row.EvaluateAttrInt(AttrFailures)
+		if !resume || fails != 0 {
+			t.Errorf("s%d after Close: ResumeAtStart=%v Failures=%d; want a resume, no failure", i, resume, fails)
+		}
+	}
+}
+
 // A mutable table whose name differs from an archive's only in case is a mutable table: Close
 // does not wait out a run over it.
 func TestCloseDoesNotWaitOutAReduceOverACaseVariantOfAnArchive(t *testing.T) {
