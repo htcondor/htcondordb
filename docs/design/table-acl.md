@@ -190,7 +190,7 @@ root makes the transfer, and otherwise ends with the old owner's ownership.
 
 An owner must also be at WRITE. With `HTCONDORDB_TABLE_<NAME>_ACL_LOCKED = true` only
 ADMINISTRATOR and DAEMON may change T's ACL. A DAEMON-level session, and a session authenticated
-by FS on the htcondordb host as root or the daemon's own user, may always run every ACL statement
+by FS on the htcondordb host as root (uid 0, not the daemon's own account), may always run every ACL statement
 on every table, locked or not. No `WITH GRANT OPTION`: only owners and operators grant.
 
 A refused statement changes nothing. Errors carry a stable code (`NotOwner`, `ConfigControlled`,

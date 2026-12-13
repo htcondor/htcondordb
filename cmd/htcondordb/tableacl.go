@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"os/user"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -551,9 +550,6 @@ type aclController struct {
 	// support. Nil admits.
 	narrowGate func() error
 	now        func() time.Time
-	// daemonUser is the local account the daemon runs as; an FS session as it, or as root, is
-	// local root.
-	daemonUser string
 }
 
 // handle answers one request from peer at level. localRoot is an FS session on this host as root
@@ -841,16 +837,18 @@ func (ac *aclController) recordRefused(st server.ACLStatement, caller server.ACL
 		"code", ae.Code, "err", ae.Msg, "session_user", caller.Peer.Session.User, "level", caller.Level.String())
 }
 
-// isLocalRoot reports whether c is an FS session on this host as root or the daemon's own user.
-func isLocalRoot(c *cedarserver.Conn, daemonUser string) bool {
+// isLocalRoot reports whether c is an FS session from this host as root: the break-glass identity
+// that may run every ACL statement. The daemon's own account is not enough.
+func isLocalRoot(c *cedarserver.Conn) bool {
 	if c.Negotiation == nil || !c.Negotiation.Authentication || c.Negotiation.NegotiatedAuth != cedarsecurity.AuthFS {
 		return false
 	}
 	if !isLoopback(c.RemoteAddr) {
 		return false
 	}
+	// FS proved the peer's local account; root is uid 0 on this host.
 	name, _, _ := strings.Cut(c.AuthorizationUser(), "@")
-	return name == "root" || (daemonUser != "" && name == daemonUser)
+	return name == "root"
 }
 
 func isLoopback(addr string) bool {
@@ -862,15 +860,6 @@ func isLoopback(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// currentUserName is the local account the daemon runs as.
-func currentUserName() string {
-	u, err := user.Current()
-	if err != nil {
-		return ""
-	}
-	return u.Username
-}
-
 // registerACLControl installs the DBTableACL handler on srv, at READ: who may run which statement
 // is decided per statement (server.TableACLs.Decide).
 func registerACLControl(srv *cedarserver.Server, ac *aclController) {
@@ -879,7 +868,7 @@ func registerACLControl(srv *cedarserver.Server, ac *aclController) {
 		if err != nil {
 			return err
 		}
-		respAd := ac.handle(reqAd, server.PeerOf(c), ac.svc.LevelOf(c), isLocalRoot(c, ac.daemonUser))
+		respAd := ac.handle(reqAd, server.PeerOf(c), ac.svc.LevelOf(c), isLocalRoot(c))
 		resp := message.NewMessageForStream(c.Stream)
 		if err := resp.PutClassAd(hctx, respAd); err != nil {
 			return err

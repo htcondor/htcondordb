@@ -673,7 +673,7 @@ func run() error {
 	go aclStore.run(ctx)
 	go aclEnf.remind(ctx)
 	aclCtl := &aclController{svc: svc, store: aclStore, audit: d.Audit(), log: d.Slog(), members: aclMembersReg,
-		now: time.Now, daemonUser: currentUserName()}
+		now: time.Now}
 	aclCtl.narrowGate = ha.aclNarrowGate(aclMembersReg)
 	registerACLControl(srv, aclCtl)
 

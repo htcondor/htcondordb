@@ -180,7 +180,8 @@ statement is refused inside `BEGIN ... COMMIT`.
 
 With `HTCONDORDB_TABLE_<NAME>_ACL_LOCKED = true` only ADMINISTRATOR and DAEMON
 change the table's ACL. A DAEMON session, and an FS session from this host as
-root or as the daemon's own user, may run every statement on every table.
+root (uid 0), may run every statement on every table; the daemon's own account
+is not enough.
 
 Creating, dropping or otherwise reshaping an unowned table needs only WRITE,
 as before, until privileges are stored for it; then it needs ADMINISTRATOR or
