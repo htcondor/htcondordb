@@ -24,8 +24,12 @@
     "tslib": "^2.6.0"
   },
   "overrides": {
+    "dompurify": "^3.5.0",
     "i18next": "^26.3.4",
-    "moment": "^2.31.0"
+    "immutable": "^5.1.8",
+    "moment": "^2.31.0",
+    "@opentelemetry/core": "^2.12.1",
+    "uuid": "^11.1.1"
   },
   "devDependencies": {
     "@grafana/plugin-e2e": "^1.19.9",
