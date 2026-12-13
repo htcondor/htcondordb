@@ -9,7 +9,7 @@ go 1.26.0
 toolchain go1.27.0
 
 require (
-	github.com/PelicanPlatform/classad v0.54.2-0.20261213021938-6e3333e7bb54
+	github.com/PelicanPlatform/classad v0.54.2-0.20261213030046-67cbdb36ece5
 	github.com/PelicanPlatform/classad/collections v0.54.1
 	github.com/PelicanPlatform/classad/db v0.54.1
 	github.com/PelicanPlatform/classad/dbrpc v0.54.2-0.20261213004642-deb9423c17f2
