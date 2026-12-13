@@ -440,17 +440,7 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 	if err != nil {
 		return err
 	}
-	h.coord = coord
-	if h.aclStore != nil {
-		h.aclStore.coord = func() *consistent.Coordinator { return coord }
-		h.aclStore.writes = func() (bool, string) {
-			if coord.IsLeader() {
-				return true, ""
-			}
-			addr, _ := coord.LeaderAddr()
-			return false, addr
-		}
-	}
+	h.attachCoordinator(coord)
 
 	// Route client writes through raft: every committing transaction's ops become a
 	// table-qualified raft batch, applied by the FSM (the store's sole writer) once a
@@ -535,24 +525,44 @@ func (h *haRuntime) coordinatorHooks(svc *server.Service, cc *consistent.Coordin
 	}
 	store := h.aclStore
 	// Finalization is a raft entry: the FSM empties table_acls -- no rule written before it is
-	// legitimate -- writes its meta row, and records the nonce on this node.
+	// legitimate -- writes its meta row, and records the finalization in its own state. Only ACL
+	// statement batches change table_acls after that. table_acls is re-read as soon as a batch or a
+	// snapshot restore changes it, and nothing below DAEMON is served while a restore runs.
 	cc.FinalizeTable, cc.FinalizeKey = server.TableACLsTable, server.ACLMetaKey
 	cc.FinalizeMeta = func(nonce string) *classad.ClassAd { return finalMetaAd(nonce, time.Time{}) }
-	cc.OnFinalize = func(nonce string) {
-		if err := store.marker.store(nonce); err != nil {
-			store.log.Error("table ACLs: recording the cluster's finalization", "err", err.Error())
-		}
+	cc.OnFinalize = func(string) { store.reload() }
+	cc.OnTableApplied = h.aclTableChanged
+	cc.BeforeRestore = func() {
+		store.loading.Store(true)
+		store.reload()
 	}
-	cc.Finalized = func() bool { return metaNonce(store.contents().meta) != "" }
-	cc.ACLState = func(confirm string) (int, string) {
-		if confirm != "" {
-			if err := store.confirm(confirm); err != nil {
-				store.log.Debug("table ACLs: the raft leader's finalization is not recorded yet", "err", err.Error())
-			}
-		}
-		nonce, _ := store.marker.load()
-		return consistent.TableACLVersion, nonce
+	cc.AfterRestore = func() {
+		store.loading.Store(false)
+		store.reload()
 	}
+	cc.ACLState = func() int { return consistent.TableACLVersion }
+}
+
+// attachCoordinator ties the ACL store to the raft coordinator: statements are proposed through
+// it on the leader, and the FSM's finalization record says whether table_acls applies.
+func (h *haRuntime) attachCoordinator(coord *consistent.Coordinator) {
+	h.coord = coord
+	if h.aclStore == nil {
+		return
+	}
+	h.aclStore.coord = func() *consistent.Coordinator { return coord }
+	h.aclStore.writes = func() (bool, string) {
+		if coord.IsLeader() {
+			return true, ""
+		}
+		addr, _ := coord.LeaderAddr()
+		return false, addr
+	}
+	h.aclStore.fsmRecord = func() (string, bool) {
+		r, ok := coord.FinalRecord()
+		return r.Nonce, ok
+	}
+	h.aclStore.reload()
 }
 
 // startSelfJoin launches a background goroutine that registers this node as a raft

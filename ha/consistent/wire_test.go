@@ -40,7 +40,7 @@ func TestFSMAppliesWireRecord(t *testing.T) {
 	}
 	cat := newCat(t)
 	defer func() { _ = cat.Close() }()
-	if err := NewFSM(cat, "ads").applyBatch(b); err != nil {
+	if err := NewFSM(cat, "ads").applyBatch(b, 0); err != nil {
 		t.Fatal(err)
 	}
 	got, ok := tbl(t, cat, "ads").LookupClassAd("1.0")
@@ -60,7 +60,7 @@ func TestFSMAppliesTextEntryWithoutWire(t *testing.T) {
 	}
 	cat := newCat(t)
 	defer func() { _ = cat.Close() }()
-	if err := NewFSM(cat, "ads").applyBatch(b); err != nil {
+	if err := NewFSM(cat, "ads").applyBatch(b, 0); err != nil {
 		t.Fatal(err)
 	}
 	got, ok := tbl(t, cat, "ads").LookupClassAd("1.0")

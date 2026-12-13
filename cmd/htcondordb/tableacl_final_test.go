@@ -303,32 +303,22 @@ func singleRaftNode(t *testing.T, n *aclNode) (*consistent.Coordinator, *haRunti
 	if _, err := c.WaitForLeader(10 * time.Second); err != nil {
 		t.Fatal(err)
 	}
-	h.coord = c
-	n.store.coord = func() *consistent.Coordinator { return c }
-	n.store.writes = func() (bool, string) { return c.IsLeader(), "" }
-	n.store.reload()
+	h.attachCoordinator(c)
 	return c, h
 }
 
-func noVoters(string, string) (consistent.VoterACL, error) {
+func noVoters(string) (consistent.VoterACL, error) {
 	return consistent.VoterACL{}, errors.New("no voter")
 }
 
 // TestACLRaftBeforeFinalization: on a consistent member that has not finalized, rows a client
 // wrote into table_acls through a leader from before table ACLs are ignored -- no rule can be
-// legitimate yet, as that leader ignores them too. A row claiming finalization is not applied
-// either: the tables it names are refused until the leader confirms. Finalizing empties
-// table_acls.
+// legitimate yet, as that leader ignores them too -- even a meta row claiming finalization.
+// Statements are refused until the leader finalizes, which empties table_acls.
 func TestACLRaftBeforeFinalization(t *testing.T) {
 	n := newACLNode(t, t.TempDir(), false)
 	coord, h := singleRaftNode(t, n)
-	b := consistent.NewBatch()
-	for key, ad := range clientACLRows(t, nil) {
-		b.NewClassAdIn(server.TableACLsTable, key, ad.MarshalOld())
-	}
-	if err := coord.Apply(b); err != nil {
-		t.Fatal(err)
-	}
+	applyClientRows(t, coord, clientMetaClaimingFinalization("0123456789abcdef0123456789abcdef"), nil)
 	n.store.reload()
 	wantMode(t, "client rows before finalization", n, server.StoredUnfinalized)
 	if acc := n.svc.ACLs().AccessFor(server.LevelRead, peerOf(aclBob))("secrets"); !acc.Select || acc.Decrypt {
@@ -336,19 +326,6 @@ func TestACLRaftBeforeFinalization(t *testing.T) {
 	}
 	if ok, code, _ := n.run(t, "REVOKE SELECT ON other FROM PUBLIC", aclDmn, server.LevelDaemon); ok || code != server.CodeNotFinalized {
 		t.Errorf("a statement before finalization: ok=%v code=%s", ok, code)
-	}
-
-	claimed := finalMetaAd("0123456789abcdef0123456789abcdef", time.Time{})
-	if err := coord.Apply(consistent.NewBatch().NewClassAdIn(server.TableACLsTable, server.ACLMetaKey, claimed.MarshalOld())); err != nil {
-		t.Fatal(err)
-	}
-	n.store.reload()
-	wantMode(t, "a client row claiming finalization", n, server.StoredUnverified)
-	wantSecretsClosed(t, "a client row claiming finalization", n)
-
-	// Discard it (a single-node cluster's leader may finalize only what it finalized).
-	if err := coord.Apply(consistent.NewBatch().DestroyClassAdIn(server.TableACLsTable, server.ACLMetaKey)); err != nil {
-		t.Fatal(err)
 	}
 	h.raftACLRound(coord, noVoters)
 	wantMode(t, "after finalization", n, server.StoredFinalized)
@@ -360,16 +337,16 @@ func TestACLRaftBeforeFinalization(t *testing.T) {
 }
 
 // TestACLRaftFinalization: the raft leader finalizes only once every voter, asked at its
-// registered address, supports table ACLs; then it confirms the nonce to a voter that has no
-// record of it. Without HTCONDORDB_HA_MEMBERS it does not finalize.
+// registered address, supports table ACLs, and the finalization reaches every voter through the
+// log. Without HTCONDORDB_HA_MEMBERS it does not finalize.
 func TestACLRaftFinalization(t *testing.T) {
 	nodes, reg := newRaftCluster(t, "n1", "n2")
 	leader, voter := nodes[0], nodes[1]
 	var asked []string
 	support := 0
-	ask := func(addr, confirm string) (consistent.VoterACL, error) {
+	ask := func(addr string) (consistent.VoterACL, error) {
 		asked = append(asked, addr)
-		v, err := consistent.ParseACLState(reg[addr].HandleControlGated(consistent.BuildACLStateRequest(confirm),
+		v, err := consistent.ParseACLState(reg[addr].HandleControlGated(consistent.BuildACLStateRequest(),
 			consistent.ControlCaller{Member: true, Addr: addr}, nil, nil))
 		if support == 0 {
 			v.Version = 0 // a voter from before table ACLs
@@ -391,40 +368,9 @@ func TestACLRaftFinalization(t *testing.T) {
 	leader.h.raftACLRound(leader.coord, ask)
 	wantMode(t, "every voter supports table ACLs", leader.aclNode, server.StoredFinalized)
 	aclWaitUntil(t, 20*time.Second, "the voter applies the finalization", func() bool { return voter.svc.ACLs().Finalized() })
-
-	// A voter that lost its record takes it again from the leader's confirmation.
-	nonce, _ := voter.store.marker.load()
-	voter.store.marker = newFinalMarker("", aclMarkerFile)
-	voter.store.reload()
-	wantMode(t, "a voter that lost its record", voter.aclNode, server.StoredUnverified)
-	leader.h.raftACLRound(leader.coord, ask)
-	wantMode(t, "after the leader's confirmation", voter.aclNode, server.StoredFinalized)
-	if got, _ := voter.store.marker.load(); got != nonce {
-		t.Errorf("the voter recorded %q, want %q", got, nonce)
-	}
-}
-
-// TestACLRaftConfirmRecordsFinalization: a member with no record of the cluster's finalization
-// records it when the leader confirms the nonce its table_acls carries, and only that one.
-func TestACLRaftConfirmRecordsFinalization(t *testing.T) {
-	n := newACLNode(t, t.TempDir(), false)
-	n.store.role = func() aclRole { return roleMember }
-	nonce, _ := newNonce()
-	writeRow(t, n.svc, server.TableACLsTable, server.ACLMetaKey, finalMetaAd(nonce, time.Time{}).MarshalOld())
-	rec := &server.ACLRecord{Table: "secrets", Grants: map[string]server.Grant{}, Revision: 1}
-	writeRow(t, n.svc, server.TableACLsTable, server.ACLKey("secrets"), rec.Ad().MarshalOld())
-	n.store.reload()
-	wantMode(t, "before confirmation", n, server.StoredUnverified)
-	other, _ := newNonce()
-	if err := n.store.confirm(other); err == nil {
-		t.Error("a nonce the table does not carry was recorded")
-	}
-	if err := n.store.confirm(nonce); err != nil {
-		t.Fatal(err)
-	}
-	wantMode(t, "after confirmation", n, server.StoredFinalized)
-	if n.svc.ACLs().AccessFor(server.LevelRead, peerOf(aclBob))("secrets").Select {
-		t.Error("the replicated rule does not apply after confirmation")
+	lr, _ := leader.coord.FinalRecord()
+	if vr, _ := voter.coord.FinalRecord(); vr != lr {
+		t.Errorf("voter record %+v, leader %+v", vr, lr)
 	}
 }
 

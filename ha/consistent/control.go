@@ -32,36 +32,42 @@ const (
 	// AttrTableACL is the version of the table-ACL protocol a member supports: on a register
 	// request (absent: an older build), and in a member's answer to OpACLState.
 	AttrTableACL = "TableACL"
-	// AttrConfirm, on an OpACLState request, is the nonce the cluster finalized table ACLs with.
-	AttrConfirm = "Confirm"
-	// AttrFinalized, in an answer to OpACLState, is the nonce this member has recorded ("" for
-	// none).
-	AttrFinalized = "Finalized"
 
 	OpLeader   = "leader"
 	OpRegister = "register"
 	OpApply    = "apply"
 	// OpACLState: the raft leader asks a member, at the member's registered address, which
-	// table-ACL version it supports and which finalization it has recorded, and confirms the
-	// cluster's finalization to it (AttrConfirm). Only from an HA member.
+	// table-ACL version it supports. Only from an HA member. It changes nothing on the member.
 	OpACLState = "aclstate"
 )
 
-// BuildACLStateRequest builds the leader's table-ACL state request to a member, confirming
-// nonce when the cluster has finalized ("" otherwise).
-func BuildACLStateRequest(nonce string) *classad.ClassAd {
+// BuildACLStateRequest builds the leader's table-ACL state request to a member.
+func BuildACLStateRequest() *classad.ClassAd {
 	ad := classad.New()
 	ad.InsertAttrString(AttrControlOp, OpACLState)
-	if nonce != "" {
-		ad.InsertAttrString(AttrConfirm, nonce)
-	}
 	return ad
+}
+
+// finalizedOrFinalizing reports whether the cluster has finalized table ACLs, or this leader is
+// about to propose it. Every committed entry is applied first (a Barrier), so a Finalize entry an
+// earlier leader proposed counts as soon as this one leads.
+func (c *Coordinator) finalizedOrFinalizing() bool {
+	if c.finalizing.Load() {
+		return true
+	}
+	if _, ok := c.FinalRecord(); ok {
+		return true
+	}
+	if err := c.Barrier(); err != nil {
+		return true // cannot tell: refuse
+	}
+	_, ok := c.FinalRecord()
+	return ok
 }
 
 // VoterACL is a member's answer to OpACLState.
 type VoterACL struct {
-	Version   int
-	Finalized string
+	Version int
 }
 
 // ParseACLState reads a member's answer to OpACLState.
@@ -70,7 +76,7 @@ func ParseACLState(resp *classad.ClassAd) (VoterACL, error) {
 		return VoterACL{}, errors.New(attrString(resp, AttrErrorString))
 	}
 	v, _ := resp.EvaluateAttrInt(AttrTableACL)
-	return VoterACL{Version: int(v), Finalized: attrString(resp, AttrFinalized)}, nil
+	return VoterACL{Version: int(v)}, nil
 }
 
 // BuildLeaderRequest builds a leader-discovery request.
@@ -156,10 +162,10 @@ func (c *Coordinator) HandleControlGated(req *classad.ClassAd, caller ControlCal
 			resp.InsertAttrString(AttrErrorString, "register is refused: only an HTCondorDB member of this cluster joins it")
 			return resp
 		}
-		if v, _ := req.EvaluateAttrInt(AttrTableACL); c.cfg.Finalized != nil && c.cfg.Finalized() && v < TableACLVersion {
+		if v, _ := req.EvaluateAttrInt(AttrTableACL); v < TableACLVersion && c.finalizedOrFinalizing() {
 			resp.InsertAttrBool(AttrResult, false)
-			resp.InsertAttrString(AttrErrorString, "register is refused: this cluster has finalized table ACLs, and a "+
-				"member must support them; upgrade it first")
+			resp.InsertAttrString(AttrErrorString, "register is refused: this cluster has finalized table ACLs, or "+
+				"is finalizing them, and a member must support them; upgrade it first")
 			return resp
 		}
 		c.handleRegister(req, resp)
@@ -169,10 +175,8 @@ func (c *Coordinator) HandleControlGated(req *classad.ClassAd, caller ControlCal
 			resp.InsertAttrString(AttrErrorString, "aclstate is refused: only an HTCondorDB member of this cluster asks")
 			return resp
 		}
-		version, nonce := c.cfg.ACLState(attrString(req, AttrConfirm))
 		resp.InsertAttrBool(AttrResult, true)
-		resp.InsertAttr(AttrTableACL, int64(version))
-		resp.InsertAttrString(AttrFinalized, nonce)
+		resp.InsertAttr(AttrTableACL, int64(c.cfg.ACLState()))
 	case OpApply:
 		c.handleApply(req, resp, tableWritable, batchGate)
 	default:
@@ -210,9 +214,9 @@ func (c *Coordinator) handleApply(req, resp *classad.ClassAd, tableWritable func
 		resp.InsertAttrString(AttrErrorString, err.Error())
 		return
 	}
-	if b.Finalize != "" {
+	if b.Finalize != "" || b.ACL {
 		resp.InsertAttrBool(AttrResult, false)
-		resp.InsertAttrString(AttrErrorString, "a DBControl batch cannot finalize table ACLs; the leader does; batch not applied")
+		resp.InsertAttrString(AttrErrorString, "a DBControl batch can neither finalize table ACLs nor write them; batch not applied")
 		return
 	}
 	// A wire record reaches the log only through the daemon's propose hook, after the dbrpc server

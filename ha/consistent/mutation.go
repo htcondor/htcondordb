@@ -61,6 +61,10 @@ type Batch struct {
 	// the leader proposes one, once every voter supports table ACLs; a DBControl batch carrying
 	// one is refused.
 	Finalize string `json:"fin,omitempty"`
+	// ACL marks a batch from the daemon's ACL statement path, the only batch whose ops on the
+	// table-ACL table (CoordinatorConfig.FinalizeTable) apply. A DBControl batch carrying it is
+	// refused, and a build that predates it drops it.
+	ACL bool `json:"acl,omitempty"`
 }
 
 // NewBatch starts an empty batch.

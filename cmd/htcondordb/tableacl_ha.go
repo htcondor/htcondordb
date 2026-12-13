@@ -254,18 +254,15 @@ func (h *haRuntime) takeHelloReply(resp *classad.ClassAd) {
 // raftACLInterval is how often a raft leader asks its voters their table-ACL state.
 const raftACLInterval = 15 * time.Second
 
-// raftACLLoop runs on every consistent member; while it leads, it asks each voter, at the
-// voter's registered raft address, which table-ACL version it supports and which finalization it
-// has recorded (OpACLState). Once every voter supports table ACLs it proposes the Finalize entry.
-// After that it confirms the cluster's nonce to each voter, so one that installed a snapshot or
-// lost its record takes it again.
+// raftACLLoop runs on every consistent member; while it leads, it finalizes table ACLs once every
+// voter, asked at its registered raft address (OpACLState), supports them.
 func (h *haRuntime) raftACLLoop(ctx context.Context, cfg *config.Config, coord *consistent.Coordinator) {
 	t := time.NewTicker(raftACLInterval)
 	defer t.Stop()
-	ask := func(addr, confirm string) (consistent.VoterACL, error) {
+	ask := func(addr string) (consistent.VoterACL, error) {
 		actx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		resp, err := exchangeAd(actx, cfg, addr, command.DBControl, consistent.BuildACLStateRequest(confirm))
+		resp, err := exchangeAd(actx, cfg, addr, command.DBControl, consistent.BuildACLStateRequest())
 		if err != nil {
 			return consistent.VoterACL{}, err
 		}
@@ -282,7 +279,13 @@ func (h *haRuntime) raftACLLoop(ctx context.Context, cfg *config.Config, coord *
 }
 
 // raftACLRound is one pass of raftACLLoop, with ask reaching a voter at its registered address.
-func (h *haRuntime) raftACLRound(coord *consistent.Coordinator, ask func(addr, confirm string) (consistent.VoterACL, error)) {
+//
+// It reads the FSM's finalization record only after a Barrier, so a Finalize entry an earlier
+// leader committed is seen. Before asking, it marks the cluster as finalizing, so a member without
+// table-ACL support is refused registration from then on and none can join between the answers
+// and the entry. Whatever table_acls holds without the record -- rows, or a meta row claiming
+// finalization -- was not written by a statement, and the Finalize entry empties it.
+func (h *haRuntime) raftACLRound(coord *consistent.Coordinator, ask func(addr string) (consistent.VoterACL, error)) {
 	store := h.aclStore
 	if store == nil || !coord.IsLeader() {
 		return
@@ -292,34 +295,19 @@ func (h *haRuntime) raftACLRound(coord *consistent.Coordinator, ask func(addr, c
 			" names its HTCondorDB daemons; statements are refused until then")
 		return
 	}
-	nonce := metaNonce(store.contents().meta)
-	own, _ := store.marker.load()
-	voters := coord.VoterAddrs()
-	if nonce != "" && own != nonce {
-		// The cluster finalized and this node has no record of it: take it only from a voter
-		// that has one; with none, an administrator decides (.acl finalize).
-		for id, addr := range voters {
-			if id == coord.NodeID() {
-				continue
-			}
-			if v, err := ask(addr, ""); err == nil && v.Finalized == nonce {
-				if err := store.marker.store(nonce); err == nil {
-					store.reload()
-					own = nonce
-				}
-				break
-			}
-		}
-		if own != nonce {
-			return
-		}
+	if err := coord.Barrier(); err != nil {
+		return
 	}
+	if _, done := coord.FinalRecord(); done {
+		return
+	}
+	coord.SetFinalizing(true)
 	ready := true
-	for id, addr := range voters {
+	for id, addr := range coord.VoterAddrs() {
 		if id == coord.NodeID() {
 			continue
 		}
-		v, err := ask(addr, nonce)
+		v, err := ask(addr)
 		if err != nil {
 			store.log.Debug("table ACLs: asking a voter its state", "voter", id, "addr", addr, "err", err.Error())
 			ready = false
@@ -329,15 +317,17 @@ func (h *haRuntime) raftACLRound(coord *consistent.Coordinator, ask func(addr, c
 			ready = false
 		}
 	}
-	if nonce != "" || !ready {
+	if !ready {
+		coord.SetFinalizing(false)
 		return
 	}
 	fresh, err := newNonce()
-	if err != nil {
-		return
+	if err == nil {
+		err = coord.Finalize(fresh)
 	}
-	if err := coord.Finalize(fresh); err != nil {
-		store.log.Warn("table ACLs: proposing finalization", "err", err.Error())
+	if err != nil {
+		coord.SetFinalizing(false)
+		store.log.Warn("table ACLs: proposing finalization", "err", fmt.Sprint(err))
 		return
 	}
 	store.log.Info("table ACLs: finalized on every voter")

@@ -67,7 +67,7 @@ func TestFSMApplyAndSnapshot(t *testing.T) {
 		NewClassAd("1.0", "Owner = \"alice\"\nCpus = 4").
 		NewClassAd("2.0", "Owner = \"bob\"\nCpus = 8").
 		SetAttribute("1.0", "JobStatus", "2")
-	if err := f.applyBatch(batch); err != nil {
+	if err := f.applyBatch(batch, 0); err != nil {
 		t.Fatal(err)
 	}
 	ads := tbl(t, src, "ads")
@@ -79,7 +79,7 @@ func TestFSMApplyAndSnapshot(t *testing.T) {
 	}
 
 	// A delete op removes a key.
-	if err := f.applyBatch(NewBatch().DestroyClassAd("2.0")); err != nil {
+	if err := f.applyBatch(NewBatch().DestroyClassAd("2.0"), 0); err != nil {
 		t.Fatal(err)
 	}
 	if ads.Len() != 1 {
@@ -100,7 +100,7 @@ func TestFSMApplyAndSnapshot(t *testing.T) {
 	defer dst.Close()
 	// Seed dst with junk that Restore must clear.
 	seed := NewFSM(dst, "ads")
-	_ = seed.applyBatch(NewBatch().NewClassAd("9.9", "Owner = \"stale\""))
+	_ = seed.applyBatch(NewBatch().NewClassAd("9.9", "Owner = \"stale\""), 0)
 	if err := seed.Restore(io.NopCloser(bytes.NewReader(sink.Bytes()))); err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestFSMMultiTable(t *testing.T) {
 		NewClassAdIn("machines", "slot1", "Cpus = 8").  // another table
 		NewClassAdIn("machines", "slot2", "Cpus = 16"). //
 		SetAttributeIn("machines", "slot1", "State", "\"Idle\"")
-	if err := f.applyBatch(batch); err != nil {
+	if err := f.applyBatch(batch, 0); err != nil {
 		t.Fatal(err)
 	}
 	if got := tbl(t, src, "ads").Len(); got != 1 {

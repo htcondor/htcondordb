@@ -124,6 +124,11 @@ type aclStore struct {
 	// coord is the raft coordinator in consistent mode (nil otherwise); writes are proposed
 	// through it.
 	coord func() *consistent.Coordinator
+	// fsmRecord is the raft FSM's finalization record, on a consistent member; nil until the
+	// coordinator exists.
+	fsmRecord func() (nonce string, ok bool)
+	// loading is set while an FSM snapshot is being restored: nothing below DAEMON is served.
+	loading atomic.Bool
 
 	reloadMu sync.Mutex
 	// lastState is the state last logged, so a standing one is logged once.
@@ -234,6 +239,12 @@ func (s *aclStore) read() server.StoredInput {
 		}
 		return server.StoredInput{Mode: server.StoredFinalized, Records: c.recs}
 	}
+	if s.loading.Load() {
+		return server.StoredInput{Mode: server.StoredUnverified, All: true, Problem: "a raft snapshot is being restored"}
+	}
+	if s.role() == roleMember {
+		return s.readMember(c)
+	}
 	if s.role() == roleFollower {
 		if w := s.leader.Load(); w.known && w.mode == server.StoredFinalized && w.nonce == nonce && nonce != "" && marker != nonce {
 			if err := s.marker.store(nonce); err != nil {
@@ -270,12 +281,6 @@ func (s *aclStore) read() server.StoredInput {
 			return unverified("the leader cannot establish its own table ACLs")
 		}
 		return unverified("the leader has not confirmed that table ACLs are finalized")
-	case roleMember:
-		if nonce == "" {
-			return server.StoredInput{Mode: server.StoredUnfinalized,
-				Problem: "the cluster has not finalized table ACLs; rows written before finalization are ignored"}
-		}
-		return unverified("waiting for the raft leader to confirm the cluster's finalization")
 	}
 	if c.empty() {
 		return server.StoredInput{Mode: server.StoredUnfinalized, Problem: "not finalized yet"}
@@ -285,6 +290,24 @@ func (s *aclStore) read() server.StoredInput {
 		why += " (" + mproblem + ")"
 	}
 	return unverified(why + "; inspect it, then finalize or discard it")
+}
+
+// readMember is read on a consistent member: the FSM's finalization record decides. With it,
+// every row of table_acls was written by the Finalize entry or an ACL statement, and applies;
+// without it, no rule can be legitimate yet and the rows are ignored, as the cluster ignores them
+// until its leader finalizes (which empties table_acls). The meta row is informational.
+func (s *aclStore) readMember(c aclContents) server.StoredInput {
+	if s.fsmRecord == nil {
+		return server.StoredInput{Mode: server.StoredUnverified, All: true, Problem: "the raft state is not loaded yet"}
+	}
+	if _, ok := s.fsmRecord(); !ok {
+		return server.StoredInput{Mode: server.StoredUnfinalized,
+			Problem: "the cluster has not finalized table ACLs; rows written before finalization are ignored"}
+	}
+	if c.unreadable {
+		s.log.Error("table ACLs: " + server.TableACLsTable + " holds a row that is not a record of the table its key names; it is ignored")
+	}
+	return server.StoredInput{Mode: server.StoredFinalized, Records: c.recs}
 }
 
 // ensure finalizes table ACLs on a node that writes table_acls itself (standalone, a
@@ -373,26 +396,6 @@ func (s *aclStore) discardLocked() (int, error) {
 		return n, err
 	}
 	return n, s.marker.store(nonce)
-}
-
-// confirm takes a raft leader's word that the cluster finalized with nonce: recorded when this
-// node's table_acls carries it.
-func (s *aclStore) confirm(nonce string) error {
-	if !validNonce(nonce) {
-		return fmt.Errorf("%q is not a finalization nonce", nonce)
-	}
-	if marker, _ := s.marker.load(); marker == nonce {
-		return nil
-	}
-	c := s.contents()
-	if metaNonce(c.meta) != nonce {
-		return fmt.Errorf("%s here does not carry the cluster's finalization yet", server.TableACLsTable)
-	}
-	if err := s.marker.store(nonce); err != nil {
-		return err
-	}
-	s.reload()
-	return nil
 }
 
 // setLeaderWord records what a follower's leader said, and re-reads table_acls.
@@ -511,7 +514,7 @@ func (s *aclStore) write(changes []server.ACLChange) error {
 		return errors.New(server.TableACLsTable + " does not exist; table ACLs are not finalized")
 	}
 	if coord := s.coord(); coord != nil {
-		b := &consistent.Batch{}
+		b := &consistent.Batch{ACL: true}
 		for _, r := range rows {
 			b.Ops = append(b.Ops, consistent.Op{Kind: consistent.OpNewClassAd, Table: server.TableACLsTable,
 				Key: server.ACLKey(r.Table), Value: r.Ad().MarshalOld()})
@@ -681,19 +684,10 @@ func (ac *aclController) recoverACLs(action string, caller server.ACLCaller, dig
 	defer acls.Unlock()
 	var note string
 	switch {
-	case store.role() == roleMember && action == actionDiscard:
-		return "", &server.ACLError{Code: server.CodeBadRequest, Msg: "on a consistent cluster the stored rules are every " +
-			"member's; remove them with REVOKE and OWNER TO NONE once finalized"}
 	case store.role() == roleMember:
-		nonce := metaNonce(store.contents().meta)
-		if nonce == "" {
-			return "", &server.ACLError{Code: server.CodeNotFinalized, Msg: "the cluster has not finalized table ACLs; " +
-				"the leader finalizes once every voter reports support"}
-		}
-		if err := store.marker.store(nonce); err != nil {
-			return "", err
-		}
-		note = "the cluster's finalization is recorded on this node"
+		return "", &server.ACLError{Code: server.CodeBadRequest, Msg: "a consistent cluster finalizes table ACLs by " +
+			"itself: its leader does once every voter supports them, and that empties table_acls of rows written " +
+			"before; there is nothing to finalize or discard on one member"}
 	case action == actionDiscard:
 		n, err := store.discardLocked()
 		if err != nil {

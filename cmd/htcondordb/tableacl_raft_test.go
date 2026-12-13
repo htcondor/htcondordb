@@ -1,0 +1,203 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/PelicanPlatform/classad/classad"
+
+	"github.com/htcondor/htcondordb/ha/consistent"
+	"github.com/htcondor/htcondordb/repl"
+	"github.com/htcondor/htcondordb/server"
+)
+
+// clientMetaClaimingFinalization is a meta row a client could write into table_acls through a
+// raft leader from before table ACLs, claiming the cluster finalized with nonce.
+func clientMetaClaimingFinalization(nonce string) *classad.ClassAd {
+	meta := classad.New()
+	meta.InsertAttrString("Kind", "meta")
+	meta.InsertAttrBool("Finalized", true)
+	meta.InsertAttrString("Nonce", nonce)
+	return meta
+}
+
+// applyClientRows applies, as a raft leader from before table ACLs would have, the rows a client
+// wrote into table_acls.
+func applyClientRows(t *testing.T, coord *consistent.Coordinator, meta *classad.ClassAd, extra map[string]*classad.ClassAd) {
+	t.Helper()
+	b := consistent.NewBatch()
+	for key, ad := range clientACLRows(t, meta) {
+		b.NewClassAdIn(server.TableACLsTable, key, ad.MarshalOld())
+	}
+	for key, ad := range extra {
+		b.NewClassAdIn(server.TableACLsTable, key, ad.MarshalOld())
+	}
+	if err := coord.Apply(b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestACLRaftStateRequestFinalizesNothing: no answer to the raft state request -- from a DAEMON
+// that is not a member, or from anyone -- makes a member adopt a table_acls a client wrote, even
+// one whose meta row claims finalization with the nonce the request names.
+func TestACLRaftStateRequestFinalizesNothing(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), false)
+	coord, h := singleRaftNode(t, n)
+	h.members = haMembersOf(t) // unset: any DAEMON is taken as a member
+	forged := "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0"
+	applyClientRows(t, coord, clientMetaClaimingFinalization(forged), nil)
+	n.store.reload()
+	peer := server.NewPeer("", "schedd@pool.example", "192.0.2.50:9618", true)
+	caller := consistent.ControlCaller{Member: h.isMember(server.LevelDaemon, peer), Addr: peer.Addr}
+	coord.HandleControlGated(consistent.BuildACLStateRequest(), caller, nil, nil)
+	n.store.reload()
+	if n.svc.ACLs().Finalized() {
+		t.Error("a state request finalized a client-written table_acls")
+	}
+	if acc := n.svc.ACLs().AccessFor(server.LevelRead, peerOf(aclBob))("secrets"); acc.Decrypt {
+		t.Errorf("a client-written grant applied: %+v", acc)
+	}
+}
+
+// TestACLRaftClientRowsReplacedByFinalization: a consistent cluster whose table_acls holds
+// client-written rows -- a meta row claiming finalization and a junk row -- is not stuck: the
+// leader finalizes once every voter supports table ACLs, which empties table_acls, and no
+// client-written grant ever applies. A member has no recovery action to run.
+func TestACLRaftClientRowsReplacedByFinalization(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), false)
+	coord, h := singleRaftNode(t, n)
+	junk := classad.New()
+	junk.InsertAttrString("x", "y")
+	applyClientRows(t, coord, clientMetaClaimingFinalization("abababababababababababababababab"),
+		map[string]*classad.ClassAd{"junk": junk})
+	n.store.reload()
+	if !bobSelects(n, "unrelated") || n.svc.ACLs().AccessFor(server.LevelRead, peerOf(aclBob))("secrets").Decrypt {
+		t.Fatal("client-written rows changed access before finalization")
+	}
+	for _, a := range []string{actionFinalize, actionDiscard} {
+		if resp := n.ctl.handle(aclAd(repl.ACLRequest{Action: a}), peerOf(aclDmn), server.LevelDaemon, false); okAd(resp) {
+			t.Errorf("a consistent member ran %s", a)
+		}
+	}
+	h.raftACLRound(coord, noVoters)
+	wantMode(t, "after the leader's round", n, server.StoredFinalized)
+	d, _ := n.svc.Catalog().Table(server.TableACLsTable)
+	for _, k := range d.Keys() {
+		if k != server.ACLMetaKey {
+			t.Errorf("finalization left %q in table_acls", k)
+		}
+	}
+	if !bobSelects(n, "unrelated") || n.svc.ACLs().AccessFor(server.LevelRead, peerOf(aclBob))("secrets").Decrypt {
+		t.Error("access is not the default after finalization")
+	}
+}
+
+// TestACLRaftFinalizeOnce: a second Finalize entry -- one a new leader proposes before it has
+// applied the first -- changes nothing: rules committed after the first stay.
+func TestACLRaftFinalizeOnce(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), false)
+	coord, h := singleRaftNode(t, n)
+	writeRow(t, n.svc, "secrets", "k", `Owner = "alice"`)
+	h.raftACLRound(coord, noVoters)
+	wantMode(t, "finalized", n, server.StoredFinalized)
+	n.mustRun(t, "REVOKE SELECT ON secrets FROM PUBLIC", aclDmn, server.LevelDaemon)
+	fresh, _ := newNonce()
+	if err := coord.Finalize(fresh); err != nil {
+		t.Fatal(err)
+	}
+	n.store.reload()
+	wantMode(t, "after a second Finalize entry", n, server.StoredFinalized)
+	if bobSelects(n, "secrets") {
+		t.Error("a second Finalize entry erased a rule committed after the first")
+	}
+	if n.svc.ACLs().Record("secrets") == nil {
+		t.Error("the record is gone")
+	}
+}
+
+// TestACLRaftClientWriteToTableACLsSkipped: after finalization, a batch that writes table_acls
+// without coming from the ACL statement path -- what a raft leader from before table ACLs would
+// propose for a client -- does not change it.
+func TestACLRaftClientWriteToTableACLsSkipped(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), false)
+	coord, h := singleRaftNode(t, n)
+	h.raftACLRound(coord, noVoters)
+	wantMode(t, "finalized", n, server.StoredFinalized)
+	rec := &server.ACLRecord{Table: "secrets", Grants: map[string]server.Grant{aclBob: {Privileges: server.PrivAll | server.PrivDecrypt}}}
+	b := consistent.NewBatch().NewClassAdIn(server.TableACLsTable, server.ACLKey("secrets"), rec.Ad().MarshalOld()).
+		NewClassAdIn("other", "k", `A = 1`)
+	if err := coord.Apply(b); err != nil {
+		t.Fatal(err)
+	}
+	n.store.reload()
+	if n.svc.ACLs().Record("secrets") != nil {
+		t.Error("a batch outside the ACL statement path wrote table_acls")
+	}
+	if d, ok := n.svc.Catalog().Table("other"); !ok || len(d.Keys()) != 1 {
+		t.Error("the batch's other ops were not applied")
+	}
+}
+
+// TestACLRaftSnapshotRestoreNoWideWindow: a member installing an FSM snapshot from a finalized
+// cluster never serves a narrowed table's rows below DAEMON -- not while the catalog restores
+// (tables sorting before table_acls arrive first), nor after: the record travels with the snapshot.
+func TestACLRaftSnapshotRestoreNoWideWindow(t *testing.T) {
+	src := newACLNode(t, t.TempDir(), false)
+	srcCoord, srcH := singleRaftNode(t, src)
+	srcH.raftACLRound(srcCoord, noVoters)
+	for i := 0; i < 200; i++ {
+		writeRow(t, src.svc, "aaa_secrets", fmt.Sprintf("k%d", i), `Owner = "alice"`)
+	}
+	src.mustRun(t, "REVOKE SELECT ON aaa_secrets FROM PUBLIC", aclDmn, server.LevelDaemon)
+	snap, err := srcCoord.FSM().Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &snapSink{}
+	if err := snap.Persist(sink); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := newACLNode(t, t.TempDir(), false)
+	dstCoord, _ := singleRaftNode(t, dst)
+	var wide atomic.Int64
+	stop := make(chan struct{})
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if d, ok := dst.svc.Catalog().Table("aaa_secrets"); ok && len(d.Keys()) > 0 && bobSelects(dst, "aaa_secrets") {
+				wide.Add(1)
+			}
+		}
+	}()
+	if err := dstCoord.FSM().Restore(io.NopCloser(bytes.NewReader(sink.Bytes()))); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(stop)
+	<-sampled
+	if n := wide.Load(); n > 0 {
+		t.Errorf("bob could read the narrowed table on %d samples during or after the restore", n)
+	}
+	wantMode(t, "after the restore", dst, server.StoredFinalized)
+	if bobSelects(dst, "aaa_secrets") {
+		t.Error("bob reads the narrowed table after the restore")
+	}
+}
+
+// snapSink is a raft.SnapshotSink over a buffer.
+type snapSink struct{ bytes.Buffer }
+
+func (b *snapSink) ID() string    { return "test" }
+func (b *snapSink) Cancel() error { return nil }
+func (b *snapSink) Close() error  { return nil }

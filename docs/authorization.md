@@ -276,9 +276,12 @@ statements are refused (`NotFinalized`) until then:
 - a leader-follower follower opens its replication session on `DBReplicate`
   with a hello, and follows the finalization its leader reports;
 - a consistent cluster's leader finalizes, by a raft entry, once every voter
-  reports that it supports table ACLs; that entry empties `table_acls`. After
-  it, a member without table-ACL support cannot register. This needs
-  `HTCONDORDB_HA_MEMBERS`.
+  reports that it supports table ACLs; that entry empties `table_acls`, and the
+  finalization is kept in raft state, not in any table. After it, only ACL
+  statements change `table_acls`, and a member without table-ACL support cannot
+  register. This needs `HTCONDORDB_HA_MEMBERS`. Rows written into `table_acls`
+  before finalization, a meta row claiming finalization included, are ignored
+  and then removed; there is no recovery step to run on a consistent cluster.
 
 A node that cannot establish its `table_acls` -- its finalization record lost,
 a snapshot from before table ACLs or another daemon restored, a leader that did
@@ -291,9 +294,9 @@ ignores them. To recover, a DAEMON or local root session lists the rows with
 `.acl finalize <digest>` to keep exactly those rows, or `.acl discard` to remove
 them, each logged. Every recovery attempt, refused or not, is audited. On a
 leader-follower leader, finalize and discard end every follower's replication
-session, so each follower says hello again and takes the new finalization. A consistent member only records a finalization its cluster already
-carries, and does not discard. Downgrading below the release that finalized is
-not supported.
+session, so each follower says hello again and takes the new finalization. A
+consistent member does not run them. Downgrading below the release that
+finalized is not supported.
 
 On a leader-follower leader, a DAEMON session that copies tables without the
 hello -- an older follower -- is refused the copy of every table whose reads

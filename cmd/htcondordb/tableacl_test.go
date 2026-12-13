@@ -976,16 +976,15 @@ func haMembersOf(t *testing.T, entries ...string) *server.Identities {
 // coordinator as a member, as the DBControl handler would.
 func finalizeCluster(t *testing.T, h *haRuntime, leader *consistent.Coordinator, coordOf func(string) *consistent.Coordinator) {
 	t.Helper()
-	ask := func(addr, confirm string) (consistent.VoterACL, error) {
+	ask := func(addr string) (consistent.VoterACL, error) {
 		c := coordOf(addr)
 		if c == nil {
 			return consistent.VoterACL{}, fmt.Errorf("no voter at %s", addr)
 		}
-		return consistent.ParseACLState(c.HandleControlGated(consistent.BuildACLStateRequest(confirm),
+		return consistent.ParseACLState(c.HandleControlGated(consistent.BuildACLStateRequest(),
 			consistent.ControlCaller{Member: true, Addr: addr}, nil, nil))
 	}
 	h.raftACLRound(leader, ask)
-	h.raftACLRound(leader, ask) // confirms to voters that took the entry after the first
 }
 
 // raftNode is one member of a test consistent cluster.
@@ -1030,15 +1029,7 @@ func newRaftCluster(t *testing.T, ids ...string) ([]raftNode, map[string]*consis
 		mu.Lock()
 		reg[id] = c
 		mu.Unlock()
-		an.store.coord = func() *consistent.Coordinator { return c }
-		an.store.writes = func() (bool, string) {
-			if c.IsLeader() {
-				return true, ""
-			}
-			addr, _ := c.LeaderAddr()
-			return false, addr
-		}
-		h.coord = c
+		h.attachCoordinator(c)
 		an.ctl.narrowGate = h.aclNarrowGate(an.ctl.members)
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)

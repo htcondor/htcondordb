@@ -716,22 +716,38 @@ finalization:
   `aclstate` answer from a voter's registered address. Where every daemon of a pool shares one
   identity (`condor@<pool>`), `HTCONDORDB_HA_MEMBERS` cannot single out HTCondorDB either; give
   the HTCondorDB daemons their own token identity to make it meaningful.
-- **A consistent cluster** finalizes by a raft entry (`Batch.Finalize`). The leader proposes it only
-  after asking every voter, at the voter's registered raft address, over a DAEMON-authenticated
-  `DBControl` request (`aclstate`), and hearing that each supports table ACLs. The FSM empties
-  `table_acls` -- no rule written before finalization can be legitimate -- writes the meta row,
-  and records the nonce on each node. The leader then confirms the nonce to every voter in the
-  same request, so a voter that installed a snapshot, or lost its record, records it again. After
-  finalization, registration refuses a member that does not state table-ACL support. Finalization
-  needs `HTCONDORDB_HA_MEMBERS` (§14).
+- **A consistent cluster** finalizes by a raft entry (`Batch.Finalize`), and its finalization is
+  FSM state, not data: a record (the entry's log index and nonce) the FSM holds beside the
+  catalog, sets only when it applies a Finalize entry or restores an FSM snapshot carrying the
+  record, writes into the snapshots it produces (ahead of the catalog's own snapshot, which is
+  all a snapshot holds before finalization), and keeps in `acl_finalized.json` under the raft data
+  directory so a restarted node has it before raft replays its log. No batch op can set it, so a
+  meta row in `table_acls` is informational only. The leader, after a raft `Barrier` so that a
+  Finalize entry an earlier leader committed is seen, marks itself finalizing -- registration
+  then refuses a member that does not state table-ACL support -- asks every voter at its
+  registered raft address (`aclstate`, a `DBControl` request answered only for a member, which
+  reports the voter's version and changes nothing), and proposes Finalize once all support table
+  ACLs. The FSM applies the first Finalize entry only: it empties `table_acls` -- rows or a meta
+  row written before finalization are not rules -- writes the meta row and sets the record; a
+  later one, proposed by a leader that had not yet applied the first, changes nothing. After that,
+  the FSM applies an op on `table_acls` only from an ACL statement batch (`Batch.ACL`, refused on
+  `DBControl` and dropped by older decoders); any other is skipped on every member, and the rest
+  of its batch applies. A member restoring a snapshot serves nothing below DAEMON until the
+  restore ends, and re-reads `table_acls` as soon as a batch changes it. Finalization needs
+  `HTCONDORDB_HA_MEMBERS` (§14).
+
+  The FSM does not re-check the voter set when it applies Finalize: raft hands an FSM its
+  configuration only for configuration entries it applies, not when it restores a snapshot, so
+  members could disagree on whether to apply the entry. The leader's finalizing mark and the
+  `Barrier` registration takes close the window instead.
 
 Statements are refused (`NotFinalized`) until a node is finalized. A node's state is one of:
 
 | State | When | Effect |
 |-------|------|--------|
-| finalized | its record's nonce is the one the meta row carries | records apply |
-| unfinalized | no finalization happened that it knows of, and either `table_acls` holds no rules or its leader is known not to have finalized | rows are ignored |
-| unverified | rules may exist but it cannot establish them: a lost record, a restored snapshot from before table ACLs or another daemon, a meta row it was never confirmed, a leader that did not answer | nothing applies, and below DAEMON every table the rows name is refused (every table, when a row names none); logged at Error |
+| finalized | standalone or leader-follower: its record's nonce is the one the meta row carries; consistent: the FSM holds the record | records apply |
+| unfinalized | no finalization happened that it knows of, and either `table_acls` holds no rules, its leader is known not to have finalized, or (consistent) the FSM holds no record | rows are ignored |
+| unverified | rules may exist but it cannot establish them: a lost record, a restored snapshot from before table ACLs or another daemon, a leader that did not answer, a replicated meta row its leader's answer contradicts, a raft snapshot being restored | nothing applies, and below DAEMON every table the rows name is refused (every table, when a row names none or while a restore runs); logged at Error |
 
 Ignoring rows where no rule can be legitimate does not widen anything: a leader from before table
 ACLs, and a cluster that has not finalized, ignore those rows themselves. Where a rule may be
@@ -741,10 +757,11 @@ ignores all of it, as it ignores every stored record.
 Recovery is an explicit DAEMON (or local root) action, audited whether refused or done:
 `.acl unverified` lists `table_acls` with a count and digest of its rows; `.acl finalize <digest>`
 records exactly those rows as finalized -- a different digest is refused, so what is adopted is what
-was inspected -- and `.acl discard` removes its rows, logging each, and finalizes it empty. On a consistent member, `finalize` only
-records a finalization the cluster's meta row already carries, and `discard` is refused: the rows
-are every member's, and replicated ones are never removed by one node's recovery. A follower runs
-neither; it follows its leader.
+was inspected -- and `.acl discard` removes its rows, logging each, and finalizes it empty. A
+consistent member runs neither: its cluster finalizes by itself, and that empties `table_acls` of
+whatever was written before; replicated rows are never removed by one node's recovery. A follower
+runs neither either; it follows its leader, and a leader's finalize or discard ends its followers'
+replication sessions so each says hello again.
 
 Downgrading below the release that finalized is not supported, as in CockroachDB: an older daemon
 would treat `table_acls` as an ordinary table. Phase 2 adds rows (policies, RLS flags,
