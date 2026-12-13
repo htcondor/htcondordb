@@ -65,7 +65,8 @@ func compileRLS(r *ACLRecord) *compiledRLS {
 		return nil
 	}
 	c := &compiledRLS{enabled: r.RLSEnabled, forced: r.RLSForced}
-	for _, p := range r.Policies {
+	for i := range r.Policies {
+		p := r.Policies[i]
 		cp := compiledPolicy{p: p}
 		cmds, ok := policyCommands(p.Command)
 		cp.cmds = cmds
@@ -107,7 +108,12 @@ func compileRLS(r *ACLRecord) *compiledRLS {
 			cp.roles = append(cp.roles, role)
 		}
 		if len(p.Roles) == 0 {
+			// Every stored policy names its roles (PUBLIC at least); one that names none could not
+			// be read, and applies to everyone so that it admits nothing.
 			cp.public = true
+			if cp.invalid == "" {
+				cp.invalid = "names no roles"
+			}
 		}
 		c.policies = append(c.policies, cp)
 	}
@@ -120,7 +126,8 @@ func (c *compiledRLS) invalidPolicies() map[string]string {
 		return nil
 	}
 	out := map[string]string{}
-	for _, cp := range c.policies {
+	for i := range c.policies {
+		cp := &c.policies[i]
 		if cp.invalid != "" {
 			out[cp.p.Name] = cp.invalid
 		}
@@ -170,7 +177,7 @@ func (a *TableACLs) rowsFor(level Level, peer Peer, sr *storedRecord, owners []s
 	c.mu.Unlock()
 
 	id := BindIdentity{Acting: peer.Acting, Session: peer.Session}
-	rs := &dbrpc.RowSecurity{Note: rlsNote(peer, owner, c.forced)}
+	rs := &dbrpc.RowSecurity{Note: rlsNote(peer, owner)}
 	for _, i := range applies {
 		cp := &c.policies[i]
 		rp := dbrpc.RowPolicy{Name: cp.p.Name, Restrictive: cp.p.Restrictive(), Commands: cp.cmds, Invalid: cp.invalid}
@@ -198,7 +205,7 @@ func (a *TableACLs) rowsFor(level Level, peer Peer, sr *storedRecord, owners []s
 	return rs
 }
 
-func rlsNote(peer Peer, owner, forced bool) string {
+func rlsNote(peer Peer, owner bool) string {
 	who := "unauthenticated"
 	if peer.Acting.named() {
 		who = exactIdentity(peer.Acting.User)

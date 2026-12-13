@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/PelicanPlatform/classad/classad"
 )
 
 // Regressions from review: each fails on the code before its fix.
@@ -169,5 +171,77 @@ func TestPolicyScopeAsValue(t *testing.T) {
 		if _, err := CheckPolicyExpr(e); err != nil {
 			t.Errorf("%q refused: %v", e, err)
 		}
+	}
+}
+
+// TestRLSUnreadablePolicyFailsClosed: a stored policy that cannot be read -- its roles missing or
+// not a list, or the policy list not a list -- keeps the record and admits nothing, rather than
+// dropping the table's policies with the record or applying to no one.
+func TestRLSUnreadablePolicyFailsClosed(t *testing.T) {
+	for name, mangle := range map[string]func(ad *classad.ClassAd){
+		"roles missing":   func(ad *classad.ClassAd) { setPolicyAttr(t, ad, "Roles", nil) },
+		"roles not list":  func(ad *classad.ClassAd) { setPolicyAttr(t, ad, "Roles", "PUBLIC") },
+		"policies string": func(ad *classad.ClassAd) { ad.InsertAttrString("Policies", "x") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := aclService(t)
+			a := svc.ACLs()
+			seedUsers(t, svc, "unowned")
+			rec := &ACLRecord{Table: "unowned", RLSEnabled: true, Revision: 1, Policies: []Policy{
+				{Name: "all", Kind: PolicyPermissive, Command: PolicyAll, Roles: []string{PrincipalPublic}, Using: "true"}}}
+			ad := rec.Ad()
+			mangle(ad)
+			back, err := ParseACLRecord(ad)
+			if err != nil {
+				t.Fatalf("the record does not read back: %v", err)
+			}
+			if !back.RLSEnabled || len(back.Policies) == 0 {
+				t.Fatalf("read back as %+v", back)
+			}
+			if err := a.SetStored(StoredInput{Mode: StoredFinalized, Records: []*ACLRecord{back}}); err != nil {
+				t.Fatal(err)
+			}
+			if got := readUsers(t, dialPeer(t, svc, LevelWrite, authed(bobUser)), "unowned"); len(got) != 0 {
+				t.Errorf("an unreadable policy admitted %d rows", len(got))
+			}
+		})
+	}
+}
+
+// setPolicyAttr sets (nil: removes) an attribute of the record row's one policy.
+func setPolicyAttr(t *testing.T, ad *classad.ClassAd, name string, v any) {
+	t.Helper()
+	items, err := ad.EvaluateAttr("Policies").ListValue()
+	if err != nil || len(items) != 1 {
+		t.Fatalf("policies: %v", err)
+	}
+	pa, err := items[0].ClassAdValue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v == nil {
+		pa.Delete(name)
+	} else if err := pa.Set(name, v); err != nil {
+		t.Fatal(err)
+	}
+	if err := ad.Set("Policies", []*classad.ClassAd{pa}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRLSPolicyWithoutRolesFailsClosed: a record handed to the registry with a policy naming no
+// roles (never written by a statement) admits nothing, rather than applying to no one.
+func TestRLSPolicyWithoutRolesFailsClosed(t *testing.T) {
+	svc := aclService(t)
+	a := svc.ACLs()
+	seedUsers(t, svc, "unowned")
+	rec := &ACLRecord{Table: "unowned", RLSEnabled: true, Revision: 1, Policies: []Policy{
+		{Name: "all", Kind: PolicyPermissive, Command: PolicyAll, Roles: []string{PrincipalPublic}, Using: "true"},
+		{Name: "noroles", Kind: PolicyRestrictive, Command: PolicyAll, Using: "true"}}}
+	if err := a.SetStored(StoredInput{Mode: StoredFinalized, Records: []*ACLRecord{rec}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readUsers(t, dialPeer(t, svc, LevelWrite, authed(bobUser)), "unowned"); len(got) != 0 {
+		t.Errorf("a policy naming no roles left %d rows readable", len(got))
 	}
 }

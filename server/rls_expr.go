@@ -295,7 +295,11 @@ func bindNode(n ast.Expr, id BindIdentity) ast.Expr {
 		}
 		return out
 	case *ast.RecordLiteral:
-		return &ast.RecordLiteral{ClassAd: bindNode(x.ClassAd, id).(*ast.ClassAd)}
+		ca, ok := bindNode(x.ClassAd, id).(*ast.ClassAd)
+		if !ok {
+			return &ast.ErrorLiteral{} // cannot happen; a policy holds no record literal (checkPolicyNode)
+		}
+		return &ast.RecordLiteral{ClassAd: ca}
 	case *ast.ClassAd:
 		out := &ast.ClassAd{}
 		for _, a := range x.Attributes {

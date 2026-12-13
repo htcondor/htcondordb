@@ -890,8 +890,8 @@ func statementFromAd(req *classad.ClassAd) (server.ACLStatement, error) {
 	if st.Principals, err = adStrings(req, "Principals"); err != nil {
 		return st, err
 	}
-	if err := rlsFromAd(req, &st); err != nil {
-		return st, err
+	if rerr := rlsFromAd(req, &st); rerr != nil {
+		return st, rerr
 	}
 	names, err := adStrings(req, "Privileges")
 	if err != nil {

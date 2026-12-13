@@ -237,8 +237,8 @@ func TestRLSStatements(t *testing.T) {
 	wantCode(t, "ENABLE with a member not ready", err, CodeMemberNotReady)
 
 	// Refused before finalization.
-	if err := a.SetStored(StoredInput{Mode: StoredUnfinalized, Problem: "test"}); err != nil {
-		t.Fatal(err)
+	if ierr := a.SetStored(StoredInput{Mode: StoredUnfinalized, Problem: "test"}); ierr != nil {
+		t.Fatal(ierr)
 	}
 	_, err = a.Decide(enable, owner, time.Now(), nil)
 	wantCode(t, "RLS before finalization", err, CodeNotFinalized)
@@ -438,8 +438,8 @@ func TestImpersonation(t *testing.T) {
 	wantCode(t, "an entry with a host part", err, CodeBadRequest)
 	_, err = applyImp(t, a, ACLGrantImpersonate, []string{"bob@ap.example"}, "*@ap.example", as(LevelAdministrator, adminUser))
 	wantCode(t, "a glob grantee", err, CodeBadRequest)
-	if _, err := applyImp(t, a, ACLGrantImpersonate, []string{"alice@ap.example", "bob@ap.example", "carol@ap.example", "reader@ap.example", "nobody@ap.example", "iri@ap.example"}, svcUser, as(LevelAdministrator, adminUser)); err != nil {
-		t.Fatal(err)
+	if _, ierr := applyImp(t, a, ACLGrantImpersonate, []string{"alice@ap.example", "bob@ap.example", "carol@ap.example", "reader@ap.example", "nobody@ap.example", "iri@ap.example"}, svcUser, as(LevelAdministrator, adminUser)); ierr != nil {
+		t.Fatal(ierr)
 	}
 
 	// A DAEMON service acting for bob reads exactly bob's rows, and no private attribute.
@@ -464,16 +464,16 @@ func TestImpersonation(t *testing.T) {
 		}
 	}
 	// Outside the grant: refused, not served as the service.
-	if _, err := portal.QueryTable(dbrpc.WithActingUser(ctx, "eve@elsewhere.example"), "svc", "true", 0); !errors.Is(err, dbrpc.ErrActingUserRefused) {
-		t.Fatalf("acting outside the grant: %v", err)
+	if _, ierr := portal.QueryTable(dbrpc.WithActingUser(ctx, "eve@elsewhere.example"), "svc", "true", 0); !errors.Is(ierr, dbrpc.ErrActingUserRefused) {
+		t.Fatalf("acting outside the grant: %v", ierr)
 	}
-	if _, err := portal.QueryTable(dbrpc.WithActingUser(ctx, "*@ap.example"), "svc", "true", 0); !errors.Is(err, dbrpc.ErrActingUserRefused) {
-		t.Fatalf("acting for a glob: %v", err)
+	if _, ierr := portal.QueryTable(dbrpc.WithActingUser(ctx, "*@ap.example"), "svc", "true", 0); !errors.Is(ierr, dbrpc.ErrActingUserRefused) {
+		t.Fatalf("acting for a glob: %v", ierr)
 	}
 	// Acting for a user needs an IMPERSONATE grant, whoever owns the table.
 	ownerPortal := dialActing(t, svc, LevelWrite, authed(ownerUser))
-	if _, err := ownerPortal.QueryTable(bobCtx, "svc", "true", 0); !errors.Is(err, dbrpc.ErrActingUserRefused) {
-		t.Fatalf("the owner, holding no IMPERSONATE, acting: %v", err)
+	if _, ierr := ownerPortal.QueryTable(bobCtx, "svc", "true", 0); !errors.Is(ierr, dbrpc.ErrActingUserRefused) {
+		t.Fatalf("the owner, holding no IMPERSONATE, acting: %v", ierr)
 	}
 
 	// Writes are bounded by both: a WRITE-level bob through a READ-level service writes nothing.
@@ -566,12 +566,12 @@ func TestImpersonationLevelBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = svc.Close() })
-	if _, err := svc.Catalog().CreateTable("t"); err != nil {
-		t.Fatal(err)
+	if _, ierr := svc.Catalog().CreateTable("t"); ierr != nil {
+		t.Fatal(ierr)
 	}
 	a := svc.ACLs()
-	if _, err := applyImp(t, a, ACLGrantImpersonate, []string{"alice@ap.example", "bob@ap.example", "carol@ap.example", "reader@ap.example", "nobody@ap.example", "iri@ap.example"}, svcUser, as(LevelDaemon, daemonID)); err != nil {
-		t.Fatal(err)
+	if _, ierr := applyImp(t, a, ACLGrantImpersonate, []string{"alice@ap.example", "bob@ap.example", "carol@ap.example", "reader@ap.example", "nobody@ap.example", "iri@ap.example"}, svcUser, as(LevelDaemon, daemonID)); ierr != nil {
+		t.Fatal(ierr)
 	}
 	opts, ev, err := svc.actingOptions(LevelDaemon, authed(svcUser), "reader@ap.example", func(string) bool { return true })
 	if err != nil || !opts.ReadOnly || ev.Level != LevelRead {

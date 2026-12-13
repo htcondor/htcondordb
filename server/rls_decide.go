@@ -330,7 +330,7 @@ func impersonationEntry(e string) error {
 		return aclErr(CodeBadRequest, "%q: bad domain pattern: %v", e, err)
 	}
 	for _, r := range reservedDomains {
-		if m, _ := path.Match(strings.ToLower(domain), r); m {
+		if m, err := path.Match(strings.ToLower(domain), r); err != nil || m {
 			return aclErr(CodeBadRequest, "%q can name a daemon identity (@%s); an IMPERSONATE entry names users only", e, r)
 		}
 	}

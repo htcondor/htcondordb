@@ -4,14 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/htcondor/htcondordb/ha/consistent"
 	"sort"
 	"strings"
 	"sync/atomic"
 
+	"github.com/htcondor/htcondordb/ha/consistent"
+
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/hashicorp/raft"
 	"github.com/htcondor/golang-htcondor/audit"
+
 	"github.com/htcondor/htcondordb/server"
 )
 

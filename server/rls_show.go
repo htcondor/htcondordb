@@ -18,8 +18,9 @@ func writeRLS(b *strings.Builder, r *ACLRecord) {
 		return
 	}
 	t := quoteTable(r.Table)
-	for _, p := range r.Policies {
-		fmt.Fprintf(b, "%s;\n", PolicyStatement(r.Table, p))
+	for i := range r.Policies {
+		p := &r.Policies[i]
+		fmt.Fprintf(b, "%s;\n", PolicyStatement(r.Table, *p))
 		if p.UsingWritten != "" && p.UsingWritten != p.Using {
 			fmt.Fprintf(b, "--   USING as written (%s): %s\n", orClassAd(p.Dialect), oneLine(p.UsingWritten))
 		}
@@ -94,7 +95,8 @@ func (a *TableACLs) rlsLint() []LintFinding {
 		}
 		for _, cmd := range []string{PolicySelect, PolicyInsert, PolicyUpdate, PolicyDelete} {
 			covered := false
-			for _, cp := range sr.rls.policies {
+			for i := range sr.rls.policies {
+				cp := &sr.rls.policies[i]
 				if !cp.p.Restrictive() && (cp.p.Command == PolicyAll || cp.p.Command == cmd) {
 					covered = true
 				}
@@ -122,8 +124,7 @@ func (a *TableACLs) rlsCatalogRows(name string) map[string]*classad.ClassAd {
 			ad.InsertAttr(attr, t.Unix())
 		}
 	}
-	switch name {
-	case CatalogImpersonation:
+	if name == CatalogImpersonation {
 		for _, k := range sortedPrincipals(s.imps) {
 			r := s.imps[k].rec
 			if len(r.Users) == 0 {
@@ -131,7 +132,9 @@ func (a *TableACLs) rlsCatalogRows(name string) map[string]*classad.ClassAd {
 			}
 			ad := classad.New()
 			ad.InsertAttrString("Grantee", r.Grantee)
-			_ = ad.Set("Users", append([]string(nil), r.Users...))
+			if err := ad.Set("Users", append([]string(nil), r.Users...)); err != nil {
+				ad.InsertAttrString("Users", strings.Join(r.Users, ", "))
+			}
 			ad.InsertAttrString("GrantedBy", r.By)
 			at(ad, "GrantedAt", r.At)
 			rows[k] = ad
@@ -156,13 +159,16 @@ func (a *TableACLs) rlsCatalogRows(name string) map[string]*classad.ClassAd {
 			continue
 		}
 		invalid := sr.rls.invalidPolicies()
-		for _, p := range r.Policies {
+		for i := range r.Policies {
+			p := &r.Policies[i]
 			ad := classad.New()
 			ad.InsertAttrString("Table", r.Table)
 			ad.InsertAttrString("Name", p.Name)
 			ad.InsertAttrString("Kind", p.Kind)
 			ad.InsertAttrString("Command", p.Command)
-			_ = ad.Set("Roles", append([]string(nil), p.Roles...))
+			if err := ad.Set("Roles", append([]string(nil), p.Roles...)); err != nil {
+				ad.InsertAttrString("Roles", strings.Join(p.Roles, ", "))
+			}
 			ad.InsertAttrString("Using", p.Using)
 			ad.InsertAttrString("WithCheck", p.WithCheck)
 			written := p.UsingWritten

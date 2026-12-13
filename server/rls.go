@@ -18,6 +18,8 @@ import (
 const (
 	PolicyPermissive  = "permissive"
 	PolicyRestrictive = "restrictive"
+	// policyUnreadable marks a stored policy whose row could not be read (parseRLS).
+	policyUnreadable = "unreadable"
 )
 
 // Policy commands.
@@ -141,12 +143,16 @@ func (r *ACLRecord) rlsAd(ad *classad.ClassAd) {
 		return
 	}
 	pols := make([]*classad.ClassAd, 0, len(r.Policies))
-	for _, p := range r.Policies {
+	for i := range r.Policies {
+		p := &r.Policies[i]
 		pa := classad.New()
 		pa.InsertAttrString(attrPolicyName, p.Name)
 		pa.InsertAttrString(attrPolicyKind, p.Kind)
 		pa.InsertAttrString(attrCommand, p.Command)
-		_ = pa.Set(attrRoles, slices.Clone(p.Roles))
+		if err := pa.Set(attrRoles, slices.Clone(p.Roles)); err != nil {
+			// Not a list: the policy reads back as unreadable, which admits nothing (parseRLS).
+			pa.InsertAttrString(attrRoles, "")
+		}
 		pa.InsertAttrString(attrUsing, p.Using)
 		pa.InsertAttrString(attrWithCheck, p.WithCheck)
 		pa.InsertAttrString(attrUsingWritten, p.UsingWritten)
@@ -156,36 +162,51 @@ func (r *ACLRecord) rlsAd(ad *classad.ClassAd) {
 		pa.InsertAttr(attrGrantedAt, p.At.Unix())
 		pols = append(pols, pa)
 	}
-	_ = ad.Set(attrPolicies, pols)
+	if err := ad.Set(attrPolicies, pols); err != nil {
+		ad.InsertAttrString(attrPolicies, "") // reads back as one unreadable policy (parseRLS)
+	}
 }
 
 // parseRLS reads the record's row-level security state from its row. A policy that cannot be
-// read is an error: the record is then not applied (SetStored), and its table is refused.
-func (r *ACLRecord) parseRLS(ad *classad.ClassAd) error {
+// read is kept as an unreadable policy -- one that compileRLS marks invalid and that applies to
+// everyone -- so every command on the table admits nothing for sessions subject to it, rather
+// than the table losing its policies with the record.
+func (r *ACLRecord) parseRLS(ad *classad.ClassAd) {
 	r.RLSEnabled, _ = ad.EvaluateAttrBool(attrRLSEnabled)
 	r.RLSForced, _ = ad.EvaluateAttrBool(attrRLSForced)
 	r.RLSBy, _ = ad.EvaluateAttrString(attrRLSBy)
 	r.RLSAt = unixAttr(ad, attrRLSAt)
 	if _, ok := ad.Lookup(attrPolicies); !ok {
-		return nil
+		return
+	}
+	unreadable := func(name string) {
+		if name == "" {
+			name = fmt.Sprintf("unreadable_%d", len(r.Policies))
+		}
+		r.Policies = append(r.Policies, Policy{Name: name, Kind: policyUnreadable, Command: PolicyAll})
 	}
 	v := ad.EvaluateAttr(attrPolicies)
-	if !v.IsList() {
-		return fmt.Errorf("%s is not a list", attrPolicies)
+	items, err := v.ListValue()
+	if !v.IsList() || err != nil {
+		unreadable("")
+		return
 	}
-	items, _ := v.ListValue()
 	for _, it := range items {
-		pa, err := it.ClassAdValue()
-		if err != nil || pa == nil {
-			return fmt.Errorf("a policy is not a record")
+		pa, perr := it.ClassAdValue()
+		if perr != nil || pa == nil {
+			unreadable("")
+			continue
 		}
 		var p Policy
 		p.Name, _ = pa.EvaluateAttrString(attrPolicyName)
 		p.Kind, _ = pa.EvaluateAttrString(attrPolicyKind)
 		p.Command, _ = pa.EvaluateAttrString(attrCommand)
-		if p.Roles, err = stringList(pa, attrRoles); err != nil {
-			return fmt.Errorf("policy %q: %w", p.Name, err)
+		roles, rerr := stringList(pa, attrRoles)
+		if rerr != nil || len(roles) == 0 || p.Name == "" {
+			unreadable(p.Name)
+			continue
 		}
+		p.Roles = roles
 		p.Using, _ = pa.EvaluateAttrString(attrUsing)
 		p.WithCheck, _ = pa.EvaluateAttrString(attrWithCheck)
 		p.UsingWritten, _ = pa.EvaluateAttrString(attrUsingWritten)
@@ -193,12 +214,8 @@ func (r *ACLRecord) parseRLS(ad *classad.ClassAd) error {
 		p.Dialect, _ = pa.EvaluateAttrString(attrDialect)
 		p.By, _ = pa.EvaluateAttrString(attrGrantedBy)
 		p.At = unixAttr(pa, attrGrantedAt)
-		if p.Name == "" {
-			return fmt.Errorf("a policy has no name")
-		}
 		r.Policies = append(r.Policies, p)
 	}
-	return nil
 }
 
 // Ad encodes the grant as its TableACLsTable row.
@@ -206,7 +223,9 @@ func (r *ImpersonationRecord) Ad() *classad.ClassAd {
 	ad := classad.New()
 	ad.InsertAttrString(attrKind, kindImpersonate)
 	ad.InsertAttrString(attrGrantee, r.Grantee)
-	_ = ad.Set(attrUsers, slices.Clone(r.Users))
+	if err := ad.Set(attrUsers, slices.Clone(r.Users)); err != nil {
+		ad.InsertAttrString(attrUsers, "") // not a list: the grant reads back unreadable and grants nothing
+	}
 	ad.InsertAttrString(attrGrantedBy, r.By)
 	ad.InsertAttr(attrGrantedAt, r.At.Unix())
 	ad.InsertAttr(attrRevision, r.Revision)

@@ -65,8 +65,8 @@ func (p *parser) parsePolicy(verb string) (*Statement, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", what, err)
 	}
-	if err := p.expectKeyword("ON"); err != nil {
-		return nil, fmt.Errorf("%s %s: %w", what, name, err)
+	if kerr := p.expectKeyword("ON"); kerr != nil {
+		return nil, fmt.Errorf("%s %s: %w", what, name, kerr)
 	}
 	p.takeKeyword("TABLE")
 	table, err := p.parseTableName()
@@ -135,8 +135,8 @@ func (p *parser) parsePolicy(verb string) (*Statement, error) {
 // parsePolicyExpr parses `( <expr> )`: the expression is read as a WHERE clause is, and returned
 // as ClassAd text and as written.
 func (p *parser) parsePolicyExpr(what string) (expr, raw string, err error) {
-	if err := p.expectPunct("("); err != nil {
-		return "", "", fmt.Errorf("%s: %w", what, err)
+	if perr := p.expectPunct("("); perr != nil {
+		return "", "", fmt.Errorf("%s: %w", what, perr)
 	}
 	start, depth := p.pos, 1
 	for ; p.pos < len(p.toks); p.pos++ {
@@ -323,7 +323,9 @@ func (r ACLRequest) AddRowSecurityAttrs(ad *classad.ClassAd) {
 		ad.InsertAttrBool("HasCheck", r.HasCheck)
 	}
 	if len(r.Users) > 0 {
-		_ = ad.Set("Users", r.Users)
+		if err := ad.Set("Users", r.Users); err != nil {
+			ad.InsertAttrString("Users", "") // not a list: the daemon refuses the request
+		}
 	}
 }
 

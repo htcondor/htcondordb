@@ -139,8 +139,8 @@ func (r *ACLRecord) Clone() *ACLRecord {
 	c := *r
 	c.Owner = slices.Clone(r.Owner)
 	c.Policies = nil
-	for _, p := range r.Policies {
-		c.Policies = append(c.Policies, p.Clone())
+	for i := range r.Policies {
+		c.Policies = append(c.Policies, r.Policies[i].Clone())
 	}
 	if r.Grants != nil {
 		c.Grants = make(map[string]Grant, len(r.Grants))
@@ -299,9 +299,7 @@ func ParseACLRecord(ad *classad.ClassAd) (*ACLRecord, error) {
 	r.ChangedBy, _ = ad.EvaluateAttrString(attrChangedBy)
 	r.ChangedByActing, _ = ad.EvaluateAttrString(attrChangedByActing)
 	r.ChangedAt = unixAttr(ad, attrChangedAt)
-	if err := r.parseRLS(ad); err != nil {
-		return nil, fmt.Errorf("table %q: %w", r.Table, err)
-	}
+	r.parseRLS(ad)
 	return r, nil
 }
 
