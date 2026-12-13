@@ -995,13 +995,20 @@ template; §17 records each.
 ### 17.2 Decisions
 
 1. **Watch deletes (Q1):** stateless. A row the policies do not admit is delivered as a delete of
-   its key, so a subscriber may see the delete of a key it never saw. The cost is one evaluation of
-   the bound `SELECT` expression per event per subscriber. `BenchmarkWatchRowPolicy` measures about
-   75 ns for one equality policy and 0.5 µs for three, with no allocation.
+   its key.
+   - A subscriber therefore sees the key, and the time, of every change to a row it cannot see.
+     That includes a replay from a cursor, which streams every such key.
+   - Sending a delete only for a row that was visible needs each event's pre-image. `db` and
+     `collections` watch events do not carry one. Carrying it is a change to those modules (an
+     event field, filled at commit), released and pinned before dbrpc can use it.
+   - The cost is one evaluation of the bound `SELECT` expression per event per subscriber.
+     `BenchmarkWatchRowPolicy` measures about 75 ns for one equality policy and 0.5 µs for three,
+     with no allocation.
 2. **Stock policy for `jobs` and `history` (Q2):** a documented template only:
    `CREATE POLICY own_jobs ON jobs FOR SELECT USING (same_user(User, current_user()))`. Nothing is
    built in.
-3. **Clock functions (Q3):** refused (`time`, `formatTime`, `random`).
+3. **Clock functions (Q3):** refused: `time`, `formatTime`, `random`, and the attribute
+   `CurrentTime` in any scope, which the engine answers from the clock.
 4. **User functions (Q4):** refused. A policy may call only built-ins, less those that evaluate in
    another scope or read an expression (`eval`, `unparse`, `countMatches`, `evalInEachContext`,
    `textMatchAll`).
@@ -1010,46 +1017,76 @@ template; §17 records each.
    connection.
 7. **Combination.** Permissive policies are OR'd and restrictive ones AND'd. A command with no
    permissive policy admits nothing.
-   - One permissive policy is conjoined into the request's constraint as written, so its
-     equalities reach the planner.
+   - Policies and the request's constraint are each parsed on their own and combined as syntax
+     trees, never as text. A constraint that is not one complete expression is refused.
+   - One permissive policy is conjoined as written, so its equalities reach the planner.
    - Two or more are each tested `=?= true`, because ClassAd's `error || true` is `error`. They are
      then a filter, which `EXPLAIN` says.
    - `UPDATE` and `DELETE` USING also require the `SELECT` policies (§5.4).
    - WITH CHECK falls back to USING for `FOR ALL` and `FOR UPDATE`.
-8. **What a policy sees.** It is evaluated on the row as the session reads it: with sealed values
-   only under `DECRYPT`. A policy over a sealed attribute admits nothing to a session without
-   `DECRYPT`.
+8. **What a policy sees.**
+   - It is evaluated on the row as the session reads it: with sealed values only under `DECRYPT`.
+     A policy over a sealed attribute admits nothing to a session without `DECRYPT`.
+   - Every attribute a policy reads must hold a literal value: a string, number, boolean,
+     `undefined` or `error`, or a list of those. A row holding an expression there is admitted by no
+     policy, whoever wrote it, because such a value can depend on the clock, on other attributes,
+     or on what the reader may decrypt.
+   - A subject's write that leaves an expression in such an attribute is refused.
 9. **Binding.** `current_user()`, `session_user()`, `current_user_name()` and
-   `current_user_domain()` become literals. `current_user()` is `undefined` for an unauthenticated
-   session.
+   `current_user_domain()` become literals.
+   - A policy that calls one, bound for a session whose identity it needs is unauthenticated,
+     binds to `false`, so it admits nothing.
    - `same_user(A, "lit")` becomes `((A == "lit") && (substr(A, 0, n) =?= "user@"))`: a probe, then
      the exact user part.
    - `same_user(A, B)` with neither side known checks both forms and compares the user parts with
      `split`.
    - Bound sets are cached per record revision and identity, up to 4096 per record.
 10. **Fail closed.** A stored policy that fails the expression rules when it is loaded, or names
-    a role that is not `PUBLIC` or one identity, stays in the record, marked invalid. Every command it covers then admits nothing for the sessions it
-    applies to. Lint reports it, and `htcondordb_policies.Valid` is false.
-11. **Paths.**
+    a role that is not `PUBLIC` or one identity, stays in the record, marked invalid. Every
+    command it covers then admits nothing for the sessions it applies to. Lint reports it, and
+    `htcondordb_policies.Valid` is false.
+11. **Who is exempt.**
+    - DAEMON not acting is exempt.
+    - The owner is exempt unless FORCE, but only an owner entry that names one identity counts,
+      compared as HTCondor compares users. A configuration owner written as a pattern owns the
+      table, but the identities it matches are subject to its policies. Lint reports it
+      (`rls-owner-pattern`).
+    - Policy roles are compared the same way.
+12. **Paths.**
     - Every read opcode takes the `SELECT` expression into its constraint or filters per row.
-      `TestRowSecurityInventory` fails for a read opcode that does neither.
+      `TestRowSecurityInventory` fails for a read opcode that does neither, and for one that
+      `TestRowSecurityBehaviour` does not issue against a table whose hidden rows carry a marker.
     - `MatchSorted` passes the policy as the resource filter, so `LIMIT` counts admitted slots.
-    - Snapshot is refused under policies, as §5.8 says. So is `Diag`, `.stats` included, because
-      its codec and index statistics sample values; §5.8 kept `.stats`, and this is stricter.
+    - Refused under policies: Snapshot, as §5.8 says; `Diag`, `.stats` included, because its codec
+      and index statistics sample values (§5.8 kept `.stats`; this is stricter); the attribute
+      profile (`AttrTypes`), which names attributes of hidden rows; and `WatchHead`, which moves
+      with writes to them.
+    - `EXPLAIN` keeps the plan and withholds table-wide counts and estimates (`TotalAds`,
+      `EstCandidates`, `EstVisited`, probe selectivities).
     - A request whose constraint is empty reads every admitted row; without policies the store
       refuses an empty constraint.
-    - A read through a view is held to the view's policies and its base table's, evaluated on the
-      view's rows. A base policy over a column the view does not carry admits nothing.
-12. **Writes.**
-    - `Commit` judges every key against its pre-image and post-image, and one failing key fails the
-      whole commit. A key destroyed and written again in one transaction must pass both the delete
-      and the insert rules.
+    - **Views.** Until derivative inheritance exists (§17.3), a view whose base table holds the
+      session to policies is refused to it. Its rows are groups computed over every base row,
+      where neither a count nor a restrictive policy means what it means on the base. The base's
+      owner and DAEMON read it as before. Creating a view is a definition and still needs
+      `SELECT` on the base.
+13. **Writes.**
+    - A write in a transaction to a key whose committed row exists is checked when it is made,
+      before it is buffered. The row must pass `SELECT` and `UPDATE` USING, or `DELETE` for a
+      destroy, as PostgreSQL's `UPDATE` and `DELETE` never reach a row their policies hide.
+      Otherwise a transaction could write a hidden row and read its own write back.
+    - Every write refused over a row the session cannot see gets one message (`write of key "k"
+      not permitted`). It names neither the policy nor whether the write would have been an
+      update. That such a key exists is the residue PostgreSQL also has: a key conflict says so.
+    - A row the write leaves (WITH CHECK) is the session's own, and its refusal names the policy.
+    - `Commit` judges every key against its pre-image and post-image again, and one failing key
+      fails the whole commit.
     - `DeleteWhere` conjoins the `DELETE` expression, so rows it does not admit are skipped.
     - Archive appends must pass `INSERT` WITH CHECK.
-    - Server-side `INSERT ... SELECT` builds its rows first. It judges each against the target's
-      `INSERT` rules, or `UPDATE` when the target holds its key, then writes all or none. A row
-      copy under target policies holds its rows to do this, within `CopyLimits`.
-13. **Acting.**
+    - Server-side `INSERT ... SELECT` under the target's policies reads each key's row and writes
+      in one transaction, so a row another writer changes in between makes the commit conflict. A
+      row copy over the store's row limit is refused, not cut short.
+14. **Acting.**
     - The level is the lower of the service's and the user's. The user's is its `ALLOW_*` entries
       from the service's host, inside the service credential's bounding set. A user without
       `ALLOW_READ` is refused.
@@ -1060,23 +1097,36 @@ template; §17 records each.
     - A revoked `IMPERSONATE` grant takes effect on the next request: every table refuses, and
       watches end.
     - Safe mode refuses every acting request.
+    - `SET ROLE` applies in frame order: a request takes the role in force when its frame was read.
     - A transaction is used only under the identity that began it. `SET LOCAL ROLE` must come
-      before a transaction's first statement, and ends with it.
-14. **`IMPERSONATE` grants.**
+      before a transaction's first statement. When the transaction ends, the role in force before
+      it applies again.
+15. **`IMPERSONATE` grants.**
     - Each is a row `i:<grantee>` of `table_acls`, under the same finalization as table records.
       It is written only by the ACL statement path (`aclStore.write`, an ACL batch in consistent
       mode, which the FSM requires of any change to `table_acls`). Statements before
       finalization are refused with `NotFinalized`.
-    - The grantee is one `user@domain`. Entries are `user@domain` where either part may be a glob,
-      with no host part or list separator.
+    - The grantee is one `user@domain`. Each entry names one user: `user@domain`, where only the
+      domain may be a glob.
+    - An entry whose domain can match a daemon identity (`family`, `parent`, `unmapped`, `child`,
+      `execute-side`) is refused, and no connection acts for such an identity.
+    - Identities compare as HTCondor compares users (`authz.SameUser`): the user part exactly, the
+      domain without regard to case. That holds for the grantee, the users and the row key.
     - Revoking every user keeps the row, so its revision carries on.
     - Changes are journalled as `app.htcondordb.acl.impersonation.changed`. Acting decisions are
       `app.htcondordb.role.set` (first use per connection and user) and
       `app.htcondordb.role.refused`, with both identities.
-15. **Mixed versions.**
-    - `ENABLE` and `FORCE ROW LEVEL SECURITY`, and any policy change while RLS is on, are
-      read-narrowing statements for the HA gate.
-    - A table with RLS on is narrowed for the copy rules of §14.
+16. **Mixed versions.** Phase 2 is table-ACL version 2: `ACLProtocolVersion` and
+    `consistent.TableACLVersion`.
+    - A leader-follower follower whose hello states 1 is still served. It is refused the copy of
+      every table with row-level security on, and its watches of one end.
+    - Row-level security statements are refused (`MemberNotReady`) while such a follower is
+      connected.
+    - In consistent mode they are refused unless every voter, asked at its registered address,
+      states 2. A member below 2 cannot register once the cluster has finalized.
+    - `ENABLE` and `FORCE ROW LEVEL SECURITY`, and any policy change while RLS is on, are also
+      read-narrowing statements for the HA gate. A table with RLS on is narrowed for the copy rules
+      of §14.
     - An older client sees a refused row write as `ErrTableReadOnly`; a newer one also gets
       `ErrRowPolicy`.
 

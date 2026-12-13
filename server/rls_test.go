@@ -144,9 +144,10 @@ func TestIdentityFunctions(t *testing.T) {
 			t.Errorf("%s binds to %s (%v), want %s", expr, got, err, want)
 		}
 	}
+	// For a session with no proven identity a policy reading one admits nothing.
 	got, _ := BindPolicyExpr(mustCanon(t, `current_user()`), BindIdentity{Acting: Identity{User: "unauthenticated@unmapped"}})
-	if got != "undefined" {
-		t.Errorf("unauthenticated current_user() = %s", got)
+	if got != "false" {
+		t.Errorf("unauthenticated current_user() binds to %s, want false", got)
 	}
 }
 
@@ -431,13 +432,13 @@ func TestImpersonation(t *testing.T) {
 	mustApply(t, a, policyStmt(ACLCreatePolicy, "svc", "own", "ALL", `same_user(User, current_user())`, ""), owner)
 
 	// Only operators grant IMPERSONATE, to one identity, naming users.
-	_, err := applyImp(t, a, ACLGrantImpersonate, []string{"*@ap.example"}, svcUser, owner)
+	_, err := applyImp(t, a, ACLGrantImpersonate, []string{"bob@ap.example"}, svcUser, owner)
 	wantCode(t, "an owner grants IMPERSONATE", err, CodeNotOwner)
-	_, err = applyImp(t, a, ACLGrantImpersonate, []string{"*@ap.example/host"}, svcUser, as(LevelAdministrator, adminUser))
+	_, err = applyImp(t, a, ACLGrantImpersonate, []string{"bob@ap.example/host"}, svcUser, as(LevelAdministrator, adminUser))
 	wantCode(t, "an entry with a host part", err, CodeBadRequest)
-	_, err = applyImp(t, a, ACLGrantImpersonate, []string{"*@ap.example"}, "*@ap.example", as(LevelAdministrator, adminUser))
+	_, err = applyImp(t, a, ACLGrantImpersonate, []string{"bob@ap.example"}, "*@ap.example", as(LevelAdministrator, adminUser))
 	wantCode(t, "a glob grantee", err, CodeBadRequest)
-	if _, err := applyImp(t, a, ACLGrantImpersonate, []string{"*@ap.example"}, svcUser, as(LevelAdministrator, adminUser)); err != nil {
+	if _, err := applyImp(t, a, ACLGrantImpersonate, []string{"alice@ap.example", "bob@ap.example", "carol@ap.example", "reader@ap.example", "nobody@ap.example", "iri@ap.example"}, svcUser, as(LevelAdministrator, adminUser)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -521,7 +522,7 @@ func TestImpersonation(t *testing.T) {
 	}
 
 	// Revoking takes effect on the next request of a connection already acting.
-	if _, err := applyImp(t, a, ACLRevokeImpersonate, []string{"*@ap.example"}, svcUser, as(LevelAdministrator, adminUser)); err != nil {
+	if _, err := applyImp(t, a, ACLRevokeImpersonate, []string{"alice@ap.example", "bob@ap.example", "carol@ap.example", "reader@ap.example", "nobody@ap.example", "iri@ap.example"}, svcUser, as(LevelAdministrator, adminUser)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := portal.QueryTable(ctx, "svc", "true", 0); !errors.Is(err, dbrpc.ErrTableNotReadable) {
@@ -529,7 +530,7 @@ func TestImpersonation(t *testing.T) {
 	}
 
 	// Safe mode refuses acting outright.
-	if _, err := applyImp(t, a, ACLGrantImpersonate, []string{"*@ap.example"}, svcUser, as(LevelAdministrator, adminUser)); err != nil {
+	if _, err := applyImp(t, a, ACLGrantImpersonate, []string{"alice@ap.example", "bob@ap.example", "carol@ap.example", "reader@ap.example", "nobody@ap.example", "iri@ap.example"}, svcUser, as(LevelAdministrator, adminUser)); err != nil {
 		t.Fatal(err)
 	}
 	cfg := a.Config()
@@ -569,7 +570,7 @@ func TestImpersonationLevelBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := svc.ACLs()
-	if _, err := applyImp(t, a, ACLGrantImpersonate, []string{"*@ap.example"}, svcUser, as(LevelDaemon, daemonID)); err != nil {
+	if _, err := applyImp(t, a, ACLGrantImpersonate, []string{"alice@ap.example", "bob@ap.example", "carol@ap.example", "reader@ap.example", "nobody@ap.example", "iri@ap.example"}, svcUser, as(LevelDaemon, daemonID)); err != nil {
 		t.Fatal(err)
 	}
 	opts, ev, err := svc.actingOptions(LevelDaemon, authed(svcUser), "reader@ap.example", func(string) bool { return true })
@@ -590,7 +591,7 @@ func TestImpersonationSubset(t *testing.T) {
 	owner := as(LevelWrite, ownerUser)
 	mustApply(t, a, rlsStmt(ACLRLS, "svc", func(st *ACLStatement) { st.RLS = RLSEnable }), owner)
 	mustApply(t, a, policyStmt(ACLCreatePolicy, "svc", "own", "ALL", `same_user(User, current_user()) || N > 3`, ""), owner)
-	if _, err := applyImp(t, a, ACLGrantImpersonate, []string{"*@ap.example"}, svcUser, as(LevelAdministrator, adminUser)); err != nil {
+	if _, err := applyImp(t, a, ACLGrantImpersonate, []string{"alice@ap.example", "bob@ap.example", "carol@ap.example", "reader@ap.example", "nobody@ap.example", "iri@ap.example"}, svcUser, as(LevelAdministrator, adminUser)); err != nil {
 		t.Fatal(err)
 	}
 	portal := dialActing(t, svc, LevelDaemon, authed(svcUser))
@@ -642,7 +643,7 @@ func TestImpersonationNeedsBothPrivileges(t *testing.T) {
 	svc := aclService(t)
 	a := svc.ACLs()
 	admin := as(LevelAdministrator, adminUser)
-	if _, err := applyImp(t, a, ACLGrantImpersonate, []string{"*@ap.example"}, svcUser, admin); err != nil {
+	if _, err := applyImp(t, a, ACLGrantImpersonate, []string{"alice@ap.example", "bob@ap.example", "carol@ap.example", "reader@ap.example", "nobody@ap.example", "iri@ap.example"}, svcUser, admin); err != nil {
 		t.Fatal(err)
 	}
 	// bob holds every privilege on "unowned"; the service holds none.

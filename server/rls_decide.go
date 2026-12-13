@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -315,12 +316,23 @@ type ImpersonationChange struct {
 func impersonationEntry(e string) error {
 	user, domain, ok := strings.Cut(e, "@")
 	if !ok || user == "" || domain == "" || strings.Contains(domain, "@") {
-		return aclErr(CodeBadRequest, "%q is not a user entry; write user@domain, either part a glob ('*@example.org')", e)
+		return aclErr(CodeBadRequest, "%q is not a user entry; write user@domain (the domain may be a glob)", e)
 	}
 	if strings.ContainsFunc(e, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune(",/()!", r)
+		return unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune(",/()!\\", r)
 	}) {
 		return aclErr(CodeBadRequest, "%q holds a separator, a host part or a network; an IMPERSONATE entry names users only", e)
+	}
+	if strings.ContainsAny(user, "*?[]") {
+		return aclErr(CodeBadRequest, "%q has a pattern in its user part; an IMPERSONATE entry names each user", e)
+	}
+	if _, err := path.Match(domain, ""); err != nil {
+		return aclErr(CodeBadRequest, "%q: bad domain pattern: %v", e, err)
+	}
+	for _, r := range reservedDomains {
+		if m, _ := path.Match(strings.ToLower(domain), r); m {
+			return aclErr(CodeBadRequest, "%q can name a daemon identity (@%s); an IMPERSONATE entry names users only", e, r)
+		}
 	}
 	return nil
 }
@@ -356,7 +368,7 @@ func (a *TableACLs) DecideImpersonation(st ACLStatement, caller ACLCaller, now t
 		}
 	}
 	var before *ImpersonationRecord
-	if si := s.imps[strings.ToLower(grantee)]; si != nil {
+	if si := s.imps[identityKey(grantee)]; si != nil {
 		before = si.rec.Clone()
 	}
 	rec := before.Clone()
@@ -365,7 +377,7 @@ func (a *TableACLs) DecideImpersonation(st ACLStatement, caller ACLCaller, now t
 	}
 	changed := false
 	for _, u := range st.Users {
-		i := slices.IndexFunc(rec.Users, func(x string) bool { return strings.EqualFold(x, u) })
+		i := slices.IndexFunc(rec.Users, func(x string) bool { return identityKey(x) == identityKey(u) })
 		switch {
 		case st.Kind == ACLGrantImpersonate && i < 0:
 			rec.Users = append(rec.Users, u)

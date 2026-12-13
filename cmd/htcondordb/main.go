@@ -681,6 +681,7 @@ func run() error {
 	aclCtl := &aclController{svc: svc, store: aclStore, audit: d.Audit(), log: d.Slog(), members: aclMembersReg,
 		now: time.Now}
 	aclCtl.narrowGate = ha.aclNarrowGate(aclMembersReg)
+	aclCtl.rlsGate = ha.aclRLSGate(aclMembersReg)
 	registerACLControl(srv, aclCtl)
 	svc.SetRoleHook(roleAuditor(d.Audit(), d.Slog().Info))
 

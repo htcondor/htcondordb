@@ -556,14 +556,20 @@ func (s *Service) RegisterOn(srv *cedarserver.Server) {
 // handleSession serves one authenticated CEDAR connection as a dbrpc multiplex,
 // scoped to the connection's effective authorization level.
 func (s *Service) handleSession(ctx context.Context, c *cedarserver.Conn) error {
-	return s.serveConn(ctx, c, false)
+	return s.serveConn(ctx, c, false, 0)
 }
 
 // ServeReplica serves c, a DBReplicate connection whose replication hello the HA layer has
 // already exchanged and accepted, as a dbrpc multiplex marked as an identified replica
 // (SessionInfo.Replica).
 func (s *Service) ServeReplica(ctx context.Context, c *cedarserver.Conn) error {
-	return s.serveConn(ctx, c, true)
+	return s.serveConn(ctx, c, true, 0)
+}
+
+// ServeReplicaVersion is ServeReplica for a follower whose hello stated table-ACL version v
+// (SessionInfo.ReplicaACLVersion).
+func (s *Service) ServeReplicaVersion(ctx context.Context, c *cedarserver.Conn, v int) error {
+	return s.serveConn(ctx, c, true, v)
 }
 
 // LevelAndPeer returns the level a CEDAR connection is served at and who it is.
@@ -572,7 +578,7 @@ func (s *Service) LevelAndPeer(c *cedarserver.Conn) (Level, Peer) {
 	return level, PeerOf(c)
 }
 
-func (s *Service) serveConn(ctx context.Context, c *cedarserver.Conn, replica bool) error {
+func (s *Service) serveConn(ctx context.Context, c *cedarserver.Conn, replica bool, replicaVersion int) error {
 	level, allowed := s.effectiveLevel(c)
 	if level != allowed {
 		// Debug, once per connection: the Info line below already says which level the session
@@ -581,7 +587,7 @@ func (s *Service) serveConn(ctx context.Context, c *cedarserver.Conn, replica bo
 			"remote", c.RemoteAddr, "user", peerUser(c), "allow_level", allowed.String(),
 			"level", level.String(), "limits", c.AuthorizationLimits())
 	}
-	opts, closeHooks := s.SessionOptions(SessionInfo{Peer: PeerOf(c), Level: level, Replica: replica})
+	opts, closeHooks := s.SessionOptions(SessionInfo{Peer: PeerOf(c), Level: level, Replica: replica, ReplicaACLVersion: replicaVersion})
 	defer closeHooks()
 	// Names the connection for diagnostics only: it is what a per-query log line and a
 	// slow-query exemplar report as the user who ran the expensive query. Authorization
@@ -705,6 +711,9 @@ type SessionInfo struct {
 	// Replica is a DBReplicate connection: a follower that identified itself in a replication
 	// hello the HA layer accepted.
 	Replica bool
+	// ReplicaACLVersion is the table-ACL version that follower stated in its hello (0 when not
+	// known): below RLSProtocolVersion it does not enforce row-level security.
+	ReplicaACLVersion int
 }
 
 // SetSessionHook sets a function called for each DBSession and DBReplicate connection as it

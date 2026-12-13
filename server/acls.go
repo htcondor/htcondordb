@@ -542,7 +542,7 @@ func (a *TableACLs) access(level Level, peer Peer, table string, match matchFunc
 		// Read directly only at DAEMON; every other session reads the catalog tables.
 		out.Select, out.Decrypt = false, false
 	}
-	out.Rows = a.rowsFor(level, peer, sr, ownerM, match)
+	out.Rows = a.rowsFor(level, peer, sr, owner)
 	switch {
 	case reserved:
 		// a new table may not take a reserved name

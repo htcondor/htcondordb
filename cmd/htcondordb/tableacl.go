@@ -617,7 +617,10 @@ type aclController struct {
 	// narrowGate refuses a statement that narrows reads while a member has not announced ACL
 	// support. Nil admits.
 	narrowGate func() error
-	now        func() time.Time
+	// rlsGate refuses a row-level security statement while a member does not enforce row-level
+	// security. Nil admits.
+	rlsGate func() error
+	now     func() time.Time
 }
 
 // handle answers one request from peer at level. localRoot is an FS session on this host as root
@@ -837,6 +840,15 @@ func (ac *aclController) execute(st server.ACLStatement, caller server.ACLCaller
 			return nil, &server.ACLError{Code: server.CodeNotLeader, Msg: "not the raft leader (" + err.Error() + "); leader: " + addr}
 		}
 		ac.store.reload()
+	}
+	if server.IsRowSecurityKind(st.Kind) && ac.rlsGate != nil {
+		// Before the decision, not only for statements that narrow: a member that does not enforce
+		// row-level security would serve a table's rows without any of it.
+		if mode, _ := acls.Finalization(); mode == server.StoredFinalized {
+			if err := ac.rlsGate(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	changes, err := acls.Decide(st, caller, ac.now(), ac.narrowGate)
 	if err != nil {

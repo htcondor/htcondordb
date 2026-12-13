@@ -363,4 +363,10 @@ func Reserved(name string) bool {
 
 // ACLProtocolVersion is what the daemon advertises as HTCondorDBTableACL: the version of the
 // DBTableACL request/response protocol it serves.
-const ACLProtocolVersion = 1
+//
+// 1 is owners, privileges and finalization; 2 adds row-level security and impersonation. A member
+// or follower that states 1 enforces table privileges but not policies.
+const ACLProtocolVersion = 2
+
+// RLSProtocolVersion is the first ACLProtocolVersion that enforces row-level security.
+const RLSProtocolVersion = 2

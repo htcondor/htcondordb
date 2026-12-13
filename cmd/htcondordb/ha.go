@@ -58,6 +58,9 @@ type haRuntime struct {
 	// members is HTCONDORDB_HA_MEMBERS: the identities of this cluster's HTCondorDB daemons. Empty,
 	// the HA control operations admit any DAEMON peer, and table ACLs are not finalized in HA.
 	members *server.Identities
+	// askVoter asks a raft voter, at its registered address, its table-ACL state; set by
+	// raftACLLoop.
+	askVoter *voterAsker
 }
 
 // knobHAMembers names the cluster's HTCondorDB daemons.
@@ -121,7 +124,7 @@ func detectHA(cfg *config.Config) (*haRuntime, error) {
 	if mode == "" {
 		mode = modeStandalone
 	}
-	h := &haRuntime{mode: mode}
+	h := &haRuntime{mode: mode, askVoter: &voterAsker{}}
 	members, err := server.ParseIdentities(splitEntries(getStr(cfg, knobHAMembers)))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", knobHAMembers, err)
@@ -333,7 +336,8 @@ func (h *haRuntime) registerReplicate(srv *cedarserver.Server, svc *server.Servi
 		if !ok {
 			return nil
 		}
-		return svc.ServeReplica(hctx, c)
+		v, _ := req.EvaluateAttrInt(attrHelloVersion)
+		return svc.ServeReplicaVersion(hctx, c, int(v))
 	}, "DAEMON")
 }
 

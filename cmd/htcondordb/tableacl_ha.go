@@ -52,6 +52,10 @@ type aclMembers struct {
 	// helloGen counts the times the leader's finalization changed under its identified replicas
 	// (dropReplicas); a replica session opened under an earlier one is ended so it re-hellos.
 	helloGen atomic.Uint64
+	// oldReplicas are the identified replicas whose hello stated a table-ACL version below
+	// server.RLSProtocolVersion (under mu): row-level security statements are refused while one
+	// is connected (rlsGate).
+	oldReplicas map[*replConn]struct{}
 }
 
 // replConn is one DAEMON connection.
@@ -84,7 +88,7 @@ func copyOp(op string) bool {
 // narrowed, and has its watches end when a table it watches becomes narrowed.
 func (m *aclMembers) sessionHook(info server.SessionInfo) server.ConnHooks {
 	if info.Replica {
-		return m.replicaHooks()
+		return m.replicaHooks(info)
 	}
 	if info.Level != server.LevelDaemon || inProcessChild(info.Peer) {
 		return server.ConnHooks{}
@@ -121,8 +125,13 @@ func (m *aclMembers) sessionHook(info server.SessionInfo) server.ConnHooks {
 // replicaHooks end an identified replica's session once the leader's finalization changes under it
 // (dropReplicas): its watches end and its reads are refused, so the follower reconnects and its
 // new hello carries the new finalization.
-func (m *aclMembers) replicaHooks() server.ConnHooks {
+func (m *aclMembers) replicaHooks(info server.SessionInfo) server.ConnHooks {
 	gen := m.helloGen.Load()
+	old := info.ReplicaACLVersion < server.RLSProtocolVersion
+	var rc *replConn
+	if old {
+		rc = m.addOldReplica(info.Peer)
+	}
 	return server.ConnHooks{
 		Access: func(inner func(string) dbrpc.TableAccess) func(string) dbrpc.TableAccess {
 			return func(table string) dbrpc.TableAccess {
@@ -130,7 +139,17 @@ func (m *aclMembers) replicaHooks() server.ConnHooks {
 				if m.helloGen.Load() != gen {
 					return dbrpc.TableAccess{Version: acc.Version ^ 0x4e110}
 				}
+				if old && m.acls.RLSEnabled(table) {
+					// It would serve the table's rows without its policies: not copied to it, and a
+					// watch opened before row-level security was enabled ends.
+					return dbrpc.TableAccess{Version: acc.Version ^ 0x2715}
+				}
 				return acc
+			}
+		},
+		Close: func() {
+			if rc != nil {
+				m.removeOldReplica(rc)
 			}
 		},
 	}
@@ -220,7 +239,7 @@ func (h *haRuntime) replicateHello(req *classad.ClassAd, level server.Level, pee
 	if !h.isMember(level, peer) {
 		return fail(resp, "DBReplicate is for this cluster's HTCondorDB followers ("+knobHAMembers+")"), false
 	}
-	if v, _ := req.EvaluateAttrInt(attrHelloVersion); v < server.ACLProtocolVersion {
+	if v, _ := req.EvaluateAttrInt(attrHelloVersion); v < minHelloACLVersion {
 		return fail(resp, "the hello states no table-ACL support"), false
 	}
 	mode, nonce := server.StoredUnfinalized, ""
@@ -267,6 +286,9 @@ func (h *haRuntime) raftACLLoop(ctx context.Context, cfg *config.Config, coord *
 			return consistent.VoterACL{}, err
 		}
 		return consistent.ParseACLState(resp)
+	}
+	if h.askVoter != nil {
+		h.askVoter.p.Store(&ask)
 	}
 	for {
 		h.raftACLRound(coord, ask)

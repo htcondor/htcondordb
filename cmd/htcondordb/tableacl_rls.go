@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/htcondor/htcondordb/ha/consistent"
+	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/hashicorp/raft"
@@ -162,4 +165,100 @@ func roleAuditor(rec audit.AppRecorder, logf func(msg string, args ...any)) func
 				"level", ev.Level.String(), "reason", strings.TrimSpace(ev.Reason))
 		}
 	}
+}
+
+// minHelloACLVersion is the oldest table-ACL version a follower's replication hello may state. A
+// follower at 1 enforces table privileges but not row-level security: it is served, is refused
+// the copy of every table with row-level security on, and blocks row-level security statements
+// while it is connected (aclMembers.rlsGate).
+const minHelloACLVersion = 1
+
+func (m *aclMembers) addOldReplica(peer server.Peer) *replConn {
+	rc := &replConn{peer: peer}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.oldReplicas == nil {
+		m.oldReplicas = map[*replConn]struct{}{}
+	}
+	m.oldReplicas[rc] = struct{}{}
+	return rc
+}
+
+func (m *aclMembers) removeOldReplica(rc *replConn) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.oldReplicas, rc)
+}
+
+// rlsGate refuses a row-level security statement while an identified replica that does not
+// enforce row-level security is connected.
+func (m *aclMembers) rlsGate() error {
+	m.mu.Lock()
+	var old []string
+	for rc := range m.oldReplicas {
+		old = append(old, memberName(rc.peer))
+	}
+	m.mu.Unlock()
+	if len(old) == 0 {
+		return nil
+	}
+	sort.Strings(old)
+	return &server.ACLError{Code: server.CodeMemberNotReady, Msg: fmt.Sprintf(
+		"a follower that does not enforce row-level security is replicating from this node, so row-level "+
+			"security statements are refused: %s; upgrade it first", strings.Join(old, ", "))}
+}
+
+// aclRLSGate is the mixed-version gate for row-level security statements: every connected
+// identified replica (leader-follower leader), or every raft voter (consistent), must enforce
+// row-level security. Older members still connect; the statements wait for them.
+func (h *haRuntime) aclRLSGate(members *aclMembers) func() error {
+	return func() error {
+		switch {
+		case h.olderFollowersConnect():
+			if err := members.narrowGate(); err != nil {
+				return err
+			}
+			return members.rlsGate()
+		case h.mode == modeConsistent && h.coord != nil:
+			return h.votersRLSGate()
+		}
+		return nil
+	}
+}
+
+// votersRLSGate asks every raft voter its table-ACL version and refuses unless each enforces
+// row-level security.
+func (h *haRuntime) votersRLSGate() error {
+	var ask *func(addr string) (consistent.VoterACL, error)
+	if h.askVoter != nil {
+		ask = h.askVoter.p.Load()
+	}
+	if ask == nil {
+		return &server.ACLError{Code: server.CodeMemberNotReady, Msg: "the raft voters have not been asked their table-ACL version yet"}
+	}
+	var old []string
+	for id, addr := range h.coord.VoterAddrs() {
+		if id == h.coord.NodeID() {
+			continue
+		}
+		v, err := (*ask)(addr)
+		if err != nil {
+			old = append(old, fmt.Sprintf("%s (did not answer: %v)", id, err))
+			continue
+		}
+		if v.Version < server.RLSProtocolVersion {
+			old = append(old, fmt.Sprintf("%s (table-ACL version %d)", id, v.Version))
+		}
+	}
+	if len(old) == 0 {
+		return nil
+	}
+	sort.Strings(old)
+	return &server.ACLError{Code: server.CodeMemberNotReady, Msg: "a raft voter does not enforce row-level security, so " +
+		"row-level security statements are refused: " + strings.Join(old, ", ") + "; upgrade it first"}
+}
+
+// voterAsker holds how a raft leader asks a voter its table-ACL state (set by raftACLLoop).
+type voterAsker struct {
+	p atomic.Pointer[func(addr string) (consistent.VoterACL, error)]
 }

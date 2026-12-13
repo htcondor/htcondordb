@@ -78,6 +78,20 @@ func (a *TableACLs) rlsLint() []LintFinding {
 		if !sr.rls.enabled {
 			continue
 		}
+		if m := a.owners.snap.Load().idents[k]; m != nil {
+			var patterns []string
+			for _, e := range m.entries {
+				if !singleIdentity(e) {
+					patterns = append(patterns, e)
+				}
+			}
+			if len(patterns) > 0 {
+				out = append(out, LintFinding{Table: table, Check: "rls-owner-pattern",
+					Message: tableKnob(table, "_OWNER") + " names " + strings.Join(patterns, ", ") +
+						", which is not one identity: sessions matching it own the table but are subject to its row-level security",
+					Fix: "name each owner as user@domain in " + tableKnob(table, "_OWNER") + ", if they should read every row"})
+			}
+		}
 		for _, cmd := range []string{PolicySelect, PolicyInsert, PolicyUpdate, PolicyDelete} {
 			covered := false
 			for _, cp := range sr.rls.policies {

@@ -2,8 +2,14 @@ package repl
 
 import (
 	"fmt"
+	"net"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/PelicanPlatform/classad/db"
+	"github.com/PelicanPlatform/classad/dbrpc"
 )
 
 func TestParseRowSecurityStatements(t *testing.T) {
@@ -116,4 +122,64 @@ func FuzzParseRowSecurity(f *testing.F) {
 			t.Fatalf("%q -> %q: %+v vs %+v", s, st.ACL.Render(), a, b)
 		}
 	})
+}
+
+// TestSetLocalRoleRestores: SET LOCAL ROLE lasts until the transaction ends, and then the role in
+// force before it applies again -- not the connection's own identity.
+func TestSetLocalRoleRestores(t *testing.T) {
+	cat, err := db.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.CreateTable("t"); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var acting []string
+	s := dbrpc.NewServerCatalog(cat)
+	cp, sp := net.Pipe()
+	opts := dbrpc.ServeOptions{
+		Act: func(user string) (dbrpc.ServeOptions, error) { return dbrpc.ServeOptions{}, nil },
+		QueryLog: func(q dbrpc.QueryLog) {
+			mu.Lock()
+			acting = append(acting, q.ActingUser)
+			mu.Unlock()
+		},
+	}
+	go func() { _ = s.ServeConnOpts(dbrpc.NewStreamConn(sp), opts) }()
+	c := dbrpc.NewClient(dbrpc.NewStreamConn(cp), dbrpc.WithPeerSessionAttrs(s.SessionAttrs()))
+	defer func() { c.Close(); s.Close(); cat.Close() }()
+	e := NewExecutor(c, ExecConfig{})
+	last := func() string {
+		for range 200 {
+			mu.Lock()
+			n := len(acting)
+			var v string
+			if n > 0 {
+				v = acting[n-1]
+			}
+			mu.Unlock()
+			if n > 0 {
+				mu.Lock()
+				acting = nil
+				mu.Unlock()
+				return v
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("no query was logged")
+		return ""
+	}
+	mustExec(t, e, "SET ROLE 'alice@x'")
+	mustExec(t, e, "SELECT * FROM t")
+	if got := last(); got != "alice@x" {
+		t.Fatalf("after SET ROLE: acting %q", got)
+	}
+	mustExec(t, e, "BEGIN")
+	mustExec(t, e, "SET LOCAL ROLE 'bob@x'")
+	mustExec(t, e, "ROLLBACK")
+	mustExec(t, e, "SELECT * FROM t")
+	if got := last(); got != "alice@x" {
+		t.Fatalf("after the SET LOCAL ROLE transaction ended: acting %q, want alice@x again", got)
+	}
 }

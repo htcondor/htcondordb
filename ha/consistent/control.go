@@ -97,7 +97,9 @@ func BuildRegisterRequest(id, addr string) *classad.ClassAd {
 }
 
 // TableACLVersion is the table-ACL version this build enforces, as members announce it.
-const TableACLVersion = 1
+//
+// 2 adds row-level security: a member below it does not apply policies to the reads it serves.
+const TableACLVersion = 2
 
 // BuildApplyRequest builds a write-batch submission request.
 func BuildApplyRequest(b *Batch) (*classad.ClassAd, error) {

@@ -227,6 +227,8 @@ type Executor struct {
 	// was SET LOCAL ROLE, reset when the transaction ends (rls.go).
 	role      string
 	localRole bool
+	// prevRole is the role SET LOCAL ROLE replaced, put back when its transaction ends.
+	prevRole string
 
 	// Explicit-transaction state, set by BEGIN and cleared by COMMIT/ROLLBACK. txActive
 	// is the flag BEGIN sets; tx is the server-side transaction, opened lazily on the

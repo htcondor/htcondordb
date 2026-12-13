@@ -2,10 +2,13 @@ package server
 
 import (
 	"fmt"
+	"path"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/PelicanPlatform/classad/dbrpc"
+	"github.com/htcondor/golang-htcondor/authz"
 )
 
 // How a table's row-level security reaches a connection: the stored policies compiled once per
@@ -30,7 +33,7 @@ type compiledPolicy struct {
 	using  string // canonical, or "" for none
 	check  string
 	public bool
-	roles  []*identityMatcher
+	roles  []string // user@domain identities, compared as authz.SameUser compares them
 	// invalid says why the policy cannot be applied: it failed the expression rules when it was
 	// loaded (a function this build does not have, say). Its commands then admit no row for a
 	// connection it applies to.
@@ -92,8 +95,7 @@ func compileRLS(r *ACLRecord) *compiledRLS {
 				cp.public = true
 				continue
 			}
-			m, err := newIdentityMatcher([]string{role})
-			if err != nil || !singleIdentity(role) {
+			if !singleIdentity(role) {
 				// It matches nobody, and the policy admits nothing for anyone: a restrictive one
 				// may have been meant for everyone it could have named.
 				if cp.invalid == "" {
@@ -102,7 +104,7 @@ func compileRLS(r *ACLRecord) *compiledRLS {
 				cp.public = true
 				continue
 			}
-			cp.roles = append(cp.roles, m)
+			cp.roles = append(cp.roles, role)
 		}
 		if len(p.Roles) == 0 {
 			cp.public = true
@@ -134,7 +136,7 @@ func (p Peer) IsActing() bool { return p.Acting != p.Session }
 // has none enabled, for a DAEMON session not acting for anyone, and for the table's owner unless
 // FORCE (§5.5). The owner check reads the acting identity: a service acting for a user is not the
 // owner for that request.
-func (a *TableACLs) rowsFor(level Level, peer Peer, sr *storedRecord, ownerM *identityMatcher, match matchFunc) *dbrpc.RowSecurity {
+func (a *TableACLs) rowsFor(level Level, peer Peer, sr *storedRecord, owners []string) *dbrpc.RowSecurity {
 	if sr == nil || sr.rls == nil || !sr.rls.enabled {
 		return nil
 	}
@@ -142,7 +144,7 @@ func (a *TableACLs) rowsFor(level Level, peer Peer, sr *storedRecord, ownerM *id
 	if level == LevelDaemon && !acting {
 		return nil
 	}
-	owner := ownerM != nil && match(ownerM)
+	owner := isExactOwner(peer.Acting, owners)
 	if owner && !sr.rls.forced {
 		return nil
 	}
@@ -151,8 +153,8 @@ func (a *TableACLs) rowsFor(level Level, peer Peer, sr *storedRecord, ownerM *id
 	for i := range c.policies {
 		cp := &c.policies[i]
 		ok := cp.public
-		for _, m := range cp.roles {
-			ok = ok || match(m)
+		for _, r := range cp.roles {
+			ok = ok || sameIdentity(peer.Acting, r)
 		}
 		if ok {
 			applies = append(applies, i)
@@ -218,31 +220,31 @@ func rlsNote(peer Peer, owner, forced bool) string {
 // --- impersonation grants ---
 
 type storedImp struct {
-	rec   *ImpersonationRecord
-	users *identityMatcher
+	rec *ImpersonationRecord
 }
 
 func compileImpersonations(in []*ImpersonationRecord, bad []string) (map[string]*storedImp, []string) {
 	out := map[string]*storedImp{}
 	for _, r := range in {
-		if len(r.Users) == 0 {
-			// Every user revoked: the row stays, so its revision carries on, and names nobody.
-			out[strings.ToLower(r.Grantee)] = &storedImp{rec: r}
-			continue
+		var kept []string
+		for _, u := range r.Users {
+			if err := impersonationEntry(u); err != nil {
+				bad = append(bad, fmt.Sprintf("impersonation grant to %q: entry %q ignored: %v", r.Grantee, u, err))
+				continue
+			}
+			kept = append(kept, u)
 		}
-		m, err := newIdentityMatcher(r.Users)
-		if err != nil {
-			bad = append(bad, fmt.Sprintf("impersonation grant to %q: %v", r.Grantee, err))
-			continue
-		}
-		out[strings.ToLower(r.Grantee)] = &storedImp{rec: r, users: m}
+		rc := *r
+		rc.Users = kept
+		// A grant whose users were all revoked stays, so its revision carries on, and names nobody.
+		out[identityKey(r.Grantee)] = &storedImp{rec: &rc}
 	}
 	return out, bad
 }
 
 // Impersonation returns the stored IMPERSONATE grant to grantee, or nil.
 func (a *TableACLs) Impersonation(grantee string) *ImpersonationRecord {
-	if si := a.stored.Load().imps[strings.ToLower(grantee)]; si != nil {
+	if si := a.stored.Load().imps[identityKey(grantee)]; si != nil {
 		return si.rec.Clone()
 	}
 	return nil
@@ -275,8 +277,11 @@ func (a *TableACLs) MayImpersonate(session Identity, user string) error {
 	if !singleIdentity(user) {
 		return fmt.Errorf("%q is not one identity; an acting user is written user@domain", user)
 	}
-	si := s.imps[strings.ToLower(exactIdentity(session.User))]
-	if si == nil || si.users == nil || !si.users.admitsIdentity(Identity{User: user, Authenticated: true}, "") {
+	if reservedDomain(user) {
+		return fmt.Errorf("%s is a daemon identity; no connection acts for it", user)
+	}
+	si := s.imps[identityKey(exactIdentity(session.User))]
+	if si == nil || !impersonationCovers(si.rec.Users, user) {
 		return fmt.Errorf("%s holds no IMPERSONATE grant naming %s", exactIdentity(session.User), user)
 	}
 	return nil
@@ -284,9 +289,68 @@ func (a *TableACLs) MayImpersonate(session Identity, user string) error {
 
 // impersonationVersion changes whenever session's IMPERSONATE grant does.
 func (a *TableACLs) impersonationVersion(session Identity) uint64 {
-	si := a.stored.Load().imps[strings.ToLower(exactIdentity(session.User))]
+	si := a.stored.Load().imps[identityKey(exactIdentity(session.User))]
 	if si == nil {
 		return 0x51
 	}
 	return uint64(si.rec.Revision)<<8 | 0x52
+}
+
+// RLSEnabled reports whether table has row-level security enabled in an applied stored record.
+func (a *TableACLs) RLSEnabled(table string) bool {
+	if !a.Enforced() {
+		return false
+	}
+	s := a.stored.Load()
+	if s.mode != StoredFinalized {
+		return false
+	}
+	sr := s.records[foldTable(table)]
+	return sr != nil && sr.rec.RLSEnabled
+}
+
+// sameIdentity reports whether id is the one identity entry names (user@domain), as HTCondor
+// compares two fully qualified users: the user part exactly, the domain without regard to case.
+func sameIdentity(id Identity, entry string) bool {
+	return id.named() && singleIdentity(entry) && authz.SameUser(exactIdentity(id.User), entry)
+}
+
+// isExactOwner reports whether id is one of owners, each of which counts only when it names one
+// identity. An owner entry that is a pattern, a list or carries a host part (possible only from
+// configuration) owns the table but does not exempt anyone from its row-level security.
+func isExactOwner(id Identity, owners []string) bool {
+	for _, o := range owners {
+		if sameIdentity(id, o) {
+			return true
+		}
+	}
+	return false
+}
+
+// impersonationCovers reports whether one of entries names user: the user parts equal, exactly,
+// and the domain matching the entry's, which may be a glob, without regard to case.
+func impersonationCovers(entries []string, user string) bool {
+	u, d, ok := strings.Cut(user, "@")
+	if !ok {
+		return false
+	}
+	for _, e := range entries {
+		eu, ed, ok := strings.Cut(e, "@")
+		if !ok || eu != u {
+			continue
+		}
+		if m, err := path.Match(strings.ToLower(ed), strings.ToLower(d)); err == nil && m {
+			return true
+		}
+	}
+	return false
+}
+
+// reservedDomains are the domains of HTCondor's own daemon identities: no grant names them, and
+// no connection acts for one.
+var reservedDomains = []string{"family", "parent", "unmapped", "child", "execute-side"}
+
+func reservedDomain(id string) bool {
+	_, d, _ := strings.Cut(id, "@")
+	return slices.Contains(reservedDomains, strings.ToLower(d))
 }

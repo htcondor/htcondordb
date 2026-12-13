@@ -81,6 +81,10 @@ func checkPolicyNode(n ast.Expr, depth int) error {
 		*ast.UndefinedLiteral, *ast.ErrorLiteral:
 		return nil
 	case *ast.AttributeReference:
+		if strings.EqualFold(x.Name, "CurrentTime") {
+			// The engine answers CurrentTime from the clock when the row does not define it.
+			return fmt.Errorf("%s reads the clock; a policy must be pure and deterministic", x.String())
+		}
 		switch x.Scope {
 		case ast.NoScope, ast.MyScope:
 			return nil
@@ -180,11 +184,68 @@ func BindPolicyExpr(canon string, id BindIdentity) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	usesActing, usesSession := identityUses(e.AST())
+	if (usesActing && !id.Acting.named()) || (usesSession && !id.Session.named()) {
+		// An identity function for a session with no proven identity: the policy admits nothing
+		// rather than comparing a row with undefined, which =!= and isUndefined() would admit.
+		return "false", nil
+	}
 	b := bindNode(e.AST(), id)
 	if err := checkPolicyNode(b, 0); err != nil {
 		return "", err
 	}
 	return printExpr(b), nil
+}
+
+// identityUses reports whether e calls an identity function of the acting identity
+// (current_user and its parts) and of the session's (session_user).
+func identityUses(e ast.Expr) (acting, session bool) {
+	var walk func(n ast.Expr)
+	walk = func(n ast.Expr) {
+		switch x := n.(type) {
+		case *ast.FunctionCall:
+			switch strings.ToLower(x.Name) {
+			case fnCurrentUser, fnCurrentUserName, fnCurrentUserDomain:
+				acting = true
+			case fnSessionUser:
+				session = true
+			}
+			for _, a := range x.Args {
+				walk(a)
+			}
+		case *ast.ParenExpr:
+			walk(x.Inner)
+		case *ast.UnaryOp:
+			walk(x.Expr)
+		case *ast.BinaryOp:
+			walk(x.Left)
+			walk(x.Right)
+		case *ast.ConditionalExpr:
+			walk(x.Condition)
+			walk(x.TrueExpr)
+			walk(x.FalseExpr)
+		case *ast.ElvisExpr:
+			walk(x.Left)
+			walk(x.Right)
+		case *ast.SelectExpr:
+			walk(x.Record)
+		case *ast.SubscriptExpr:
+			walk(x.Container)
+			walk(x.Index)
+		case *ast.ListLiteral:
+			for _, el := range x.Elements {
+				walk(el)
+			}
+		case *ast.RecordLiteral:
+			walk(x.ClassAd)
+		case *ast.ClassAd:
+			for _, a := range x.Attributes {
+				walk(a.Value)
+			}
+		}
+	}
+	walk(e)
+	return acting, session
 }
 
 func identityLiteral(id Identity) ast.Expr {

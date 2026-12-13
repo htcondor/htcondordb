@@ -355,26 +355,31 @@ and `current_user()`, `session_user()`, `current_user_name()`,
 `current_user_domain()` and `same_user(a, b)`, HTCondor's comparison of two
 `user@domain` names. It may not read the clock, call `eval()` or a user
 function, or refer to `TARGET.` or `PARENT.`. A stored policy that a later build
-cannot apply admits no rows; lint reports it.
+cannot apply admits no rows; lint reports it. Every attribute a policy reads must
+hold a literal value: a row holding an expression there is admitted by no policy,
+and a write that would leave one, by a session subject to the policies, is
+refused.
 
-DAEMON sessions are not subject to row-level security, and neither is the
-table's owner unless `ALTER TABLE ... FORCE ROW LEVEL SECURITY`. ADMINISTRATOR
+DAEMON sessions are not subject to row-level security, and neither is an
+owner named as one identity unless `ALTER TABLE ... FORCE ROW LEVEL SECURITY`. ADMINISTRATOR
 is. Reads, aggregates, top-K, joins (each side under its own table), matches,
-time travel, archives, views (also under their base table) and Flight SQL all
+time travel, archives and Flight SQL all
 answer from the admitted rows; a watch delivers a row that leaves the view as a
 delete. A write whose row fails a policy is refused as a write to a read-only
-table, naming the policy. A snapshot and `.stats` of a table are refused to a
-session subject to its policies.
+table, naming the policy. A snapshot, `.stats`, the attribute profile and the
+watch head of a table, and any view over it, are refused to a session subject to
+its policies.
 
 ### Acting for a user
 
 ```sql
-GRANT IMPERSONATE ON USERS '*@example.org' TO 'portal@example.org';   -- ADMINISTRATOR or DAEMON
+GRANT IMPERSONATE ON USERS 'alice@example.org', 'bob@example.org' TO 'portal@example.org';   -- ADMINISTRATOR or DAEMON
 SET ROLE 'alice@example.org';     -- on the portal's connection
 RESET ROLE;
 ```
 
-A service holding `IMPERSONATE` may run requests as the users its entries name:
+Each entry names one user (only its domain may be a glob), and none may name a
+daemon identity. A service holding `IMPERSONATE` may run requests as the users its entries name:
 `SET [LOCAL] ROLE` in the REPL, or per request with the Go client's
 `dbrpc.WithActingUser`. Such a request is checked against the user: its level
 is the lower of the service's and the user's, it holds a privilege only when

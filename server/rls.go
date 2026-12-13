@@ -85,7 +85,19 @@ func (r *ImpersonationRecord) Clone() *ImpersonationRecord {
 const impKeyPrefix = "i:"
 
 // ImpersonationKey is the TableACLsTable row key of grantee's impersonation grant.
-func ImpersonationKey(grantee string) string { return impKeyPrefix + strings.ToLower(grantee) }
+// The user part keeps its case and the domain folds, as HTCondor compares identities
+// (authz.SameUser): alice@x and Alice@x are two users with two grants.
+func ImpersonationKey(grantee string) string { return impKeyPrefix + identityKey(grantee) }
+
+// identityKey is user@domain with the domain folded: one spelling per identity as authz.SameUser
+// tells them apart.
+func identityKey(id string) string {
+	user, domain, ok := strings.Cut(id, "@")
+	if !ok {
+		return id
+	}
+	return user + "@" + strings.ToLower(domain)
+}
 
 // IsImpersonationKey reports whether a TableACLsTable row key is an impersonation grant's.
 func IsImpersonationKey(k string) bool { return strings.HasPrefix(k, impKeyPrefix) }

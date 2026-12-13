@@ -272,6 +272,9 @@ func (e *Executor) execRole(st *Statement) (*Result, error) {
 		e.role = ""
 		return &Result{Note: "role reset"}, nil
 	}
+	if r.Local && !e.localRole {
+		e.prevRole = e.role // restored when the transaction ends
+	}
 	e.role = r.User
 	if r.Local {
 		e.localRole = true
@@ -286,7 +289,12 @@ func (e *Executor) endLocalRole(ctx context.Context) {
 		return
 	}
 	e.localRole = false
-	e.role = ""
+	prev := e.prevRole
+	e.prevRole, e.role = "", prev
+	if prev != "" {
+		_ = e.c.SetRole(ctx, prev) //nolint:errcheck // the next request fails visibly if the role stuck
+		return
+	}
 	_ = e.c.ResetRole(ctx) //nolint:errcheck // the next request fails visibly if the role stuck
 }
 
