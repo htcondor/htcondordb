@@ -421,7 +421,7 @@ func run() error {
 	}
 
 	// Table ACLs: table_acls is the daemon's from start-up, whatever it holds, so no session
-	// writes it; its records apply only when its adoption token is this daemon's.
+	// writes it; its records apply only once this node has finalized table ACLs (aclStore.read).
 	dropStrayCatalogTables(svc.Catalog(), d.Slog())
 	aclStore := newACLStore(svc.Catalog(), svc.ACLs(), dbDir, d.Slog())
 	aclStore.role = ha.aclRole
@@ -429,8 +429,8 @@ func run() error {
 	if oerr := claimACLTable(svc.Owners()); oerr != nil {
 		return oerr
 	}
-	// A restored table_acls is adopted only when its rows are sealed under this daemon's key: a
-	// snapshot from before table ACLs, or from a daemon with another key, is not.
+	// A restored table_acls applies only when its meta row carries this daemon's finalization: a
+	// snapshot from before table ACLs, or from another daemon, does not.
 	aclEnf := &aclEnforcement{acls: svc.ACLs(), audit: d.Audit(), log: d.Slog()}
 	if aerr := aclEnf.apply(cfg); aerr != nil {
 		return aerr

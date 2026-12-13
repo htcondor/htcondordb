@@ -245,9 +245,7 @@ func (h *haRuntime) startFollower(ctx context.Context, d *daemon.Daemon, cfg *co
 	return nil
 }
 
-// observeReplicated hands a replicated row to the schedule trust store. A table_acls row is not
-// handed to anything: its seal, checked against the key the leader gave this follower, is what
-// says who wrote it (aclStore.read).
+// observeReplicated hands a replicated row to the schedule trust store.
 func (h *haRuntime) observeReplicated(table, key string, ad *classad.ClassAd) error {
 	if h.scheduleTrust == nil {
 		return nil

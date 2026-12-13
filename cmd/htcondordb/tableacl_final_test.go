@@ -30,7 +30,7 @@ func clientACLRows(t *testing.T, meta *classad.ClassAd) map[string]*classad.Clas
 	if meta == nil {
 		meta = classad.New()
 		meta.InsertAttrString("Kind", "meta")
-		meta.InsertAttrString("AdoptionToken", "0123456789abcdef0123456789abcdef")
+		meta.InsertAttrString("Nonce", "0123456789abcdef0123456789abcdef")
 	}
 	rec := &server.ACLRecord{Table: "secrets", Grants: map[string]server.Grant{
 		server.PrincipalPublic: {Privileges: server.PrivSelect},
