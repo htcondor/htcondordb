@@ -305,7 +305,7 @@ hello -- an older follower -- is refused the copy of every table whose reads
 are narrowed, and while one is connected the leader refuses statements that
 narrow reads. The daemon's own children (exporters, as `condor@parent` or
 `condor@family`) are not counted, and a standalone daemon or consistent cluster
-gates no copier.
+gates no copier: run a leader with followers in leader-follower mode.
 
 New tables may not take a name beginning `htcondordb_`, or `table_acls`.
 Existing tables with such a name keep working and are listed by lint.

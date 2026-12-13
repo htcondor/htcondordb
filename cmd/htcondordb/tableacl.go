@@ -132,6 +132,9 @@ type aclStore struct {
 	caughtUp func() bool
 	// loading is set while an FSM snapshot is being restored: nothing below DAEMON is served.
 	loading atomic.Bool
+	// sawFinal is set once a follower's replicated table_acls has carried a finalized meta row: from
+	// then on a leader that answers as one from before table ACLs is not believed.
+	sawFinal atomic.Bool
 
 	reloadMu sync.Mutex
 	// lastState is the state last logged, so a standing one is logged once.
@@ -274,6 +277,9 @@ func (s *aclStore) read() server.StoredInput {
 		return s.readMember(c)
 	}
 	if s.role() == roleFollower {
+		if nonce != "" {
+			s.sawFinal.Store(true)
+		}
 		if w := s.leader.Load(); w.known && w.mode == server.StoredFinalized && w.nonce == nonce && nonce != "" && marker != nonce {
 			if err := s.marker.store(nonce); err != nil {
 				s.log.Error("table ACLs: recording the leader's finalization", "err", err.Error())
@@ -296,10 +302,10 @@ func (s *aclStore) read() server.StoredInput {
 		switch {
 		case c.empty():
 			return server.StoredInput{Mode: server.StoredUnfinalized, Problem: "the leader has not reported finalization"}
-		case w.known && w.mode == server.StoredUnfinalized && nonce != "":
-			// The leader says it has no table ACLs, yet what it replicated says it finalized them:
-			// believe neither.
-			return unverified("the leader reports no finalization, but " + server.TableACLsTable + " carries one")
+		case w.known && w.mode == server.StoredUnfinalized && (nonce != "" || s.sawFinal.Load()):
+			// The leader says it has no table ACLs, yet what it replicated says, or said, it
+			// finalized them: believe neither.
+			return unverified("the leader reports no finalization, but " + server.TableACLsTable + " carries or carried one")
 		case w.known && w.mode == server.StoredUnfinalized:
 			return server.StoredInput{Mode: server.StoredUnfinalized,
 				Problem: "the leader has not finalized table ACLs; the rows replicated from it are ignored, as it ignores them"}

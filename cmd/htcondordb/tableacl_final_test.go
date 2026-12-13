@@ -714,3 +714,29 @@ func TestACLFollowerNoWideWindow(t *testing.T) {
 func bobSelects(n *aclNode, table string) bool {
 	return n.svc.ACLs().AccessFor(server.LevelRead, peerOf(aclBob))(table).Select
 }
+
+// TestACLFollowerKeepsLeadersFinalization: a follower whose leader answers the hello as one from
+// before table ACLs (a standalone daemon does) fails closed once table_acls has carried a
+// finalized meta row, and stays closed while table_acls holds rules without one -- as when the
+// leader rewrites the meta row -- rather than ignoring those rules.
+func TestACLFollowerKeepsLeadersFinalization(t *testing.T) {
+	f := newFollowerNode(t, t.TempDir())
+	f.store.setLeaderWord(helloFailed(&security.AuthorizationError{ReturnCode: "CMD_NOT_FOUND"}))
+	nonce, _ := newNonce()
+	writeRow(t, f.svc, server.TableACLsTable, server.ACLMetaKey, finalMetaAd(nonce, time.Time{}).MarshalOld())
+	rec := &server.ACLRecord{Table: "secrets", Grants: map[string]server.Grant{}, Revision: 1}
+	writeRow(t, f.svc, server.TableACLsTable, server.ACLKey("secrets"), rec.Ad().MarshalOld())
+	writeRow(t, f.svc, "secrets", "k", `Owner = "alice"`)
+	f.store.reload()
+	wantMode(t, "finalized meta row from a leader without DBReplicate", f, server.StoredUnverified)
+	wantSecretsClosed(t, "finalized meta row from a leader without DBReplicate", f)
+	d, _ := f.svc.Catalog().Table(server.TableACLsTable)
+	tx := d.Begin()
+	tx.DestroyClassAd(server.ACLMetaKey)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	f.store.reload()
+	wantMode(t, "rules without the meta row", f, server.StoredUnverified)
+	wantSecretsClosed(t, "rules without the meta row", f)
+}

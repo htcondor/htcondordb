@@ -708,9 +708,10 @@ finalization:
 - **A leader-follower follower** takes its configured leader's word: it opens each replication
   session on `DBReplicate` with a hello stating its table-ACL version, and the leader answers with
   its own state and nonce. The follower records the nonce once the replicated meta row carries it.
-  A `CMD_NOT_FOUND` from the leader's address means a leader from before table ACLs, and its rows
-  are ignored -- unless the replicated meta row says the table was finalized, which contradicts it,
-  and the follower fails closed. A CEDAR client does not learn the server's identity (HTCondor's
+  A `CMD_NOT_FOUND` from the leader's address means a leader from before table ACLs (or a
+  standalone daemon, which does not serve `DBReplicate`), and its rows are ignored -- unless the
+  replicated `table_acls` carries, or since the follower started has carried, a finalized meta row,
+  which contradicts it, and the follower fails closed. A CEDAR client does not learn the server's identity (HTCondor's
   clients do not either), so the follower binds the hello to its configured leader's address and
   cannot check that address against `HTCONDORDB_HA_MEMBERS`; likewise the raft leader trusts the
   `aclstate` answer from a voter's registered address. Where every daemon of a pool shares one
@@ -865,6 +866,12 @@ and the record's `ChangedBy`/`ChangedAt`/`Revision` remain.
   at DAEMON are unaffected. A consistent cluster finalizes only when every voter supports table ACLs
   and refuses older members afterwards, so it needs no such gate. Write-side rules need no gate:
   writes go to the leader.
+  A standalone daemon gates no copier either. An ACL-aware follower pointed at one gets
+  `CMD_NOT_FOUND` for its hello and, once the replicated meta row shows finalization, fails closed
+  on the tables the rules name (§12.1). An older follower pointed at one is not refused: on a
+  standalone daemon every DAEMON session reads every table, and an older follower's session is
+  indistinguishable from those, so gating it would refuse them too. Followers need a leader running
+  in leader-follower mode.
 - **Federation.** ACLs are per daemon, so hub and spokes upgrade independently.
 - **Backup and restore to an older version.** A snapshot includes `table_acls`. A release without
   ACL support treats it as a table and enforces only config owners; read-side rules have no older
