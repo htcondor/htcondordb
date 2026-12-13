@@ -872,6 +872,12 @@ and the record's `ChangedBy`/`ChangedAt`/`Revision` remain.
   standalone daemon every DAEMON session reads every table, and an older follower's session is
   indistinguishable from those, so gating it would refuse them too. Followers need a leader running
   in leader-follower mode.
+- **Leader-follower ordering across tables.** `table_acls` is replicated ahead of every other table
+  when a session starts, but afterwards each table streams on its own. A statement that narrows a
+  table's reads followed by a write to that table can reach a follower write-first; until the
+  follower applies the `table_acls` change, the new rows are served under the earlier rule. The
+  window is the replication lag between the two streams, and only rows written after the statement
+  are in it.
 - **Federation.** ACLs are per daemon, so hub and spokes upgrade independently.
 - **Backup and restore to an older version.** A snapshot includes `table_acls`. A release without
   ACL support treats it as a table and enforces only config owners; read-side rules have no older
