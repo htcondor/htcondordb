@@ -9,10 +9,10 @@ go 1.26.0
 toolchain go1.27.0
 
 require (
-	github.com/PelicanPlatform/classad v0.54.2-0.20261212234052-a9ab615ec810
+	github.com/PelicanPlatform/classad v0.54.2-0.20261213001335-37c116af7e24
 	github.com/PelicanPlatform/classad/collections v0.54.1
 	github.com/PelicanPlatform/classad/db v0.54.1
-	github.com/PelicanPlatform/classad/dbrpc v0.54.2-0.20261212234052-a9ab615ec810
+	github.com/PelicanPlatform/classad/dbrpc v0.54.2-0.20261213001335-37c116af7e24
 	github.com/htcondor/cedar v0.7.24
 	github.com/htcondor/golang-htcondor v0.31.0
 	github.com/htcondor/htcondordb v0.0.0
