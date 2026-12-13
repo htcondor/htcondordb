@@ -444,7 +444,8 @@ Meta-commands:
   .views                list materialized views
   .schedules            list scheduled roll-ups and their status (CREATE SCHEDULE)
   .acl <table>          a table's owner and privileges, as the statements that recreate them
-  .acl finalize         (DAEMON) keep the stored table ACLs this daemon cannot establish
+  .acl unverified       (DAEMON) list table_acls, with a digest of its rows
+  .acl finalize <digest> (DAEMON) keep the rows that digest names, which this daemon cannot establish
   .acl discard          (DAEMON) remove them; see docs/authorization.md
   .access explain <identity>[/host] <table> [op]
                         what an identity may do to a table, and the rule that decides it

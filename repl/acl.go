@@ -33,7 +33,8 @@ type ACLSpec struct {
 
 // ACLRequest is what ExecConfig.ACLControl carries to the daemon.
 type ACLRequest struct {
-	// Action is "grant", "revoke", "owner", "show", "explain", "finalize" or "discard".
+	// Action is "grant", "revoke", "owner", "show", "explain", "unverified", "finalize" or
+	// "discard".
 	Action     string
 	Tables     []string
 	Privileges []string
@@ -48,6 +49,8 @@ type ACLRequest struct {
 	Identity string
 	Host     string
 	Op       string
+	// Digest, for finalize: the digest `.acl unverified` reported for the rows being kept.
+	Digest string
 }
 
 // ACLResponse is the daemon's answer.
@@ -297,31 +300,42 @@ func (e *Executor) ExplainAccess(identity, table, op string) (string, error) {
 	return resp.Text, err
 }
 
-// RecoverACLs runs a table-ACL recovery action ("finalize" or "discard") on the daemon.
-func (e *Executor) RecoverACLs(action string) (string, error) {
+// RecoverACLs runs a table-ACL recovery action on the daemon: "unverified" (list table_acls),
+// "finalize" (keep it; digest is what "unverified" reported) or "discard".
+func (e *Executor) RecoverACLs(action, digest string) (string, error) {
 	if e.aclCtl == nil {
 		return "", ErrACLUnsupported
 	}
-	resp, err := e.aclCtl(ACLRequest{Action: action})
+	resp, err := e.aclCtl(ACLRequest{Action: action, Digest: digest})
+	if resp.Text != "" {
+		return resp.Text, err
+	}
 	return resp.Note, err
 }
 
-// showACL is `.acl <table>`, and the recovery actions `.acl finalize` and `.acl discard` (a table
-// with one of those names is shown by quoting it).
+// showACL is `.acl <table>`, and the recovery actions `.acl unverified`, `.acl finalize <digest>`
+// and `.acl discard` (a table with one of those names is shown by quoting it).
 func (s *session) showACL(console io.Writer, arg string) {
 	table := strings.TrimSpace(arg)
 	if table == "" {
-		fmt.Fprintln(console, "usage: .acl <table> | .acl finalize | .acl discard")
+		fmt.Fprintln(console, "usage: .acl <table> | .acl unverified | .acl finalize <digest> | .acl discard")
 		return
 	}
-	if a := strings.ToLower(table); a == "finalize" || a == "discard" {
-		note, err := s.exec.RecoverACLs(a)
-		if err != nil {
-			fmt.Fprintf(console, "error: %v\n", err)
+	if f := strings.Fields(table); len(f) > 0 {
+		switch a := strings.ToLower(f[0]); a {
+		case "unverified", "finalize", "discard":
+			digest := ""
+			if len(f) > 1 {
+				digest = f[1]
+			}
+			out, err := s.exec.RecoverACLs(a, digest)
+			if err != nil {
+				fmt.Fprintf(console, "error: %v\n", err)
+				return
+			}
+			fmt.Fprint(s.out, strings.TrimSuffix(out, "\n")+"\n")
 			return
 		}
-		fmt.Fprintln(s.out, note)
-		return
 	}
 	table = strings.Trim(table, `"`)
 	text, err := s.exec.ShowACL(table)

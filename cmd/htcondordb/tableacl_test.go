@@ -115,7 +115,7 @@ func aclAd(r repl.ACLRequest) *classad.ClassAd {
 		}
 	}
 	for name, v := range map[string]string{"OwnerTo": r.OwnerTo, "Statement": r.Statement, "Table": r.Table,
-		"Identity": r.Identity, "Op": r.Op} {
+		"Identity": r.Identity, "Op": r.Op, "Digest": r.Digest} {
 		if v != "" {
 			req.InsertAttrString(name, v)
 		}

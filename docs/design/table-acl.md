@@ -730,9 +730,10 @@ ACLs, and a cluster that has not finalized, ignore those rows themselves. Where 
 legitimate but cannot be established, the node fails closed. `HTCONDORDB_ACL_ENFORCE = false`
 ignores all of it, as it ignores every stored record.
 
-Recovery is an explicit DAEMON (or local root) action, audited: `.acl finalize` records the
-`table_acls` a node holds as finalized after an administrator has inspected it, and `.acl discard`
-removes its rows, logging each, and finalizes it empty. On a consistent member, `finalize` only
+Recovery is an explicit DAEMON (or local root) action, audited whether refused or done:
+`.acl unverified` lists `table_acls` with a count and digest of its rows; `.acl finalize <digest>`
+records exactly those rows as finalized -- a different digest is refused, so what is adopted is what
+was inspected -- and `.acl discard` removes its rows, logging each, and finalizes it empty. On a consistent member, `finalize` only
 records a finalization the cluster's meta row already carries, and `discard` is refused: the rows
 are every member's, and replicated ones are never removed by one node's recovery. A follower runs
 neither; it follows its leader.

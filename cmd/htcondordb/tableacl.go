@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -583,11 +586,25 @@ func (ac *aclController) handle(req *classad.ClassAd, peer server.Peer, level se
 		resp.InsertAttrBool("Ok", true)
 		resp.InsertAttrString("Text", text)
 		return resp
-	case actionFinalize, actionDiscard:
+	case actionUnverified:
 		if level != server.LevelDaemon && !localRoot {
-			return failCode(resp, server.CodeNotOwner, action+" needs DAEMON or a local root session")
+			return failCode(resp, server.CodeNotOwner, "listing "+server.TableACLsTable+" needs DAEMON or a local root session")
 		}
-		note, err := ac.recoverACLs(action, server.ACLCaller{Level: level, Peer: peer, LocalRoot: localRoot})
+		n, digest, text := ac.store.rows()
+		resp.InsertAttrBool("Ok", true)
+		resp.InsertAttrString("Text", fmt.Sprintf("%s-- %d row(s), digest %s\n", text, n, digest))
+		return resp
+	case actionFinalize, actionDiscard:
+		caller := server.ACLCaller{Level: level, Peer: peer, LocalRoot: localRoot}
+		var note string
+		var err error
+		if level != server.LevelDaemon && !localRoot {
+			err = &server.ACLError{Code: server.CodeNotOwner, Msg: action + " needs DAEMON or a local root session"}
+		} else {
+			digest, _ := req.EvaluateAttrString("Digest")
+			note, err = ac.recoverACLs(action, caller, digest)
+		}
+		ac.recordRecovery(action, caller, note, err)
 		if err != nil {
 			ae := server.AsACLError(err)
 			return failCode(resp, ae.Code, ae.Error())
@@ -626,10 +643,12 @@ func (ac *aclController) handle(req *classad.ClassAd, peer server.Peer, level se
 	return resp
 }
 
-// Recovery actions for a table_acls this node cannot establish (`.acl finalize`, `.acl discard`).
+// Recovery actions for a table_acls this node cannot establish (`.acl unverified`, `.acl finalize
+// <digest>`, `.acl discard`).
 const (
-	actionFinalize = "finalize"
-	actionDiscard  = "discard"
+	actionUnverified = "unverified"
+	actionFinalize   = "finalize"
+	actionDiscard    = "discard"
 )
 
 // auditACLRecovery records a recovery action.
@@ -644,7 +663,7 @@ const auditACLRecovery = "app.htcondordb.acl.recovery"
 //     writer, since on a cluster the rules are every member's and a member's copy is replicated.
 //
 // A follower takes its leader's table ACLs and runs neither.
-func (ac *aclController) recoverACLs(action string, caller server.ACLCaller) (string, error) {
+func (ac *aclController) recoverACLs(action string, caller server.ACLCaller, digest string) (string, error) {
 	store := ac.store
 	if ok, leader := store.writes(); !ok {
 		msg := "this node does not take ACL statements"
@@ -678,20 +697,60 @@ func (ac *aclController) recoverACLs(action string, caller server.ACLCaller) (st
 		}
 		note = fmt.Sprintf("%d row(s) of %s discarded; table ACLs finalized empty", n, server.TableACLsTable)
 	default:
+		// Finalizing adopts whatever table_acls holds, so it takes the digest of exactly what the
+		// administrator inspected (.acl unverified).
+		n, want, _ := store.rows()
+		if digest != want {
+			return "", &server.ACLError{Code: server.CodeBadRequest, Msg: fmt.Sprintf("%s holds %d row(s), digest %s; "+
+				"inspect them with .acl unverified, then run .acl finalize %s to keep them", server.TableACLsTable, n, want, want)}
+		}
 		if err := store.finalizeLocked(true); err != nil {
 			return "", err
 		}
-		note = server.TableACLsTable + " finalized as it stands"
+		note = fmt.Sprintf("%s finalized as it stands (%d row(s), digest %s)", server.TableACLsTable, n, want)
 	}
 	store.reload()
+	return note, nil
+}
+
+// recordRecovery audits a recovery action, done or refused.
+func (ac *aclController) recordRecovery(action string, caller server.ACLCaller, note string, err error) {
 	e := audit.NewAppEvent(auditACLRecovery, caller.Peer.Session.User)
 	e.Time = ac.now()
 	e.Peer = caller.Peer.Addr
-	e.Outcome = audit.OutcomeSuccess
 	e.Details = map[string]any{"Action": action, "Note": note, "Level": caller.Level.String(), "LocalRoot": caller.LocalRoot}
+	if err != nil {
+		ae := server.AsACLError(err)
+		e.Outcome, e.Reason, e.Error = audit.OutcomeDenied, ae.Code, ae.Msg
+		ac.log.Info("table ACLs: recovery refused", "action", action, "code", ae.Code, "err", ae.Msg,
+			"session_user", caller.Peer.Session.User)
+	} else {
+		e.Outcome = audit.OutcomeSuccess
+		ac.log.Warn("table ACLs: recovery", "action", action, "note", note, "session_user", caller.Peer.Session.User)
+	}
 	ac.audit.RecordApp(context.Background(), e)
-	ac.log.Warn("table ACLs: recovery", "action", action, "note", note, "session_user", caller.Peer.Session.User)
-	return note, nil
+}
+
+// rows lists every row of table_acls, as `.acl unverified` shows them, with their count and a
+// digest naming exactly that content.
+func (s *aclStore) rows() (n int, digest, text string) {
+	h := sha256.New()
+	var b strings.Builder
+	if d, ok := s.cat.Table(server.TableACLsTable); ok {
+		keys := d.Keys()
+		slices.Sort(keys)
+		for _, k := range keys {
+			ad, ok := d.LookupClassAd(k)
+			if !ok {
+				continue
+			}
+			row := ad.String()
+			h.Write([]byte(k + "\x00" + row + "\n"))
+			fmt.Fprintf(&b, "%s\t%s\n", k, row)
+			n++
+		}
+	}
+	return n, hex.EncodeToString(h.Sum(nil)[:8]), b.String()
 }
 
 // execute decides and writes one statement, serialized against every other.

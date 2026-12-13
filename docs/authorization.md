@@ -286,9 +286,10 @@ not answer the hello -- applies none of its rules, refuses below DAEMON every
 table they name, logs at Error, and reports it in `htcondordb_acl_lint`. Rows a
 client wrote into `table_acls` where no rule can be legitimate (a cluster that
 has not finalized, a leader from before table ACLs) are ignored, as that leader
-ignores them. To recover, a DAEMON or local root session runs `.acl finalize`
-(keep the rows after inspecting them) or `.acl discard` (remove them, each
-logged). A consistent member only records a finalization its cluster already
+ignores them. To recover, a DAEMON or local root session lists the rows with
+`.acl unverified` (they end with a count and a digest), then runs
+`.acl finalize <digest>` to keep exactly those rows, or `.acl discard` to remove
+them, each logged. Every recovery attempt, refused or not, is audited. A consistent member only records a finalization its cluster already
 carries, and does not discard. Downgrading below the release that finalized is
 not supported.
 

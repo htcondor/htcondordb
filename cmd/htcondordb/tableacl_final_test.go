@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/PelicanPlatform/classad/dbrpc"
 	"github.com/htcondor/cedar/security"
 	"github.com/htcondor/cedar/stream"
+	"github.com/htcondor/golang-htcondor/audit"
 
 	"github.com/htcondor/htcondordb/ha/consistent"
 	"github.com/htcondor/htcondordb/ha/leaderfollower"
@@ -131,8 +133,8 @@ func TestACLClientWrittenBeforeUpgrade(t *testing.T) {
 	if acc := n.svc.ACLs().AccessFor(server.LevelRead, peerOf(aclBob))("secrets"); !acc.Select || acc.Decrypt {
 		t.Errorf("after discard bob's access to secrets is %+v, want the default", acc)
 	}
-	if len(n.rec.of(auditACLRecovery)) != 1 {
-		t.Error("the discard was not audited")
+	if ev := n.rec.of(auditACLRecovery); len(ev) != 2 || ev[0].Outcome != audit.OutcomeDenied || ev[1].Outcome != audit.OutcomeSuccess {
+		t.Errorf("the refused and the accepted discard were not both audited: %+v", ev)
 	}
 	n.mustRun(t, "GRANT SELECT ON other TO PUBLIC", aclDmn, server.LevelDaemon)
 }
@@ -152,7 +154,27 @@ func TestACLLostMarkerFailsClosed(t *testing.T) {
 	n2 := newACLNode(t, dir, true)
 	wantMode(t, "marker lost", n2, server.StoredUnverified)
 	wantSecretsClosed(t, "marker lost", n2)
-	resp := n2.ctl.handle(aclAd(repl.ACLRequest{Action: actionFinalize}), peerOf(aclDmn), server.LevelDaemon, false)
+	// Finalizing adopts what is there, so it needs the digest of the rows shown for inspection.
+	list := n2.ctl.handle(aclAd(repl.ACLRequest{Action: actionUnverified}), peerOf(aclDmn), server.LevelDaemon, false)
+	text, _ := list.EvaluateAttrString("Text")
+	if !strings.Contains(text, server.ACLKey("secrets")) || !strings.Contains(text, "row(s), digest ") {
+		t.Fatalf(".acl unverified shows %q", text)
+	}
+	digest := text[strings.LastIndex(text, "digest ")+len("digest "):]
+	digest = strings.TrimSpace(digest)
+	if resp := n2.ctl.handle(aclAd(repl.ACLRequest{Action: actionUnverified}), peerOf(aclBob), server.LevelAdministrator, false); okAd(resp) {
+		t.Error("ADMINISTRATOR listed table_acls")
+	}
+	for _, d := range []string{"", "0000000000000000"} {
+		resp := n2.ctl.handle(aclAd(repl.ACLRequest{Action: actionFinalize, Digest: d}), peerOf(aclDmn), server.LevelDaemon, false)
+		if okAd(resp) {
+			t.Fatalf("finalize with digest %q was accepted", d)
+		}
+	}
+	if refused := n2.rec.of(auditACLRecovery); len(refused) != 2 || refused[0].Outcome != audit.OutcomeDenied {
+		t.Errorf("refused recovery attempts were not audited: %+v", refused)
+	}
+	resp := n2.ctl.handle(aclAd(repl.ACLRequest{Action: actionFinalize, Digest: digest}), peerOf(aclDmn), server.LevelDaemon, false)
 	if ok, _ := resp.EvaluateAttrBool("Ok"); !ok {
 		t.Fatalf("finalize: %s", resp)
 	}
@@ -611,4 +633,9 @@ func TestACLCopyGateOnlyWhereOlderFollowersConnect(t *testing.T) {
 			}
 		})
 	}
+}
+
+func okAd(ad *classad.ClassAd) bool {
+	ok, _ := ad.EvaluateAttrBool("Ok")
+	return ok
 }
