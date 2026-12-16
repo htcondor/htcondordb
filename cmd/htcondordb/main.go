@@ -464,7 +464,7 @@ func run() error {
 
 	// The audit journal daemon.New opened ($(LOG)/HtcondordbAuditLog unless HTCONDORDB_AUDIT_LOG
 	// says otherwise): record this socket's security events in it and serve it over AUDIT_READ.
-	serveAudit(srv, d.Audit())
+	serveAudit(srv, d.Audit(), policyPtr.Load)
 
 	// Command-socket listener: the inherited shared-port endpoint under
 	// condor_master, else a plain TCP bind.

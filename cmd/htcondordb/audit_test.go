@@ -14,6 +14,7 @@ import (
 	"github.com/htcondor/cedar/commands"
 	"github.com/htcondor/cedar/security"
 	"github.com/htcondor/golang-htcondor/audit"
+	"github.com/htcondor/golang-htcondor/authz"
 	"github.com/htcondor/golang-htcondor/config"
 	"github.com/htcondor/golang-htcondor/daemon"
 	"github.com/htcondor/golang-htcondor/logging"
@@ -22,7 +23,7 @@ import (
 )
 
 // The daemon keeps its audit journal where daemon.New opens it, records its command socket's
-// security events there, and serves the journal over AUDIT_READ to DAEMON alone -- without
+// security events there, and serves the journal over AUDIT_READ to DAEMON, with ALLOW_AUDIT unset -- without
 // taking DBScheduleControl's place on the same server.
 func TestAuditJournalWrittenAndServed(t *testing.T) {
 	logDir := t.TempDir()
@@ -48,7 +49,7 @@ func TestAuditJournalWrittenAndServed(t *testing.T) {
 	}
 
 	h := newSCHarness(t, "READ", "WRITE", "ADMINISTRATOR", "DAEMON")
-	serveAudit(h.srv, d.Audit())
+	serveAudit(h.srv, d.Audit(), auditPolicy(t, ""))
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -94,39 +95,73 @@ func TestAuditJournalWrittenAndServed(t *testing.T) {
 	}
 }
 
-func TestAuditReadNeedsDaemon(t *testing.T) {
-	logDir := t.TempDir()
-	j, err := audit.Open(audit.Options{Path: filepath.Join(logDir, "HtcondordbAuditLog"), Subsys: "HTCONDORDB"})
+// auditPolicy is a policy whose only setting is ALLOW_AUDIT.
+func auditPolicy(t *testing.T, allow string) func() *authz.Policy {
+	t.Helper()
+	cfg, err := config.NewFromReaderWithOptions(strings.NewReader("ALLOW_AUDIT = "+allow+"\n"),
+		config.ConfigOptions{Subsystem: "HTCONDORDB"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = j.Close() })
-
-	h := newSCHarness(t, "READ", "WRITE", "ADMINISTRATOR")
-	serveAudit(h.srv, j)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	p, err := authz.NewPolicy(cfg, "HTCONDORDB")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	served := make(chan error, 1)
-	go func() { served <- h.srv.Serve(ctx, ln) }()
-	t.Cleanup(func() {
-		cancel()
-		<-served
-	})
+	return func() *authz.Policy { return p }
+}
 
-	addr := "<" + ln.Addr().String() + ">"
-	if err := audit.ReadRemote(ctx, addr, h.clientSecurity(addr), audit.ReadRequest{}, audit.ReadCallbacks{}); err == nil {
-		t.Fatal("an ADMINISTRATOR peer without DAEMON read the journal")
+// ALLOW_AUDIT decides who reads the journal, and holding DAEMON does while it is unset.
+func TestAuditReadAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		allowAudit string
+		granted    []string
+		want       bool
+	}{
+		{"DAEMON, ALLOW_AUDIT unset", "", []string{"READ", "WRITE", "DAEMON"}, true},
+		{"ADMINISTRATOR, ALLOW_AUDIT unset", "", []string{"READ", "WRITE", "ADMINISTRATOR"}, false},
+		{"READ, in ALLOW_AUDIT", scIdentity, []string{"READ"}, true},
+		{"DAEMON, not in ALLOW_AUDIT", "other@example.org", []string{"READ", "WRITE", "DAEMON"}, false},
+		{"in ALLOW_AUDIT, without READ", scIdentity, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j, err := audit.Open(audit.Options{Path: filepath.Join(t.TempDir(), "HtcondordbAuditLog"), Subsys: "HTCONDORDB"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = j.Close() })
+
+			h := newSCHarness(t, tc.granted...)
+			serveAudit(h.srv, j, auditPolicy(t, tc.allowAudit))
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			served := make(chan struct{})
+			go func() {
+				defer close(served)
+				_ = h.srv.Serve(ctx, ln)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				<-served
+			})
+
+			addr := "<" + ln.Addr().String() + ">"
+			err = audit.ReadRemote(ctx, addr, h.clientSecurity(addr), audit.ReadRequest{}, audit.ReadCallbacks{})
+			if (err == nil) != tc.want {
+				t.Fatalf("AUDIT_READ: %v, want admitted = %v", err, tc.want)
+			}
+		})
 	}
 }
 
 // Without a journal nothing is registered at AUDIT_READ.
 func TestServeAuditWithoutJournal(t *testing.T) {
 	h := newSCHarness(t, "READ")
-	serveAudit(h.srv, nil)
+	serveAudit(h.srv, nil, auditPolicy(t, ""))
 	if h.srv.Audit != nil {
 		t.Fatal("a hook was installed without a journal")
 	}
