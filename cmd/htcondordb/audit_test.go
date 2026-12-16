@@ -139,8 +139,11 @@ func TestAuditReadAccess(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			served := make(chan error, 1)
-			go func() { served <- h.srv.Serve(ctx, ln) }()
+			served := make(chan struct{})
+			go func() {
+				defer close(served)
+				_ = h.srv.Serve(ctx, ln)
+			}()
 			t.Cleanup(func() {
 				cancel()
 				<-served
