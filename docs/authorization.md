@@ -433,7 +433,7 @@ The daemon log gets the same facts at Info.
 | `DBBackupControl` | 74007 | DAEMON | Take a snapshot now; verify snapshots. |
 | `DBScheduleControl` | 74008 | ADMINISTRATOR | `CREATE SCHEDULE` / `DROP SCHEDULE` ([scheduled roll-ups](schedules.md)). |
 | `DBTableACL` | 74009 | READ (each statement decides) | `GRANT`, `REVOKE`, `ALTER TABLE ... OWNER TO`, `.acl`, `.access explain` ([table privileges](#table-privileges)). |
-| `AUDIT_READ` | 74500 | DAEMON | Read the daemon's audit journal. Served only while the journal is on (`HTCONDORDB_AUDIT_LOG`). |
+| `AUDIT_READ` | 74500 | READ and `ALLOW_AUDIT` (DAEMON while `ALLOW_AUDIT` is unset) | Read the daemon's audit journal. Served only while the journal is on (`HTCONDORDB_AUDIT_LOG`). |
 
 ## Getting WRITE
 
