@@ -13,7 +13,7 @@ require (
 	github.com/PelicanPlatform/classad/collections v0.55.0
 	github.com/PelicanPlatform/classad/db v0.55.0
 	github.com/PelicanPlatform/classad/dbrpc v0.55.0
-	github.com/htcondor/cedar v0.7.27
+	github.com/htcondor/cedar v0.7.28
 	github.com/htcondor/golang-htcondor v0.38.0
 	github.com/htcondor/htcondordb v0.0.0
 )
@@ -33,7 +33,7 @@ require (
 	github.com/jcmturner/goidentity/v6 v6.0.1 // indirect
 	github.com/jcmturner/gokrb5/v8 v8.4.4 // indirect
 	github.com/jcmturner/rpc/v2 v2.0.3 // indirect
-	github.com/klauspost/compress v1.20.5 // indirect
+	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/mschoch/smat v0.2.0 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/tidwall/btree v1.8.1 // indirect
