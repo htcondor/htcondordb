@@ -159,14 +159,10 @@ func LiveStatuses(sources func() []StatusSource) []scheddsync.SyncStatus {
 		st := s.Status()
 		if st.Source != "" {
 			if fi, err := os.Stat(st.Source); err == nil {
-				st.FileSize = fi.Size()
-				st.LagBytes = 0
-				if st.FileSize > st.Offset {
-					st.LagBytes = st.FileSize - st.Offset
-				}
-				st.CaughtUp = st.LagBytes == 0 ||
+				st.MeasureLag(fi)
+				st.CaughtUp = !st.Replaced && (st.LagBytes == 0 ||
 					(st.LagBytes <= caughtUpLagTolerance &&
-						!st.LastSync.IsZero() && now.Sub(st.LastSync) <= caughtUpSyncFreshness)
+						!st.LastSync.IsZero() && now.Sub(st.LastSync) <= caughtUpSyncFreshness))
 			}
 		}
 		out = append(out, st)

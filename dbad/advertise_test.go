@@ -3,6 +3,7 @@ package dbad
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -180,5 +181,48 @@ func TestLiveStatusesCaughtUpFreshness(t *testing.T) {
 	}
 	if got[2].LagBytes != size || got[2].CaughtUp {
 		t.Errorf("large lag + fresh: lag=%d caughtUp=%v, want lag=%d caughtUp=false", got[2].LagBytes, got[2].CaughtUp, size)
+	}
+}
+
+// TestLiveStatusesOffsetFromAReplacedFile: after a compaction the published offset belongs to the
+// replaced file. Against the new one it measures nothing, whether it is past the new file's end or
+// within it, so the whole new file is the lag and the source is not caught up.
+func TestLiveStatusesOffsetFromAReplacedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "job_queue.log")
+	if err := os.WriteFile(path, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Skip("no inode numbers on this platform")
+	}
+	dev, ino := uint64(st.Dev), st.Ino //nolint:unconvert // Dev is int32 on darwin
+	fresh := time.Now().Add(-time.Second)
+	sources := func() []StatusSource {
+		return []StatusSource{
+			// Offset past the end of the file now at the path.
+			fakeSource{st: scheddsync.SyncStatus{Kind: "job_queue.log", Source: path, Offset: 1 << 30, LastSync: fresh}},
+			// Offset within it, but read in another file.
+			fakeSource{st: scheddsync.SyncStatus{Kind: "job_queue.log", Source: path, Offset: 4096,
+				Dev: dev, Ino: ino + 1, LastSync: fresh}},
+			// The same file, read to its end.
+			fakeSource{st: scheddsync.SyncStatus{Kind: "job_queue.log", Source: path, Offset: 4096,
+				Dev: dev, Ino: ino, LastSync: fresh}},
+		}
+	}
+	got := LiveStatuses(sources)
+	for i, want := range []struct {
+		lag      int64
+		caughtUp bool
+	}{{4096, false}, {4096, false}, {0, true}} {
+		if got[i].LagBytes != want.lag || got[i].CaughtUp != want.caughtUp || got[i].Replaced == want.caughtUp {
+			t.Errorf("source %d: lag=%d caughtUp=%v replaced=%v, want lag=%d caughtUp=%v",
+				i, got[i].LagBytes, got[i].CaughtUp, got[i].Replaced, want.lag, want.caughtUp)
+		}
 	}
 }

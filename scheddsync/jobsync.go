@@ -57,6 +57,18 @@ const (
 	behindLogThreshold = 10 * time.Second
 )
 
+// DefaultPassMaxBytes and DefaultPassMaxDuration bound one read pass of job_queue.log. A pass
+// that reaches either stops at the next transaction boundary, checkpoints and publishes, and the
+// next poll starts at once; rotation checks and a requested resync run between passes.
+const (
+	DefaultPassMaxBytes    = 64 << 20
+	DefaultPassMaxDuration = 10 * time.Second
+)
+
+// DefaultDrainMaxPercent is how large, as a percentage of the new log's size, the unread
+// remainder of a compacted log may be for the tailer to read it before reconciling.
+const DefaultDrainMaxPercent = 25
+
 // JobSync tails a schedd job_queue.log and applies its committed changes to a mutable DB
 // table. It reuses classadlog's parser/prober for parsing + rotation detection, but keeps
 // no in-memory copy of the queue -- the DB table is the materialized state.
@@ -93,6 +105,19 @@ type JobSync struct {
 	saveInterval time.Duration
 	lastSaveAt   time.Time
 	log          *slog.Logger
+	// filename is the live log path, the Source every status names (a drain reads a saved copy
+	// through a swapped parser).
+	filename string
+
+	// passMaxBytes and passMaxDur bound one read pass on the append path (0 = no bound). passCut
+	// is set when the last pass stopped at a bound with more of the log unread.
+	passMaxBytes int64
+	passMaxDur   time.Duration
+	passCut      bool
+	// drainMaxPercent: the unread remainder of a compacted log is read before the reconcile only
+	// when it is at most this percentage of the new log's size (or within behindLagThreshold).
+	// Negative: only within behindLagThreshold.
+	drainMaxPercent int
 
 	// txs holds one open DB transaction per target table for the on-disk transaction being
 	// replayed -- writes across the four tables are separate *db.Txn, opened lazily and committed
@@ -279,6 +304,17 @@ type JobSyncConfig struct {
 	// progress, which the syncer re-applies idempotently on restart; rotation/compaction and a
 	// clean shutdown always checkpoint regardless.
 	SaveInterval time.Duration
+	// PassMaxBytes and PassMaxDuration bound one read pass: past either, the pass stops at the
+	// next transaction boundary and the next poll continues from there. 0 uses
+	// DefaultPassMaxBytes / DefaultPassMaxDuration; negative removes that bound.
+	PassMaxBytes    int64
+	PassMaxDuration time.Duration
+	// DrainMaxPercent: after a compaction, with sampling on, the unread remainder of the replaced
+	// log (and any saved generations between it and the new one) is read, and sampled, before the
+	// reconcile only when it is at most this percentage of the new log's size or within 1 MiB.
+	// Otherwise the reconcile applies those commits without job_metrics samples. 0 uses
+	// DefaultDrainMaxPercent; negative drains only within 1 MiB.
+	DrainMaxPercent int
 	// Metrics, when set, turns on per-job resource sampling into that archive table: one record
 	// per committed transaction that moved a usage attribute, with rates derived at ingest. See
 	// JobMetricsConfig; a zero Metrics.Archive leaves sampling off.
@@ -304,6 +340,22 @@ func NewJobSync(target *db.DB, cfg JobSyncConfig) *JobSync {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	passMaxBytes, passMaxDur, drainMaxPercent := cfg.PassMaxBytes, cfg.PassMaxDuration, cfg.DrainMaxPercent
+	switch {
+	case passMaxBytes == 0:
+		passMaxBytes = DefaultPassMaxBytes
+	case passMaxBytes < 0:
+		passMaxBytes = 0
+	}
+	switch {
+	case passMaxDur == 0:
+		passMaxDur = DefaultPassMaxDuration
+	case passMaxDur < 0:
+		passMaxDur = 0
+	}
+	if drainMaxPercent == 0 {
+		drainMaxPercent = DefaultDrainMaxPercent
+	}
 	users, jobsets, clusters, header := cfg.Users, cfg.Jobsets, cfg.Clusters, cfg.Header
 	clusterprivate, logmeta := cfg.ClusterPrivate, cfg.LogMeta
 	if users == nil {
@@ -325,24 +377,28 @@ func NewJobSync(target *db.DB, cfg JobSyncConfig) *JobSync {
 		logmeta = mustMemTable()
 	}
 	s := &JobSync{
-		target:         target,
-		users:          users,
-		jobsets:        jobsets,
-		clusters:       clusters,
-		header:         header,
-		clusterprivate: clusterprivate,
-		logmeta:        logmeta,
-		parser:         classadlog.NewParser(cfg.Filename),
-		prober:         classadlog.NewProber(),
-		interval:       interval,
-		idleMax:        idleMax,
-		noNotify:       cfg.DisableNotify,
-		saveInterval:   cfg.SaveInterval,
-		log:            logger,
-		children:       map[string]map[string]struct{}{},
-		seqBuf:         make([]byte, 0, 64*1024),
-		txs:            map[*db.DB]*db.Txn{},
-		store:          cfg.Store,
+		target:          target,
+		users:           users,
+		jobsets:         jobsets,
+		clusters:        clusters,
+		header:          header,
+		clusterprivate:  clusterprivate,
+		logmeta:         logmeta,
+		parser:          classadlog.NewParser(cfg.Filename),
+		prober:          classadlog.NewProber(),
+		interval:        interval,
+		idleMax:         idleMax,
+		noNotify:        cfg.DisableNotify,
+		saveInterval:    cfg.SaveInterval,
+		log:             logger,
+		filename:        cfg.Filename,
+		passMaxBytes:    passMaxBytes,
+		passMaxDur:      passMaxDur,
+		drainMaxPercent: drainMaxPercent,
+		children:        map[string]map[string]struct{}{},
+		seqBuf:          make([]byte, 0, 64*1024),
+		txs:             map[*db.DB]*db.Txn{},
+		store:           cfg.Store,
 	}
 	if cfg.Metrics.Logger == nil {
 		cfg.Metrics.Logger = logger
@@ -387,7 +443,11 @@ func (s *JobSync) Run(ctx context.Context) error {
 	defer watcher.Close()
 
 	delay := s.interval
-	timer := time.NewTimer(delay)
+	first := delay
+	if s.passCut {
+		first = 0 // the initial pass stopped at its bound
+	}
+	timer := time.NewTimer(first)
 	defer timer.Stop()
 	// time.Now, deliberately not nowFn: that package var is pinned to a fixed instant by
 	// tests exercising status freshness, which would freeze this pacing. Rate limiting the
@@ -410,7 +470,7 @@ func (s *JobSync) Run(ctx context.Context) error {
 			// permits. Deferring to the interval boundary keeps the ceiling exactly where it
 			// was and spends the notification on latency instead -- an idle mirror reacts at
 			// once rather than after a backed-off wait.
-			if wait := s.interval - time.Since(lastPoll); wait > 0 {
+			if wait := s.interval - time.Since(lastPoll); wait > 0 && !s.passCut {
 				timer.Reset(wait)
 				continue
 			}
@@ -422,6 +482,11 @@ func (s *JobSync) Run(ctx context.Context) error {
 		}
 		lastPoll = time.Now()
 		delay = nextDelay(delay, s.interval, s.idleMax, s.parser.GetNextOffset() != before)
+		if s.passCut {
+			// The pass stopped at its bound with the log unread past it: continue at once.
+			timer.Reset(0)
+			continue
+		}
 		timer.Reset(delay)
 	}
 }
@@ -457,6 +522,7 @@ func (s *JobSync) Poll(ctx context.Context) error {
 func (s *JobSync) poll(ctx context.Context) error {
 	start := nowFn()
 	defer func() { s.mPollNanos.Add(int64(nowFn().Sub(start))) }()
+	s.passCut = false
 	if !s.restored {
 		if err := s.restore(ctx); err != nil {
 			return err
@@ -567,7 +633,7 @@ func (s *JobSync) poll(ctx context.Context) error {
 // sampled path, with the error routing every incremental pass gets: a commit conflict rewinds,
 // an unapplied write is recorded and passed.
 func (s *JobSync) applyAppended(ctx context.Context) error {
-	aerr := s.readAndApply(ctx, false)
+	aerr := s.readAndApply(ctx, true)
 	if applyErrorHook != nil {
 		aerr = applyErrorHook(aerr)
 	}
@@ -1465,10 +1531,12 @@ func (s *JobSync) maybeCheckpoint() {
 	s.checkpoint()
 }
 
-// readAndApply reads entries from the current offset to EOF, applying them. reload marks a
-// full replay (offset already rewound). It updates the prober so the next probe is relative
-// to what was consumed.
-func (s *JobSync) readAndApply(ctx context.Context, reload bool) (err error) {
+// readAndApply reads entries from the current offset to EOF, applying them. It updates the
+// prober so the next probe is relative to what was consumed. bounded stops the pass, at the first
+// transaction boundary, once it has read passMaxBytes or run passMaxDur (s.passCut reports that).
+func (s *JobSync) readAndApply(ctx context.Context, bounded bool) (err error) {
+	s.passCut = false
+	passStart, passFrom := nowFn(), s.parser.GetNextOffset()
 	if s.parser.GetNextOffset() == 0 {
 		// Reading from the start: the log's leading 107 sequence header is in this pass.
 		s.captureLogMeta()
@@ -1492,7 +1560,11 @@ func (s *JobSync) readAndApply(ctx context.Context, reload bool) (err error) {
 		}
 		s.holdGeneration()
 		if err == nil {
-			s.maybeCheckpoint()
+			if s.passCut {
+				s.checkpoint()
+			} else {
+				s.maybeCheckpoint()
+			}
 		}
 		s.publishStatus(err == nil)
 	}()
@@ -1512,6 +1584,12 @@ func (s *JobSync) readAndApply(ctx context.Context, reload bool) (err error) {
 		if aerr := s.applyEntry(entry); aerr != nil {
 			return aerr
 		}
+		// Only between transactions: the offset a cut leaves is the resume point, and one inside
+		// an explicit transaction would resume past its BeginTransaction.
+		if bounded && !s.explicit && s.passBoundReached(passStart, passFrom) {
+			s.passCut = true
+			break
+		}
 	}
 	// End of this read pass: commit any implicit (non-explicit-transaction) batches. An
 	// explicit transaction with no EndTransaction yet stays open across polls.
@@ -1523,6 +1601,15 @@ func (s *JobSync) readAndApply(ctx context.Context, reload bool) (err error) {
 	// commit. Checkpointing here too wrote jobs.pos twice per poll (and the pre-Close copy
 	// carried a stale offset), so it was dropped.
 	return err
+}
+
+// passBoundReached reports whether a pass that started at start, at offset from, has read
+// passMaxBytes or run passMaxDur.
+func (s *JobSync) passBoundReached(start time.Time, from int64) bool {
+	if s.passMaxBytes > 0 && s.parser.CurrentOffset()-from >= s.passMaxBytes {
+		return true
+	}
+	return s.passMaxDur > 0 && nowFn().Sub(start) >= s.passMaxDur
 }
 
 // applyEntry applies one log entry to the table its key routes to, managing the buffered
