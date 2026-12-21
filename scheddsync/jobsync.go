@@ -93,6 +93,9 @@ type JobSync struct {
 	saveInterval time.Duration
 	lastSaveAt   time.Time
 	log          *slog.Logger
+	// filename is the live log path, the Source every status names (a drain reads a saved copy
+	// through a swapped parser).
+	filename string
 
 	// txs holds one open DB transaction per target table for the on-disk transaction being
 	// replayed -- writes across the four tables are separate *db.Txn, opened lazily and committed
@@ -339,6 +342,7 @@ func NewJobSync(target *db.DB, cfg JobSyncConfig) *JobSync {
 		noNotify:       cfg.DisableNotify,
 		saveInterval:   cfg.SaveInterval,
 		log:            logger,
+		filename:       cfg.Filename,
 		children:       map[string]map[string]struct{}{},
 		seqBuf:         make([]byte, 0, 64*1024),
 		txs:            map[*db.DB]*db.Txn{},

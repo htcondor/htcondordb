@@ -3,6 +3,7 @@ package scheddsync
 import (
 	"context"
 	"errors"
+	"os"
 	"sync/atomic"
 	"time"
 )
@@ -26,6 +27,12 @@ type SyncStatus struct {
 	// source that fails every pass (unreadable, or a path that names a directory) otherwise looks
 	// exactly like one that has not caught up yet: no LastSync, and a lag nobody can measure.
 	LastError string
+
+	// Dev and Ino identify the file Offset was read in; both zero when not known. Replaced is set
+	// when Source no longer names that file, or names one shorter than Offset: Offset then
+	// measures nothing in it, LagBytes is the whole of it, and CaughtUp is false.
+	Dev, Ino uint64
+	Replaced bool
 
 	// Diagnostics for the "partial-ad / orphan" investigation (jobs present but missing JobStatus).
 	// All are cumulative since process start, observe-only (they do not change behavior). A
@@ -89,16 +96,41 @@ func lagAndFile(path string, offset int64) (size, lag int64) {
 	return size, lag
 }
 
+// MeasureLag sets FileSize, LagBytes and Replaced from fi, the file now at Source. When fi is not
+// the file Offset was read in (by Dev/Ino, when known) or is shorter than Offset, the whole file
+// counts as unread and Replaced is set.
+func (st *SyncStatus) MeasureLag(fi os.FileInfo) {
+	id := identityFromInfo(fi)
+	st.FileSize = id.Size
+	st.Replaced = st.Offset > id.Size || ((st.Dev != 0 || st.Ino != 0) && (id.Dev != st.Dev || id.Ino != st.Ino))
+	switch {
+	case st.Replaced:
+		st.LagBytes = id.Size
+	case id.Size > st.Offset:
+		st.LagBytes = id.Size - st.Offset
+	default:
+		st.LagBytes = 0
+	}
+}
+
 // publishStatus atomically stores a fresh snapshot. progressed marks a read pass that verified the
 // mirror against its source -- one that applied records, or one that confirmed there were none to
 // apply -- refreshing LastSync. It preserves the accumulated LastSync/Resyncs/LastResync across
 // snapshots. Called only from the sync goroutine.
 func (s *JobSync) publishStatus(progressed bool) {
 	now := nowFn()
-	off := s.parser.GetNextOffset()
-	src := s.parser.GetFilename()
-	size, lag := lagAndFile(src, off)
-	st := SyncStatus{Kind: "job_queue.log", Source: src, Offset: off, FileSize: size, LagBytes: lag, CaughtUp: lag == 0}
+	// The live path, also while a drain reads a saved copy through a swapped parser: Offset and
+	// the identity then describe that copy, which the path does not name, so the status reads as
+	// Replaced rather than as a second source.
+	st := SyncStatus{Kind: "job_queue.log", Source: s.filename, Offset: s.parser.GetNextOffset()}
+	if s.haveID {
+		st.Dev, st.Ino = s.curID.Dev, s.curID.Ino
+	}
+	if fi, err := os.Stat(s.filename); err == nil {
+		st.MeasureLag(fi)
+	}
+	st.CaughtUp = st.LagBytes == 0 && !st.Replaced
+	lag := st.LagBytes
 	st.SetAttrAbsentKey = s.mAbsentKey.Load()
 	st.ReconcileLookupMiss = s.mReconcileLookupMiss.Load()
 	st.Unapplied = s.mUnapplied.Load()

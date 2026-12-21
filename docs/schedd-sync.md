@@ -202,6 +202,13 @@ archive already holds; nothing is duplicated. If the saved file was deleted by r
 htcondordb was down, the jobs it held after the saved offset are lost; this is logged and counted
 as a gap (`GapDetected`). Positions saved by releases without the hash are not trusted.
 
+### Catching up
+
+`JobQueueLagBytes` and `htcondordb_sync_lag_bytes` are the size of `job_queue.log` minus the
+tailer's offset. When that offset was read in a file the path no longer names (the schedd compacted
+the log and the tailer has not reconciled yet), or is past the end of the current file, the lag is
+the whole current file and the source is not caught up.
+
 ### Naming the mirrored schedd
 
 While schedd sync runs, the collector ad and the `DBSyncStatus` reply carry
