@@ -146,9 +146,15 @@ type accountedGen struct {
 // the generations between are read from their saved copies too. What cannot be read is counted
 // (MetricsStatus.UnsampledBytes, or UnsampledUnknown when the amount is not known) and logged.
 //
+// When the unread bytes are over the drain limit (see skipDrain) nothing is read: they are
+// counted as unsampled and left to the reconcile.
+//
 // It expects s.curID, s.curSeq and the parser's offset to still describe the replaced log.
 func (s *JobSync) drainReplaced(ctx context.Context, head logHead) {
 	if s.metrics == nil || !s.haveID {
+		return
+	}
+	if !s.accountedFor() && s.skipDrain(head) {
 		return
 	}
 	if !s.accountedFor() {
@@ -186,6 +192,70 @@ func (s *JobSync) drainReplaced(ctx context.Context, head logHead) {
 		}
 		s.accounted = accountedGen{ok: true, seq: g}
 	}
+}
+
+// skipDrain decides whether the logs a compaction replaced are too large to read before the
+// reconcile: their unread bytes (the rest of the replaced log, and the saved copies of any
+// generations between it and head) are over behindLagThreshold and over drainMaxPercent of the
+// new log's size. The reconcile reads the new log whatever happens, so reading them as well only
+// buys their job_metrics samples. When it skips, it counts the bytes as unsampled, logs the
+// trade, and marks every replaced generation accounted for.
+func (s *JobSync) skipDrain(head logHead) bool {
+	cur, err := statIdentity(s.parser.GetFilename())
+	if err != nil {
+		return false
+	}
+	offset := s.parser.GetNextOffset()
+	final := s.heldSize()
+	if final < 0 && s.haveSeq {
+		// Not held open (a restart): the size of the saved copy of that generation.
+		name := s.savedName(s.curSeq)
+		if saved, serr := statIdentity(name); serr == nil {
+			if seq, _, ok := readLogSequence(name, s.seqBuf); sameFileIdentity(saved, s.curID) || (ok && seq == s.curSeq) {
+				final = saved.Size
+			}
+		}
+	}
+	unread := max(final-offset, 0)
+	known := final >= 0
+	var middle, missing int64
+	if s.haveSeq && head.ok {
+		for g := s.curSeq + 1; g < head.seq; g++ {
+			if saved, serr := statIdentity(s.savedName(g)); serr == nil {
+				middle += saved.Size
+			} else {
+				missing++
+			}
+		}
+	}
+	total := unread + middle
+	limit := int64(behindLagThreshold)
+	if s.drainMaxPercent > 0 {
+		limit = max(limit, cur.Size*int64(s.drainMaxPercent)/100)
+	}
+	if total <= limit {
+		return false
+	}
+	s.metrics.mUnsampledBytes.Add(total)
+	if !known || missing > 0 {
+		s.metrics.mUnsampledUnknown.Add(1)
+	}
+	s.log.Warn("scheddsync: the compacted log's unread remainder is over the drain limit; "+
+		"reconciling from the new log without reading it, so its commits are applied "+
+		"without job_metrics samples",
+		"offset", offset, "unread_bytes", total, "new_log_bytes", cur.Size,
+		"drain_max_percent", s.drainMaxPercent, "from_seq", s.curSeq, "to_seq", head.seq)
+	last := s.curSeq
+	if s.haveSeq && head.ok && head.seq-1 > last {
+		last = head.seq - 1
+	}
+	s.accounted = accountedGen{ok: true, seq: last, id: s.curID}
+	return true
+}
+
+// savedName is the path of the schedd's saved copy of log generation seq.
+func (s *JobSync) savedName(seq int64) string {
+	return s.parser.GetFilename() + "." + strconv.FormatInt(seq, 10)
 }
 
 // accountedFor reports whether the replaced log's unread commits were already sampled or counted.
@@ -237,7 +307,7 @@ func (s *JobSync) drainCurrent(ctx context.Context, head logHead) {
 // quiet holds sampling off until the copy's first transaction (its compacted state). It returns
 // the offset reached and whether the copy was read to its end.
 func (s *JobSync) drainSaved(ctx context.Context, seq, offset, final int64, head logHead, quiet bool) (int64, bool) {
-	saved := s.parser.GetFilename() + "." + strconv.FormatInt(seq, 10)
+	saved := s.savedName(seq)
 	cur, err := statIdentity(saved)
 	if err != nil {
 		return offset, false

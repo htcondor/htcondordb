@@ -269,10 +269,11 @@ type scheddSyncSettings struct {
 	// scheduled poll. The watch never changes what gets noticed, only how soon, so this is
 	// an escape hatch for a host where inotify misbehaves -- not a tuning knob.
 	disableNotify bool
-	// passMaxBytes and passMaxDuration are passed to the job syncer as is: 0 takes its default,
-	// negative turns the bound off.
+	// passMaxBytes, passMaxDuration and drainMaxPercent are passed to the job syncer as is: 0
+	// takes its default, negative turns the bound off.
 	passMaxBytes    int64
 	passMaxDuration time.Duration
+	drainMaxPercent int
 
 	// History-archive tuning. archiveSegSize applies only when the archive is first
 	// created (archiveconfig.json is authoritative on reopen); the index attributes and the
@@ -392,7 +393,7 @@ func resolveScheddSyncSettings(cfg *config.Config) (scheddSyncSettings, []string
 	if syncStatusInterval <= 0 {
 		syncStatusInterval = syncstatus.DefaultInterval
 	}
-	passMaxBytes, passMaxDuration, badPass := scheddSyncPassBounds(cfg)
+	passMaxBytes, passMaxDuration, drainMaxPercent, badPass := scheddSyncPassBounds(cfg)
 	bad = append(bad, badPass...)
 	derivedCols, missingDerived := resolveDerivedColumns(cfg)
 	for _, name := range missingDerived {
@@ -419,6 +420,7 @@ func resolveScheddSyncSettings(cfg *config.Config) (scheddSyncSettings, []string
 
 		passMaxBytes:    passMaxBytes,
 		passMaxDuration: passMaxDuration,
+		drainMaxPercent: drainMaxPercent,
 
 		archiveSegSize: segSize,
 		// Unlike the segment size this can be changed on an existing archive -- see
@@ -647,10 +649,10 @@ func scheddSyncSaveInterval(cfg *config.Config) time.Duration {
 	return 0
 }
 
-// scheddSyncPassBounds reads HTCONDORDB_SCHEDDSYNC_PASS_MAX_BYTES and _PASS_MAX_SECONDS into
-// JobSyncConfig form: unset is 0 (the syncer's default), a configured 0 is -1 (no bound). An
-// unparseable value is returned in bad and treated as unset.
-func scheddSyncPassBounds(cfg *config.Config) (passBytes int64, passDur time.Duration, bad []string) {
+// scheddSyncPassBounds reads HTCONDORDB_SCHEDDSYNC_PASS_MAX_BYTES, _PASS_MAX_SECONDS and
+// _DRAIN_MAX_PERCENT into JobSyncConfig form: unset is 0 (the syncer's default), a configured 0
+// is -1 (no bound). An unparseable value is returned in bad and treated as unset.
+func scheddSyncPassBounds(cfg *config.Config) (passBytes int64, passDur time.Duration, drainPercent int, bad []string) {
 	note := func(key string) { bad = append(bad, key+"="+strconv.Quote(getStr(cfg, key))) }
 	off := func(n int64) int64 {
 		if n <= 0 {
@@ -672,7 +674,14 @@ func scheddSyncPassBounds(cfg *config.Config) (passBytes int64, passDur time.Dur
 			note("HTCONDORDB_SCHEDDSYNC_PASS_MAX_SECONDS")
 		}
 	}
-	return passBytes, passDur, bad
+	if raw := strings.TrimSpace(getStr(cfg, "HTCONDORDB_SCHEDDSYNC_DRAIN_MAX_PERCENT")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			drainPercent = int(off(int64(n)))
+		} else {
+			note("HTCONDORDB_SCHEDDSYNC_DRAIN_MAX_PERCENT")
+		}
+	}
+	return passBytes, passDur, drainPercent, bad
 }
 
 // canonicalAttrList normalizes a comma- and/or space-separated attribute list to a stable
@@ -1164,6 +1173,7 @@ func (m *scheddSyncManager) launch(ctx context.Context, s scheddSyncSettings) ([
 			SaveInterval:    s.saveInterval,
 			PassMaxBytes:    s.passMaxBytes,
 			PassMaxDuration: s.passMaxDuration,
+			DrainMaxPercent: s.drainMaxPercent,
 			Metrics:         metricsCfg,
 		})
 		wg.Add(1)

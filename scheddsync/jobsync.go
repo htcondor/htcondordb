@@ -65,6 +65,10 @@ const (
 	DefaultPassMaxDuration = 10 * time.Second
 )
 
+// DefaultDrainMaxPercent is how large, as a percentage of the new log's size, the unread
+// remainder of a compacted log may be for the tailer to read it before reconciling.
+const DefaultDrainMaxPercent = 25
+
 // JobSync tails a schedd job_queue.log and applies its committed changes to a mutable DB
 // table. It reuses classadlog's parser/prober for parsing + rotation detection, but keeps
 // no in-memory copy of the queue -- the DB table is the materialized state.
@@ -110,6 +114,10 @@ type JobSync struct {
 	passMaxBytes int64
 	passMaxDur   time.Duration
 	passCut      bool
+	// drainMaxPercent: the unread remainder of a compacted log is read before the reconcile only
+	// when it is at most this percentage of the new log's size (or within behindLagThreshold).
+	// Negative: only within behindLagThreshold.
+	drainMaxPercent int
 
 	// txs holds one open DB transaction per target table for the on-disk transaction being
 	// replayed -- writes across the four tables are separate *db.Txn, opened lazily and committed
@@ -301,6 +309,12 @@ type JobSyncConfig struct {
 	// DefaultPassMaxBytes / DefaultPassMaxDuration; negative removes that bound.
 	PassMaxBytes    int64
 	PassMaxDuration time.Duration
+	// DrainMaxPercent: after a compaction, with sampling on, the unread remainder of the replaced
+	// log (and any saved generations between it and the new one) is read, and sampled, before the
+	// reconcile only when it is at most this percentage of the new log's size or within 1 MiB.
+	// Otherwise the reconcile applies those commits without job_metrics samples. 0 uses
+	// DefaultDrainMaxPercent; negative drains only within 1 MiB.
+	DrainMaxPercent int
 	// Metrics, when set, turns on per-job resource sampling into that archive table: one record
 	// per committed transaction that moved a usage attribute, with rates derived at ingest. See
 	// JobMetricsConfig; a zero Metrics.Archive leaves sampling off.
@@ -326,7 +340,7 @@ func NewJobSync(target *db.DB, cfg JobSyncConfig) *JobSync {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	passMaxBytes, passMaxDur := cfg.PassMaxBytes, cfg.PassMaxDuration
+	passMaxBytes, passMaxDur, drainMaxPercent := cfg.PassMaxBytes, cfg.PassMaxDuration, cfg.DrainMaxPercent
 	switch {
 	case passMaxBytes == 0:
 		passMaxBytes = DefaultPassMaxBytes
@@ -338,6 +352,9 @@ func NewJobSync(target *db.DB, cfg JobSyncConfig) *JobSync {
 		passMaxDur = DefaultPassMaxDuration
 	case passMaxDur < 0:
 		passMaxDur = 0
+	}
+	if drainMaxPercent == 0 {
+		drainMaxPercent = DefaultDrainMaxPercent
 	}
 	users, jobsets, clusters, header := cfg.Users, cfg.Jobsets, cfg.Clusters, cfg.Header
 	clusterprivate, logmeta := cfg.ClusterPrivate, cfg.LogMeta
@@ -360,27 +377,28 @@ func NewJobSync(target *db.DB, cfg JobSyncConfig) *JobSync {
 		logmeta = mustMemTable()
 	}
 	s := &JobSync{
-		target:         target,
-		users:          users,
-		jobsets:        jobsets,
-		clusters:       clusters,
-		header:         header,
-		clusterprivate: clusterprivate,
-		logmeta:        logmeta,
-		parser:         classadlog.NewParser(cfg.Filename),
-		prober:         classadlog.NewProber(),
-		interval:       interval,
-		idleMax:        idleMax,
-		noNotify:       cfg.DisableNotify,
-		saveInterval:   cfg.SaveInterval,
-		log:            logger,
-		filename:       cfg.Filename,
-		passMaxBytes:   passMaxBytes,
-		passMaxDur:     passMaxDur,
-		children:       map[string]map[string]struct{}{},
-		seqBuf:         make([]byte, 0, 64*1024),
-		txs:            map[*db.DB]*db.Txn{},
-		store:          cfg.Store,
+		target:          target,
+		users:           users,
+		jobsets:         jobsets,
+		clusters:        clusters,
+		header:          header,
+		clusterprivate:  clusterprivate,
+		logmeta:         logmeta,
+		parser:          classadlog.NewParser(cfg.Filename),
+		prober:          classadlog.NewProber(),
+		interval:        interval,
+		idleMax:         idleMax,
+		noNotify:        cfg.DisableNotify,
+		saveInterval:    cfg.SaveInterval,
+		log:             logger,
+		filename:        cfg.Filename,
+		passMaxBytes:    passMaxBytes,
+		passMaxDur:      passMaxDur,
+		drainMaxPercent: drainMaxPercent,
+		children:        map[string]map[string]struct{}{},
+		seqBuf:          make([]byte, 0, 64*1024),
+		txs:             map[*db.DB]*db.Txn{},
+		store:           cfg.Store,
 	}
 	if cfg.Metrics.Logger == nil {
 		cfg.Metrics.Logger = logger

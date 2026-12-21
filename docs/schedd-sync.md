@@ -140,6 +140,7 @@ Repairing the mirror goes through the sync itself (DAEMON-authorized, over
 | `HTCONDORDB_SYNCSTATUS_INTERVAL` | `5` | Whole seconds between `syncstatus` heartbeat rows. A sub-second value (`500ms`) is rejected (logged) and the default used. |
 | `HTCONDORDB_SCHEDDSYNC_PASS_MAX_BYTES` | `64 MiB` | Bytes of `job_queue.log` one read pass applies before it stops at the next transaction boundary. `0` removes the bound. See [Catching up](#catching-up). |
 | `HTCONDORDB_SCHEDDSYNC_PASS_MAX_SECONDS` | `10` | Seconds one read pass of `job_queue.log` runs before it stops at the next transaction boundary. `0` removes the bound. |
+| `HTCONDORDB_SCHEDDSYNC_DRAIN_MAX_PERCENT` | `25` | With `HTCONDORDB_JOB_METRICS` on, the largest unread remainder of a compacted log, as a percentage of the new log's size, that is read before the reconcile. See [Compactions and reconciles](#compactions-and-reconciles). |
 
 ### Built-in indexes
 
@@ -544,6 +545,11 @@ commit, the run has no endpoint in `job_metrics`.
   The reconcile then applies the new log's compacted state (up to its first transaction), and
   the transactions the schedd wrote after compacting are read and sampled as usual, after a
   restart as well as live.
+- **A large unread remainder.** The saved copies are read only when their unread bytes total at
+  most 1 MiB or at most `HTCONDORDB_SCHEDDSYNC_DRAIN_MAX_PERCENT` percent (default 25) of the new
+  log's size. Otherwise the tailer reconciles from the new log without reading them, live and after
+  a restart: their commits are applied without samples, counted, and logged at WARN. With `0`,
+  only a remainder within 1 MiB is read.
 - **An mtime change.** With sampling on, if the log's mtime changes but its size does not, the
   tailer compares the bytes it has read with the file before deciding the log was compacted.
   If they are unchanged, it carries on without a reconcile. With sampling off it reconciles,
@@ -559,7 +565,8 @@ When commits cannot be sampled, two counters record it:
 
 - `htcondordb_job_metrics_unsampled_bytes_total` counts the bytes of log applied without
   sampling: unread commits replayed by a reconcile of the same file (an operator resync, or
-  commit-conflict escalation), or replaced by a compaction with no saved copy to read.
+  commit-conflict escalation), replaced by a compaction with no saved copy to read, or left
+  unread because they were over the drain limit.
 - `htcondordb_job_metrics_unsampled_unknown_total` counts compactions where the amount is
   unknown: the daemon was down across the compaction, and the schedd kept no saved copy.
 
