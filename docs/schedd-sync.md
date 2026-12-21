@@ -138,6 +138,8 @@ Repairing the mirror goes through the sync itself (DAEMON-authorized, over
 | `HTCONDORDB_MIRRORED_SCHEDD_NAME` | the schedd's own `Name` | Which schedd this mirror claims (`MirroredScheddName`). See [Naming the mirrored schedd](#naming-the-mirrored-schedd). |
 | `HTCONDORDB_MIRRORED_SCHEDD_ADDRESS_FILE` | `SCHEDD_ADDRESS_FILE` | The mirrored schedd's address file: its address (`MirroredScheddAddress`) and, from HTCondor 25.x, its `Name`. Set it for a schedd other than the host's primary one. |
 | `HTCONDORDB_SYNCSTATUS_INTERVAL` | `5` | Whole seconds between `syncstatus` heartbeat rows. A sub-second value (`500ms`) is rejected (logged) and the default used. |
+| `HTCONDORDB_SCHEDDSYNC_PASS_MAX_BYTES` | `64 MiB` | Bytes of `job_queue.log` one read pass applies before it stops at the next transaction boundary. `0` removes the bound. See [Catching up](#catching-up). |
+| `HTCONDORDB_SCHEDDSYNC_PASS_MAX_SECONDS` | `10` | Seconds one read pass of `job_queue.log` runs before it stops at the next transaction boundary. `0` removes the bound. |
 
 ### Built-in indexes
 
@@ -203,6 +205,13 @@ htcondordb was down, the jobs it held after the saved offset are lost; this is l
 as a gap (`GapDetected`). Positions saved by releases without the hash are not trusted.
 
 ### Catching up
+
+The job tailer reads `job_queue.log` in passes. A pass stops at the first transaction boundary
+after it has applied `HTCONDORDB_SCHEDDSYNC_PASS_MAX_BYTES` or run
+`HTCONDORDB_SCHEDDSYNC_PASS_MAX_SECONDS`. It then saves its position and publishes its status and
+metrics, and the next pass starts at once. A `.resync jobs` request and a compaction of the log are
+acted on between passes. A reconcile (after a compaction, on `.resync jobs`, or on a start with no
+usable position) reads the whole log in one step and is not bounded.
 
 `JobQueueLagBytes` and `htcondordb_sync_lag_bytes` are the size of `job_queue.log` minus the
 tailer's offset. When that offset was read in a file the path no longer names (the schedd compacted
