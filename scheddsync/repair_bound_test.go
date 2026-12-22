@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db"
 )
 
@@ -199,5 +200,42 @@ func TestRepairChargesOnlyTheRefusedKey(t *testing.T) {
 	}
 	if got := s.Status().Repaired; got != 2 {
 		t.Errorf("Repaired = %d, want 2", got)
+	}
+}
+
+// TestWriteWholeReportsEachKeyOnce: a batch that partly conflicts and then fails on the retry
+// reports each key once -- the ones the first attempt landed as written, the retried ones as
+// pending -- so a key is neither counted repaired nor left queued twice over.
+func TestWriteWholeReportsEachKeyOnce(t *testing.T) {
+	d := persistentDB(t)
+	ads := map[string]*classad.ClassAd{"1.0": classad.New(), "1.1": classad.New()}
+	calls := 0
+	writeWholeCommitHook = func(keys []string, err error) error {
+		calls++
+		if calls == 1 {
+			return &db.ConflictError{Keys: []string{"1.0"}}
+		}
+		return errors.New("write /store: no space left on device")
+	}
+	t.Cleanup(func() { writeWholeCommitHook = nil })
+
+	res, err := writeWhole(d, ads, []string{"2.0"})
+	if err == nil {
+		t.Fatal("the commit error was not returned")
+	}
+	seen := map[string]string{}
+	for outcome, keys := range map[string][]string{"written": res.written, "refused": res.refused, "pending": res.pending} {
+		for _, k := range keys {
+			if prev, dup := seen[k]; dup {
+				t.Errorf("%s reported %s and %s", k, prev, outcome)
+			}
+			seen[k] = outcome
+		}
+	}
+	// 2.0's delete rides in the same batch, which the first attempt landed but for 1.0.
+	for k, want := range map[string]string{"1.1": "written", "1.0": "pending", "2.0": "written"} {
+		if seen[k] != want {
+			t.Errorf("%s reported %q, want %q", k, seen[k], want)
+		}
 	}
 }

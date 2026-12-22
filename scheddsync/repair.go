@@ -134,7 +134,8 @@ func writeWhole(table *db.DB, ads map[string]*classad.ClassAd, destroy []string)
 	}
 	var res wholeResult
 	for start := 0; start < len(pending); start += reconcileBatch {
-		batch := pending[start:min(start+reconcileBatch, len(pending))]
+		end := min(start+reconcileBatch, len(pending))
+		batch := pending[start:end]
 		for attempt := 1; len(batch) > 0; attempt++ {
 			tx := table.Begin()
 			for _, w := range batch {
@@ -180,6 +181,8 @@ func writeWhole(table *db.DB, ads map[string]*classad.ClassAd, destroy []string)
 				}
 				batch = next
 			case errors.As(err, &unapplied):
+				// classad reports unapplied keys only for a commit with no conflict, so a key refused
+				// in a commit that also conflicted is counted written; it over-counts Repaired.
 				refused := keySet(unapplied.Keys)
 				for _, w := range batch {
 					if _, no := refused[w.key]; no {
@@ -190,7 +193,12 @@ func writeWhole(table *db.DB, ads map[string]*classad.ClassAd, destroy []string)
 				}
 				batch = nil
 			default:
-				for _, w := range pending[start:] {
+				// What this attempt carried -- on a retry, only the keys still conflicted; the
+				// rest of the batch is already in written -- and every later batch.
+				for _, w := range batch {
+					res.pending = append(res.pending, w.key)
+				}
+				for _, w := range pending[end:] {
 					res.pending = append(res.pending, w.key)
 				}
 				return res, err
