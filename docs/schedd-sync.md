@@ -313,12 +313,12 @@ counted in `<Source>ReconcileLookupMiss`. These metrics show the state of the st
 
 - `htcondordb_store_delta_chain_gaps_unclosed_total` counts reads refused because a chain was
   missing a version between its whole record and its newest record. The ad's
-  `DeltaUnreadableChainGap` counts updates refused for the same reason.
+  `DeltaUnreadableChainGap` counts updates refused for the same reason. It is zero on a healthy
+  store.
 - `htcondordb_store_reclaim_kept_for_delta_chains_total` counts the times compaction kept a dead
-  segment because a chain still read from it. A count that climbs while the store is quiet means
-  chains are not being collapsed.
-
-Both are zero on a healthy store.
+  segment because a chain still read from it. A healthy store counts some: a delta written
+  between the collapse and the reclaim keeps its segment until the next one. A count that
+  climbs while the store is quiet means chains are not being collapsed.
 
 ### Values a history-import job cannot send
 

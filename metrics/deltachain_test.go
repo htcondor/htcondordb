@@ -36,8 +36,10 @@ func TestDeltaChainAndRepairMetricsAreScrapeable(t *testing.T) {
 	body := rec.Body.String()
 
 	for _, w := range []string{
-		// Process-wide, and zero on a store that has never lost a chain's base.
-		"htcondordb_store_reclaim_kept_for_delta_chains_total 0",
+		// Process-wide, and monotonic: a scraper's rate() and reset handling need the counter type.
+		"# TYPE htcondordb_store_reclaim_kept_for_delta_chains_total counter",
+		"# TYPE htcondordb_store_delta_chain_gaps_unclosed_total counter",
+		// Zero on a store that has never lost a version from a chain.
 		"htcondordb_store_delta_chain_gaps_unclosed_total 0",
 		`htcondordb_sync_repaired_keys_total{kind="job_queue.log",source=""} 3`,
 	} {

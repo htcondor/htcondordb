@@ -683,20 +683,21 @@ func Handler(ctx context.Context, cat *db.Catalog, sources func() []dbad.StatusS
 			Name: "htcondordb_dbrpc_request_panics_total",
 			Help: "Read requests failed because serving them panicked. Each is a server bug; the daemon log holds the panic and its stack.",
 		}, func() float64 { return float64(requestPanics()) }),
-		// Delta-chain upkeep, process-wide because classad counts it at package level. Both are zero
-		// on a healthy store.
+		// Delta-chain upkeep, process-wide because classad counts it at package level. Both only
+		// ever rise, so they are counters, read from classad on each scrape.
 		//
 		// A reclaim keeps a dead segment when a key ending in a delta still has a version in it, and
-		// frees it once that chain is collapsed: a count that climbs while the store is quiet means
-		// chains are not being collapsed.
-		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		// frees it once that chain is collapsed. A healthy store counts some: a delta written after
+		// the collapse that runs before the reclaim keeps its segment. A count that climbs while the
+		// store is quiet means chains are not being collapsed.
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Name: "htcondordb_store_reclaim_kept_for_delta_chains_total",
-			Help: "Times a reclaim left a dead segment in place because a key ending in a delta chain still had a version in it. Each is reclaimed once that chain is collapsed; a value that climbs while the store is quiet means chains are not being collapsed.",
+			Help: "Times a reclaim left a dead segment in place because a key ending in a delta chain still had a version in it. Each is reclaimed once that chain is collapsed. A healthy store counts some, from deltas written between the collapse and the reclaim; a value that climbs while the store is quiet means chains are not being collapsed.",
 		}, func() float64 { return float64(collections.ReclaimKeptForDeltaChains()) }),
 		// A delta read refused because a version between the chain's whole record and its newest
 		// record could not be found. Such a key reads as absent until it is written whole, which for
 		// the jobs mirror is what htcondordb_sync_repaired_keys_total counts.
-		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Name: "htcondordb_store_delta_chain_gaps_unclosed_total",
 			Help: "Delta reads refused because a version between the chain's whole record and its newest record could not be found. The key reads as absent until it is written whole. Zero on a healthy store.",
 		}, func() float64 { return float64(db.DeltaChainGapsUnclosed()) }),
