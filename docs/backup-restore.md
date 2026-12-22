@@ -691,7 +691,9 @@ For sizing backups and watching archive growth, the daemon's Prometheus endpoint
 `htcondordb_live_bytes` and `htcondordb_segments`, labelled by table, for archives
 as well as mutable tables. `htcondordb_store_corrupt_chain_links_total` is a
 store-integrity counter; it is zero on a healthy store and any increase is worth
-alerting on.
+alerting on. `htcondordb_store_corrupt_chain_links_by_kind_total{kind,site}` splits
+it by kind of link and by the walk that found it (see
+[Keys the store cannot read](schedd-sync.md#keys-the-store-cannot-read)).
 
 ## Limitations and known gaps
 

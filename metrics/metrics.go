@@ -704,6 +704,7 @@ func Handler(ctx context.Context, cat *db.Catalog, sources func() []dbad.StatusS
 		newCatalogCollector(cat),
 		&viewCollector{cat: cat},
 		newSyncCollector(sources, exporters, importers),
+		newStoreDiagCollector(),
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

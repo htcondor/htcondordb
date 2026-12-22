@@ -484,6 +484,9 @@ func run() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// Log the keys the delta-chain collapse has parked, with why and what a read of each finds.
+	go newCollapseReporter(log, catalogCollapseTables(svc.Catalog())).run(ctx)
+
 	// Periodic encrypted backups: every HTCONDORDB_SNAPSHOT_INTERVAL seconds, write a
 	// timestamped snapshot to HTCONDORDB_SNAPSHOT_DIR, keeping the most recent
 	// HTCONDORDB_SNAPSHOT_KEEP (default 7). Disabled when either is unset/zero. A
