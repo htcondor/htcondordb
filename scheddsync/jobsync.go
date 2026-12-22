@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -194,10 +195,15 @@ type JobSync struct {
 	// ad holding only the update's attributes). They only COUNT; behavior is unchanged, so a
 	// deployed build measures the real rate without risk. mReconciles counts full reconcile runs.
 	mAbsentKey atomic.Int64
-	// mReconcileLookupMiss counts rows a reconcile REFUSED to rewrite because the table held the
-	// key but the lookup missed. Each one is a full ad that would otherwise have been replaced by
-	// a single log run's attributes. Nonzero means the store is failing to resolve keys it holds.
+	// mReconcileLookupMiss counts keys a reconcile found the table holding but could not read.
+	// Nonzero means the store is failing to resolve keys it holds; each one is rewritten whole
+	// from the log (mRepaired) rather than merged onto a row that cannot be read.
 	mReconcileLookupMiss atomic.Int64
+	// mRepaired counts keys the store held but could not read that were written whole from the
+	// log, by a reconcile or by the incremental path's repair (see repairUnreadable).
+	mRepaired atomic.Int64
+	// repairs holds the keys the incremental path is waiting to rewrite whole.
+	repairs repairQueue
 	// mUnapplied counts writes the store refused to compose (db.UnappliedError). Each one is an
 	// update that did not land; the row keeps its previous value rather than being replaced by a
 	// fragment. Nonzero means the store cannot read records it holds -- a storage fault, not a
@@ -660,12 +666,16 @@ func (s *JobSync) applyAppended(ctx context.Context) error {
 		// only way to tell.
 		s.log.Warn("scheddsync: writes could not be applied and will not be retried",
 			"keys", formatUnapplied(unapplied), "count", len(unapplied.Keys))
+		// The update itself is not retried, but the key is: a key whose stored record cannot be
+		// read refuses every update, so it is rewritten whole from the log below.
+		s.queueUnreadable(unapplied)
 		// readAndApply publishes status before it returns this error, so the snapshot an
 		// operator reads was taken with the counter at its old value. Republish.
 		s.publishStatus(true)
 	}
 	// A clean pass clears any prior conflict streak.
 	s.conflictOffset, s.conflictRuns = 0, 0
+	s.repairUnreadable(ctx)
 	return nil
 }
 
@@ -764,10 +774,12 @@ func (s *JobSync) reconcileCompacted(ctx context.Context, reason string) error {
 // was rotated away). So a compaction produces exactly the real deltas: a delete per completed
 // job, an upsert per changed job, and nothing at all for the (typically vast majority)
 // unchanged jobs -- where Truncate+replay would blink every job out (Truncate emits no delete,
-// so watchers keep phantoms) and re-add all of them. Peak extra memory is one job ad plus the
-// key sets the sweep already needs; there is no second copy of the queue. The position is
-// checkpointed only after the sweep commits, so a crash mid-reload re-runs the idempotent
-// reconcile rather than resuming past an unfinished table.
+// so watchers keep phantoms) and re-add all of them. Extra memory is one job ad, the key sets the
+// sweep already needs, and one ad per key the table holds but cannot read: each of those is built
+// from every run of it in the log and held until the replay ends (see reconciler.repair). With no
+// such keys there is no second copy of the queue; with every key unreadable there is one. The
+// position is checkpointed only after the sweep commits, so a crash mid-reload re-runs the
+// idempotent reconcile rather than resuming past an unfinished table.
 func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error) {
 	defer func() {
 		if err == nil {
@@ -993,12 +1005,17 @@ func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error
 	}
 	if rec.lookupMiss > 0 {
 		s.mReconcileLookupMiss.Add(rec.lookupMiss)
-		// Worth its own line: it means the store could not resolve keys it holds, which is a
-		// storage fault rather than a sync one, and the reconcile left those rows unchanged
-		// rather than overwriting them with a fragment.
-		s.log.Warn("scheddsync: reconcile could not resolve keys the table holds; left them unchanged",
-			"lookup_misses", rec.lookupMiss)
+		s.mRepaired.Add(rec.repaired)
+		// One line for the lot. It means the store could not read keys it holds, which is a
+		// storage fault rather than a sync one; the reconcile wrote each of them whole from the
+		// log, which is what makes such a key readable again.
+		s.log.Warn("scheddsync: reconcile rewrote keys the table held but could not read",
+			"lookup_misses", rec.lookupMiss, "repaired", rec.repaired,
+			"not_repaired", len(rec.repairFailed), "sample", sampleKeys(rec.repairFailed))
 	}
+	// Every key the incremental path was waiting to repair was either rewritten above or read
+	// back cleanly by this reconcile.
+	s.repairs.clear()
 	s.publishStatus(true)
 	return nil
 }
@@ -1122,14 +1139,28 @@ type reconciler struct {
 	// exists to avoid).
 	before    map[*db.DB]map[string]struct{}
 	destroyed map[*db.DB]map[string]struct{}
-	// lookupMiss counts the second case: rows protected from being overwritten by a fragment.
+	// lookupMiss counts the second case: keys the table holds that this reconcile could not read.
 	lookupMiss int64
+	// repair holds, per table, the log's ad for each key counted in lookupMiss, built from every
+	// run of the key rather than merged onto a stored row that cannot be read. finish writes each
+	// one whole, which is the only write the store accepts for such a key: a patch needs the
+	// stored record as its base. repaired counts the ones written; repairFailed names the rest.
+	repair       map[*db.DB]map[string]*classad.ClassAd
+	repaired     int64
+	repairFailed []string
 
 	curKey   string
 	curAd    *classad.ClassAd
 	curDels  []string // attributes DeleteAttribute'd in the current run (for a merge-flush)
 	curTable *db.DB   // the table curKey routes to; nil for a dropped namespace
 	destroy  bool     // the current key was destroyed within the log window
+	reset    bool     // the current run began the key's ad again (a NewClassAd)
+	// runOps counts the current run's data ops so far, and midReset is set when a NewClassAd came
+	// after one of them: the run destroyed or changed the key and then began its ad again.
+	runOps   int
+	midReset bool
+	// curTooDeep names the attributes whose SetAttribute this run skipped as too deep to store.
+	curTooDeep []string
 }
 
 func (r *reconciler) apply(e *classadlog.LogEntry) error {
@@ -1141,12 +1172,18 @@ func (r *reconciler) apply(e *classadlog.LogEntry) error {
 		if err := r.flush(); err != nil {
 			return err
 		}
-		r.curKey, r.curAd, r.curDels, r.destroy = e.Key, classad.New(), nil, false
+		r.curKey, r.curAd, r.curDels, r.destroy, r.reset = e.Key, classad.New(), nil, false, false
+		r.runOps, r.midReset = 0, false
 		r.curTable = routeTable(e.Key, r.jobs, r.users, r.jobsets, r.clusters, r.header, r.clusterprivate)
 	}
+	prior := r.runOps
+	r.runOps++
 	switch e.OpType {
 	case classadlog.OpNewClassAd:
-		r.curAd, r.curDels, r.destroy = classad.New(), nil, false
+		r.curAd, r.curDels, r.destroy, r.reset = classad.New(), nil, false, true
+		if prior > 0 {
+			r.midReset = true
+		}
 		if e.MyType != "" && e.MyType != "(unknown)" {
 			r.curAd.InsertAttrString("MyType", e.MyType)
 		}
@@ -1156,7 +1193,15 @@ func (r *reconciler) apply(e *classadlog.LogEntry) error {
 	case classadlog.OpDestroyClassAd:
 		r.destroy = true
 	case classadlog.OpSetAttribute:
-		expr, perr := classad.ParseExpr(e.Value)
+		expr, perr := parseLogValue(e.Name, e.Value)
+		if errors.Is(perr, db.ErrTooDeep) {
+			// Skipped as the incremental path's refused SetAttribute is: the attribute keeps the
+			// value it had before this op. Dropping it from the merged run instead would lose that
+			// earlier value too.
+			r.tooDeep.Add(1)
+			r.curTooDeep = append(r.curTooDeep, e.Name)
+			return nil
+		}
 		if perr != nil {
 			r.log.Warn("job_queue.log: skipping unparseable attribute",
 				"key", e.Key, "attr", e.Name, "err", perr.Error())
@@ -1164,6 +1209,10 @@ func (r *reconciler) apply(e *classadlog.LogEntry) error {
 		}
 		r.curAd.InsertExpr(e.Name, expr)
 		r.destroy = false
+		// A set after a delete of the same attribute in this run undoes the delete. flush applies a
+		// run's sets before its deletes, so curDels must hold only the attributes whose last op in
+		// the run is a delete; otherwise a delete followed by a set loses the attribute.
+		r.curDels = slices.DeleteFunc(r.curDels, func(n string) bool { return strings.EqualFold(n, e.Name) })
 	case classadlog.OpDeleteAttribute:
 		r.curAd.Delete(e.Name)
 		r.curDels = append(r.curDels, e.Name)
@@ -1196,8 +1245,15 @@ func (r *reconciler) heldBefore(table *db.DB, key string) bool {
 }
 
 func (r *reconciler) flush() error {
-	key, ad, dels, table, destroy := r.curKey, r.curAd, r.curDels, r.curTable, r.destroy
-	r.curKey, r.curAd, r.curDels, r.curTable, r.destroy = "", nil, nil, nil, false
+	key, ad, dels, table, destroy, reset := r.curKey, r.curAd, r.curDels, r.curTable, r.destroy, r.reset
+	midReset := r.midReset
+	r.curKey, r.curAd, r.curDels, r.curTable, r.destroy, r.reset = "", nil, nil, nil, false, false
+	r.runOps, r.midReset = 0, false
+	if deep := r.curTooDeep; len(deep) > 0 {
+		r.curTooDeep = nil
+		r.log.Warn("job_queue.log: skipping attributes that nest too deeply to store",
+			"key", key, "attrs", deep)
+	}
 	if key == "" {
 		return nil
 	}
@@ -1205,27 +1261,51 @@ func (r *reconciler) flush() error {
 		return nil
 	}
 	tableSeen := r.seenFor(table)
+	_, repairing := r.repair[table][key]
 
 	if destroy {
 		// Destroyed within the log window: remove it, and drop it from seen so the post-reconcile
 		// sweep does not treat it as live. (A key created and destroyed within the window that was
-		// never in the table is a no-op.)
+		// never in the table is a no-op.) A key awaiting repair is deleted rather than rewritten:
+		// the lookup below misses for it, so it is destroyed on the strength of having been held.
 		delete(tableSeen, key)
+		if repairing {
+			delete(r.repair[table], key)
+		}
 		if r.destroyed != nil {
 			if d := r.destroyed[table]; d != nil {
 				d[key] = struct{}{}
 			}
 		}
 		tx := r.batchTx(table)
-		if _, ok := tx.LookupClassAd(key); ok {
+		if _, ok := r.lookup(tx, table, key); ok || repairing {
 			tx.DestroyClassAd(key)
 			r.n++
 		}
 		return r.maybeCommit()
 	}
 
+	_, seenBefore := tableSeen[key]
 	tableSeen[key] = struct{}{}
+	if repairing {
+		// A later run for a key that could not be read: it goes onto the log's ad being built for
+		// the repair, not onto a stored row.
+		r.mergeRepair(table, key, ad, dels, reset)
+		return nil
+	}
 	tx := r.batchTx(table)
+
+	if reset && (midReset || seenBefore) {
+		// The run began the key's ad again after it already had one: a NewClassAd following a
+		// destroy or other ops in this run, or one in a later run for a key an earlier run of this
+		// reconcile wrote. The tailer's row after it is the run's ad and nothing from before, so
+		// it is written whole rather than merged. (A key's first run that opens with its
+		// NewClassAd still merges onto the stored row, below.)
+		ad.InsertAttrString(KeyAttr, key)
+		tx.NewClassAd(key, ad)
+		r.n++
+		return r.maybeCommit()
+	}
 
 	// Merge this run's sets and deletes onto whatever row is already present -- the STORED row on a
 	// key's first run this reconcile, or the row this reconcile already wrote on a later,
@@ -1239,16 +1319,17 @@ func (r *reconciler) flush() error {
 	// attribute is re-set by some log run), so this changes the outcome only for a genuinely stale
 	// attribute -- present on the row but set by no log run -- which the per-table key sweep does not
 	// address anyway.
-	base, hadRow := tx.LookupClassAd(key)
+	base, hadRow := r.lookup(tx, table, key)
 	if !hadRow && r.heldBefore(table, key) {
 		// The table held this key before the reconcile and has not destroyed it since, so the miss
-		// is the store failing to resolve a key it has -- not a create. Merging from an empty ad
-		// here would write one log run's attributes AS the whole record: a row with no ClusterId,
-		// no JobStatus and no Key, which is the failure this reconcile is usually being run to
-		// repair. Leave the stored row alone; a later run for the key (or the next reconcile)
-		// applies the update once the key resolves again. A stale attribute beats a blanked ad.
+		// is the store failing to resolve a key it has -- not a create. Writing this run's
+		// attributes now would store one log run AS the whole record: a row with no ClusterId, no
+		// JobStatus and no Key. Merging them as a patch is refused, since a patch needs the stored
+		// record as its base. So collect every run of the key from the log instead, and finish
+		// writes the result whole: the same ad a fresh load of this log would hold.
 		r.lookupMiss++
-		return r.maybeCommit()
+		r.mergeRepair(table, key, ad, dels, true)
+		return nil
 	}
 	// Track whether the merge actually changes the stored row, so an unchanged row produces no
 	// spurious write/watch event -- without a second LookupClassAd copy just to compare against.
@@ -1258,14 +1339,8 @@ func (r *reconciler) flush() error {
 	if !hadRow {
 		base = classad.New()
 	}
-	// A value nested too deeply to store would get the whole row refused at commit, leaving the
-	// key's previous row (or none) and losing every other attribute of this run with it. Drop just
-	// that value; the incremental path's refused SetAttribute leaves the same attribute as it was.
-	if names := stripTooDeep(ad); len(names) > 0 {
-		r.tooDeep.Add(int64(len(names)))
-		r.log.Warn("job_queue.log: skipping attributes that nest too deeply to store",
-			"key", key, "attrs", names)
-	}
+	// A value nested too deeply to store never reaches ad: apply skips its SetAttribute, as the
+	// store refuses it on the incremental path, so the row keeps the value it had.
 	for _, name := range ad.GetAttributes() {
 		expr, ok := ad.Lookup(name)
 		if !ok {
@@ -1345,12 +1420,68 @@ func (r *reconciler) commit() error {
 // and assert the reconcile never exposes a partially-rebuilt (e.g. JobStatus-undefined) row.
 var reconcileBatchCommittedHook func()
 
-// finish flushes the last accumulated key and commits any remaining buffered writes.
+// lookup reads key's row through tx.
+func (r *reconciler) lookup(tx *db.Txn, table *db.DB, key string) (*classad.ClassAd, bool) {
+	ad, ok := tx.LookupClassAd(key)
+	if ok && unreadableHook != nil && unreadableHook(table, key) {
+		return nil, false
+	}
+	return ad, ok
+}
+
+// unreadableHook, when non-nil, makes a reconcile's read of key in table miss as though the store
+// could not read the record it holds. Test-only (nil in production): a stored record that will not
+// read back can be made only through a classad-internal seam.
+var unreadableHook func(table *db.DB, key string) bool
+
+// mergeRepair applies one log run of key to the ad being built for its repair. A run that began
+// with a NewClassAd replaces what came before it, as it would on a fresh load of the log.
+func (r *reconciler) mergeRepair(table *db.DB, key string, run *classad.ClassAd, dels []string, reset bool) {
+	m := r.repair[table]
+	if m == nil {
+		if r.repair == nil {
+			r.repair = map[*db.DB]map[string]*classad.ClassAd{}
+		}
+		m = map[string]*classad.ClassAd{}
+		r.repair[table] = m
+	}
+	cur := m[key]
+	if cur == nil || reset {
+		m[key] = run // the run's own deletes are already applied to it
+		return
+	}
+	for _, name := range run.GetAttributes() {
+		if expr, ok := run.Lookup(name); ok {
+			cur.InsertExpr(name, expr)
+		}
+	}
+	for _, name := range dels {
+		cur.Delete(name)
+	}
+}
+
+// finish flushes the last accumulated key, commits any remaining buffered writes, and then writes
+// each key that could not be read whole from the log's ad for it.
 func (r *reconciler) finish() error {
 	if err := r.flush(); err != nil {
 		return err
 	}
-	return r.commit()
+	if err := r.commit(); err != nil {
+		return err
+	}
+	for table, ads := range r.repair {
+		for key, ad := range ads {
+			ad.InsertAttrString(KeyAttr, key)
+		}
+		res, err := writeWhole(table, ads, nil)
+		r.repaired += int64(len(res.written))
+		r.repairFailed = append(r.repairFailed, res.notWritten()...)
+		if err != nil {
+			return err
+		}
+	}
+	r.repair = nil
+	return nil
 }
 
 // restore positions the syncer from the persisted resume point (once, before the first
@@ -1973,6 +2104,22 @@ func (s *JobSync) chainFromParent(jobsTx *db.Txn, procKey, parentKey string) {
 		s.stripTooDeepLogged(procKey, proc)
 		jobsTx.NewClassAd(procKey, proc)
 	}
+}
+
+// parseLogValue parses a job_queue.log SetAttribute value the way db.Txn.SetAttribute does on the
+// incremental path: as old ClassAd syntax, which is what the log holds, refused with db.ErrTooDeep
+// when it nests deeper than the store can hold. The new-syntax parser reads a backslash in a string
+// as an escape, so "host\.example" would be stored as "host.example" -- a different value from the
+// one the tailer stores for the same line. Every path that builds an ad from the log uses this.
+func parseLogValue(name, value string) (*classad.Expr, error) {
+	expr, err := classad.ParseExprOld(value)
+	if err != nil {
+		return nil, err
+	}
+	if err := wire.CheckExprDepth(name, expr.AST()); err != nil {
+		return nil, err
+	}
+	return expr, nil
 }
 
 // stripTooDeep deletes from ad every attribute whose value nests deeper than the store can hold

@@ -44,10 +44,12 @@ type SyncStatus struct {
 	Reconciles       int64 // reconcileReload runs (full-replay-and-sweep), started
 	// ReconcileFailures counts reconciles that did not finish (each is run again).
 	ReconcileFailures int64
-	// ReconcileLookupMiss counts rows a reconcile refused to rewrite because the table held the key
-	// but the lookup missed -- each one a full ad saved from being replaced by one log run's
-	// attributes. Nonzero is a storage-side key-resolution fault, not a sync one.
+	// ReconcileLookupMiss counts keys a reconcile found the table holding but could not read.
+	// Nonzero is a storage-side key-resolution fault, not a sync one.
 	ReconcileLookupMiss int64
+	// Repaired counts keys the store held but could not read that the sync wrote whole from the
+	// log, which makes them readable again: by a reconcile, or after an update to one was refused.
+	Repaired int64
 	// Unapplied counts writes the store refused to compose at all (db.UnappliedError): the update
 	// did not land and is not retried, because retrying cannot succeed.
 	Unapplied int64
@@ -133,6 +135,7 @@ func (s *JobSync) publishStatus(progressed bool) {
 	lag := st.LagBytes
 	st.SetAttrAbsentKey = s.mAbsentKey.Load()
 	st.ReconcileLookupMiss = s.mReconcileLookupMiss.Load()
+	st.Repaired = s.mRepaired.Load()
 	st.Unapplied = s.mUnapplied.Load()
 	st.TooDeep = s.mTooDeep.Load()
 	st.Reconciles = s.mReconciles.Load()

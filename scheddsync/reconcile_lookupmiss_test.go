@@ -49,7 +49,8 @@ func applyRun(t *testing.T, r *reconciler, target *db.DB, key string, attrs map[
 }
 
 // TestReconcileRefusesToOverwriteOnLookupMiss: the table "held" the key (it is in the before set)
-// but the row is not readable, so the run must NOT be written as a whole record.
+// but the row is not readable, so the run must NOT be written as a whole record on its own. The
+// key is written once, whole, at the end of the reconcile, from every run of it in the log.
 func TestReconcileRefusesToOverwriteOnLookupMiss(t *testing.T) {
 	d, err := db.OpenConfig(db.Config{Dir: t.TempDir()})
 	if err != nil {
@@ -66,6 +67,55 @@ func TestReconcileRefusesToOverwriteOnLookupMiss(t *testing.T) {
 	}
 	if ad, ok := d.LookupClassAd("1.0"); ok {
 		t.Errorf("a fragment was written anyway: %d attributes", len(ad.AST().Attributes))
+	}
+
+	// A later run for the same key joins the first rather than being written over it.
+	r.curKey, r.curAd, r.curDels, r.curTable = "1.0", classad.New(), nil, d
+	r.curAd.InsertAttr("JobStatus", int64(4))
+	if err := r.finish(); err != nil {
+		t.Fatal(err)
+	}
+	if r.repaired != 1 {
+		t.Errorf("repaired = %d, want 1", r.repaired)
+	}
+	ad, ok := d.LookupClassAd("1.0")
+	if !ok {
+		t.Fatal("the key was not written at the end of the reconcile")
+	}
+	for name, want := range map[string]int64{"CompletionDate": 1789838852, "RemoteWallClockTime": 2890, "JobStatus": 4} {
+		if v, ok := ad.EvaluateAttrInt(name); !ok || v != want {
+			t.Errorf("%s = %v (ok=%v), want %d", name, v, ok, want)
+		}
+	}
+	if key, _ := ad.EvaluateAttrString(KeyAttr); key != "1.0" {
+		t.Errorf("%s = %q, want the key stamped as on any other row", KeyAttr, key)
+	}
+}
+
+// TestRepairRunWithNewClassAdStartsOver: a run that begins the key's ad again replaces what the
+// earlier runs built, as a NewClassAd does on the incremental path.
+func TestRepairRunWithNewClassAdStartsOver(t *testing.T) {
+	d := mustMemTable()
+	r := newTestReconciler(t, d, nil)
+	first := classad.New()
+	first.InsertAttr("Old", int64(1))
+	r.mergeRepair(d, "1.0", first, nil, true)
+	second := classad.New()
+	second.InsertAttr("New", int64(2))
+	r.mergeRepair(d, "1.0", second, nil, true)
+	third := classad.New()
+	third.InsertAttr("Later", int64(3))
+	r.mergeRepair(d, "1.0", third, []string{"New"}, false)
+
+	ad := r.repair[d]["1.0"]
+	if _, ok := ad.Lookup("Old"); ok {
+		t.Error("a run that began the ad again kept an attribute from before it")
+	}
+	if _, ok := ad.Lookup("New"); ok {
+		t.Error("a later run's delete was not applied")
+	}
+	if v, ok := ad.EvaluateAttrInt("Later"); !ok || v != 3 {
+		t.Errorf("Later = %v (ok=%v), want 3", v, ok)
 	}
 }
 

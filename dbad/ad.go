@@ -196,6 +196,9 @@ var unreadableReasons = []struct{ reason, suffix string }{
 	// so a non-zero count there means writes are being dropped that a retry would have landed.
 	{"delta-chain-broken", "ChainBroken"},
 	{"delta-index-pending", "IndexPending"},
+	// A chain with its whole record but missing a version between that record and its newest.
+	// The key reads as absent until it is written whole.
+	{"delta-chain-gap", "ChainGap"},
 	// A write from a session not entitled to the data key (an unprivileged dbrpc client) that
 	// needed the whole record, refused because the record holds a sealed value that only the key
 	// can carry forward. Not storage damage: the writer lacks the privilege to rewrite that row.
@@ -367,6 +370,7 @@ func AddAttrs(ad *classad.ClassAd, in Input) {
 		ad.InsertAttr(p+"Reconciles", s.Reconciles)
 		ad.InsertAttr(p+"ReconcileFailures", s.ReconcileFailures)
 		ad.InsertAttr(p+"ReconcileLookupMiss", s.ReconcileLookupMiss)
+		ad.InsertAttr(p+"Repaired", s.Repaired)
 		ad.InsertAttr(p+"Unapplied", s.Unapplied)
 		ad.InsertAttr(p+"TooDeep", s.TooDeep)
 		if !s.LastSync.IsZero() {
