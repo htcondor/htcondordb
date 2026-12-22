@@ -327,7 +327,7 @@ func (s *JobSync) readLogAds(ctx context.Context, keys map[string]struct{}) (map
 			delete(ads, e.Key)
 			absent[e.Key] = struct{}{}
 		case classadlog.OpSetAttribute:
-			expr, perr := classad.ParseExpr(e.Value)
+			expr, perr := classad.ParseExprOld(e.Value) // as the tailer parses it; see reconciler.apply
 			if perr != nil {
 				continue // skipped by the apply path too
 			}

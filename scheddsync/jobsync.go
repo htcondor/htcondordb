@@ -1178,7 +1178,11 @@ func (r *reconciler) apply(e *classadlog.LogEntry) error {
 	case classadlog.OpDestroyClassAd:
 		r.destroy = true
 	case classadlog.OpSetAttribute:
-		expr, perr := classad.ParseExpr(e.Value)
+		// Old ClassAd syntax, as job_queue.log is written and as db.Txn.SetAttribute parses it on
+		// the incremental path. The new-syntax parser reads a backslash in a string as an escape,
+		// so "host\.example" would be stored as "host.example" -- a different value from the one
+		// the tailer stores for the same line.
+		expr, perr := classad.ParseExprOld(e.Value)
 		if perr != nil {
 			r.log.Warn("job_queue.log: skipping unparseable attribute",
 				"key", e.Key, "attr", e.Name, "err", perr.Error())
