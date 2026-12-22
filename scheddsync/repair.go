@@ -21,26 +21,66 @@ import (
 // So the tailer rewrites such a key whole from the log. A reconcile does it as it goes (see
 // reconciler.finish). The incremental path has no ad to write, only the update that was refused,
 // so it queues the key and builds the ad by reading the log from its start to the tailer's
-// position, which is a read of the whole file. That read is paced (repairPacing) so a store with
-// many such keys, each refused on its next update, does not re-read a large log on every poll.
+// position, which is a read of the whole file, done in the poll: the tailer applies nothing else
+// while it runs. That read is paced (repairPacing) so a store with many such keys, each refused on
+// its next update, does not re-read a large log on every poll, and each key gets at most
+// repairMaxReads of them, so a key that cannot be written whole does not cost one every period
+// until the next reconcile.
 
 // repairQueue is the incremental path's set of keys awaiting a whole rewrite.
 type repairQueue struct {
-	keys map[string]struct{}
+	// keys maps each queued key to the number of reads of the log already spent on it.
+	keys map[string]int
+	// abandoned holds the keys given up on after repairMaxReads, which are not queued again: each
+	// refused update to one would otherwise start its reads over. The next reconcile settles them.
+	abandoned map[string]struct{}
 	// nextAt is when the next read of the log for them may start; zero means at once.
 	nextAt time.Time
 }
 
 func (q *repairQueue) add(keys []string) {
-	if q.keys == nil {
-		q.keys = map[string]struct{}{}
-	}
 	for _, k := range keys {
-		q.keys[k] = struct{}{}
+		if _, gone := q.abandoned[k]; gone {
+			continue
+		}
+		if q.keys == nil {
+			q.keys = map[string]int{}
+		}
+		if _, ok := q.keys[k]; !ok {
+			q.keys[k] = 0
+		}
 	}
 }
 
-func (q *repairQueue) clear() { q.keys = nil }
+// clear forgets every queued and abandoned key: a reconcile has read each one.
+func (q *repairQueue) clear() { q.keys, q.abandoned = nil, nil }
+
+// spent records a read of the log that did not repair keys, and returns the keys that have now
+// had repairMaxReads, which it moves from the queue to abandoned.
+func (q *repairQueue) spent(keys []string) []string {
+	var dropped []string
+	for _, k := range keys {
+		n, ok := q.keys[k]
+		if !ok {
+			continue
+		}
+		if n+1 < repairMaxReads {
+			q.keys[k] = n + 1
+			continue
+		}
+		delete(q.keys, k)
+		if q.abandoned == nil {
+			q.abandoned = map[string]struct{}{}
+		}
+		q.abandoned[k] = struct{}{}
+		dropped = append(dropped, k)
+	}
+	return dropped
+}
+
+// repairMaxReads is how many reads of the log a queued key gets before it is left to the next
+// reconcile.
+const repairMaxReads = 2
 
 // repairMinInterval is the least time between two reads of the log for repairs, and
 // repairCostFactor scales a read's own duration into the wait before the next, so repairs take at
@@ -91,6 +131,13 @@ func writeWhole(table *db.DB, ads map[string]*classad.ClassAd, destroy []string)
 				}
 			}
 			err := tx.Commit()
+			if writeWholeCommitHook != nil {
+				keys := make([]string, len(batch))
+				for i, w := range batch {
+					keys[i] = w.key
+				}
+				err = writeWholeCommitHook(keys, err)
+			}
 			if err == nil {
 				written += len(batch)
 				break
@@ -126,6 +173,11 @@ func writeWhole(table *db.DB, ads map[string]*classad.ClassAd, destroy []string)
 	}
 	return written, failed, nil
 }
+
+// writeWholeCommitHook, when non-nil, replaces the error a whole write's commit returned, given the
+// keys it wrote. Test-only (nil in production): a whole write the store refuses -- a value it cannot
+// seal, say -- cannot be provoked from this package.
+var writeWholeCommitHook func(keys []string, err error) error
 
 func keySet(keys []string) map[string]struct{} {
 	m := make(map[string]struct{}, len(keys))
@@ -172,11 +224,15 @@ func (s *JobSync) repairUnreadable(ctx context.Context) {
 		return
 	}
 	start := time.Now()
-	keys := s.repairs.keys
+	keys := make(map[string]struct{}, len(s.repairs.keys))
+	for k := range s.repairs.keys {
+		keys[k] = struct{}{}
+	}
 	ads, absent, ok := s.readLogAds(ctx, keys)
 	took := time.Since(start)
 	s.repairs.nextAt = start.Add(repairPacing(took))
 	if !ok {
+		s.abandonRepairs(s.repairs.spent(setKeys(keys)))
 		return
 	}
 
@@ -190,7 +246,11 @@ func (s *JobSync) repairUnreadable(ctx context.Context) {
 		}
 		ad := ads[key]
 		if _, gone := absent[key]; gone || ad == nil {
-			destroys[table] = append(destroys[table], key)
+			// Not in the log. Usually the tailer has already applied the destroy, and then there
+			// is nothing to repair; a key it still holds is deleted.
+			if held(table, key) {
+				destroys[table] = append(destroys[table], key)
+			}
 			continue
 		}
 		ad.InsertAttrString(KeyAttr, key)
@@ -226,25 +286,55 @@ func (s *JobSync) repairUnreadable(ctx context.Context) {
 		}
 	}
 	s.mRepaired.Add(int64(repaired))
-	if werr == nil && len(failed) == 0 {
-		s.repairs.clear()
-	} else {
-		// Keep only the keys that did not land; the next paced read tries them again.
-		left := keySet(failed)
-		if werr != nil {
-			left = keys
-		}
-		s.repairs.keys = left
-	}
-	attrs := []any{"repaired", repaired, "seconds", took.Seconds(), "offset", s.parser.GetNextOffset()}
-	if len(failed) > 0 {
-		attrs = append(attrs, "not_repaired", len(failed), "sample", sampleKeys(failed))
-	}
+	// Every key this read covered leaves the queue unless its write failed, and a failed one is
+	// charged the read.
+	notDone := failed
 	if werr != nil {
-		attrs = append(attrs, "err", werr.Error())
+		notDone = setKeys(keys)
 	}
-	s.log.Warn("scheddsync: rewrote keys the table held but could not read", attrs...)
+	notDoneSet := keySet(notDone)
+	for k := range keys {
+		if _, bad := notDoneSet[k]; !bad {
+			delete(s.repairs.keys, k)
+		}
+	}
+	dropped := s.repairs.spent(notDone)
+	if repaired > 0 || len(failed) > 0 || werr != nil {
+		attrs := []any{"repaired", repaired, "seconds", took.Seconds(), "offset", s.parser.GetNextOffset()}
+		if len(failed) > 0 {
+			attrs = append(attrs, "not_repaired", len(failed), "sample", sampleKeys(failed))
+		}
+		if werr != nil {
+			attrs = append(attrs, "err", werr.Error())
+		}
+		s.log.Warn("scheddsync: rewrote keys the table held but could not read", attrs...)
+	}
+	s.abandonRepairs(dropped)
 	s.publishStatus(true)
+}
+
+// abandonRepairs logs, once, the keys the incremental path has given up on.
+func (s *JobSync) abandonRepairs(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	s.log.Warn("scheddsync: giving up on rewriting unreadable keys until the next reconcile",
+		"count", len(keys), "reads_each", repairMaxReads, "sample", sampleKeys(keys))
+}
+
+// held reports whether table holds key, readable or not.
+func held(table *db.DB, key string) bool {
+	tx := table.Begin()
+	defer tx.Abort()
+	return tx.Has(key)
+}
+
+func setKeys(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
 }
 
 // rechainChildren copies a just-repaired cluster ad's attributes onto its proc rows that lack them.

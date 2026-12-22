@@ -774,10 +774,12 @@ func (s *JobSync) reconcileCompacted(ctx context.Context, reason string) error {
 // was rotated away). So a compaction produces exactly the real deltas: a delete per completed
 // job, an upsert per changed job, and nothing at all for the (typically vast majority)
 // unchanged jobs -- where Truncate+replay would blink every job out (Truncate emits no delete,
-// so watchers keep phantoms) and re-add all of them. Peak extra memory is one job ad plus the
-// key sets the sweep already needs; there is no second copy of the queue. The position is
-// checkpointed only after the sweep commits, so a crash mid-reload re-runs the idempotent
-// reconcile rather than resuming past an unfinished table.
+// so watchers keep phantoms) and re-add all of them. Extra memory is one job ad, the key sets the
+// sweep already needs, and one ad per key the table holds but cannot read: each of those is built
+// from every run of it in the log and held until the replay ends (see reconciler.repair). With no
+// such keys there is no second copy of the queue; with every key unreadable there is one. The
+// position is checkpointed only after the sweep commits, so a crash mid-reload re-runs the
+// idempotent reconcile rather than resuming past an unfinished table.
 func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error) {
 	defer func() {
 		if err == nil {

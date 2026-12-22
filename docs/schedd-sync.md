@@ -298,14 +298,18 @@ makes it readable again. The rewritten row is the one a fresh load of the log wo
 `Key` stamp, and for a proc its cluster ad's attributes.
 
 - **A reconcile** rewrites each key it cannot read once it has replayed the log, and deletes the
-  key if the log no longer has it. A reconcile logs one WARN line giving the number of keys found,
-  the number rewritten, and a sample of any it could not write.
+  key if the log no longer has it. It holds the ad for each such key in memory until the replay
+  ends, so with many of them it can need up to another copy of the queue. A reconcile logs one
+  WARN line giving the number of keys found, the number rewritten, and a sample of any it could
+  not write.
 - **Between reconciles**, the store refuses an update to such a key, and the refusal is logged
   as before. The tailer then reads `job_queue.log` from the start to its position and rewrites
   the key. This read takes as long as reading the whole log. It waits at least a minute after
   the previous one, and at least ten times as long as that read took. Keys refused in the
   meantime are rewritten together by the next read. If the log was compacted in the
-  meantime, the reconcile that follows rewrites them instead.
+  meantime, the reconcile that follows rewrites them instead. The tailer applies nothing else
+  while this read runs. A key still not rewritten after two reads is logged once and left to
+  the next reconcile.
 
 Rewritten keys are counted in `<Source>Repaired` on the collector ad and in
 `htcondordb_sync_repaired_keys_total{kind,source}`. Keys a reconcile found it could not read are
