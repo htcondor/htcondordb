@@ -67,16 +67,8 @@ type catalogCollector struct {
 	// maintenance pass's index backfill has left. It falls as passes run and jumps when an
 	// index is added; a value that never falls means the backfill is off or failing.
 	backfill *prometheus.Desc
-	// unresolved is the keys a table's delta-chain collapse could not materialize, for a table
-	// whose handle reports it (see unresolvedCollapser).
+	// unresolved is the keys a table's delta-chain collapse could not materialize.
 	unresolved *prometheus.Desc
-}
-
-// unresolvedCollapser is a mutable table that reports how many of its keys end in a delta chain
-// the store could not collapse. The count is kept per collection in classad; a table handle that
-// does not expose it simply has no series.
-type unresolvedCollapser interface {
-	UnresolvedCollapses() int
 }
 
 func newCatalogCollector(cat *db.Catalog) *catalogCollector {
@@ -145,7 +137,7 @@ func (c *catalogCollector) Collect(ch chan<- prometheus.Metric) {
 		gauge(c.live, float64(st.LiveBytes()))
 		gauge(c.dead, float64(st.DeadBytes))
 		gauge(c.segments, float64(st.Segments))
-		c.collectUnresolved(ch, name, t)
+		gauge(c.unresolved, float64(t.UnresolvedCollapses()))
 
 		c.collectOpStats(ch, name, t.OpStats())
 	}
@@ -178,13 +170,6 @@ func (c *catalogCollector) Collect(ch chan<- prometheus.Metric) {
 		gauge(c.backfill, float64(pending))
 
 		c.collectOpStats(ch, name, a.OpStats())
-	}
-}
-
-// collectUnresolved emits the table's unresolved-collapse count when its handle reports one.
-func (c *catalogCollector) collectUnresolved(ch chan<- prometheus.Metric, name string, table any) {
-	if u, ok := table.(unresolvedCollapser); ok {
-		ch <- prometheus.MustNewConstMetric(c.unresolved, prometheus.GaugeValue, float64(u.UnresolvedCollapses()), name)
 	}
 }
 
