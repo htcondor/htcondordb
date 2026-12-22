@@ -264,19 +264,50 @@ func TestRefusedUpdateRepairIsPaced(t *testing.T) {
 	assertMatches(t, d, freshMirror(t, logPath))
 }
 
-// TestReconcileClearsQueuedRepairs: a reconcile reads every key, so a key queued by the incremental
-// path is settled by it and not read for again.
+// TestReconcileClearsQueuedRepairs: a reconcile reads every key, so keys the incremental path had
+// queued or given up on are settled by it: the next pass reads the log for none of them, and a key
+// given up on can be queued again. This holds whether or not the reconcile itself met an
+// unreadable key.
 func TestReconcileClearsQueuedRepairs(t *testing.T) {
-	dir := t.TempDir()
-	logPath := filepath.Join(dir, "job_queue.log")
-	writeFile(t, logPath, repairLog)
-	s := NewJobSync(persistentDB(t), JobSyncConfig{Filename: logPath, Logger: quietLogger()})
-	s.repairs.add([]string{"1.0"})
-	if err := s.reconcileReload(context.Background(), "test"); err != nil {
-		t.Fatal(err)
-	}
-	if len(s.repairs.keys) != 0 {
-		t.Errorf("queued repairs survived a reconcile: %v", s.repairs.keys)
+	for _, withMiss := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reconcile_met_unreadable_key=%v", withMiss), func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "job_queue.log")
+			writeFile(t, logPath, repairLog)
+			d := persistentDB(t)
+			s := NewJobSync(d, JobSyncConfig{Filename: logPath, Logger: quietLogger()})
+			ctx := context.Background()
+			if err := s.Poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			s.repairs.add([]string{"1.0"})
+			s.repairs.abandoned = map[string]struct{}{"1.1": {}}
+			if withMiss {
+				putAd(t, d, "1.1", map[string]int64{"Stale": 1})
+				unreadableHook = func(table *db.DB, key string) bool { return table == d && key == "1.1" }
+				t.Cleanup(func() { unreadableHook = nil })
+			}
+			if err := s.reconcileReload(ctx, "test"); err != nil {
+				t.Fatal(err)
+			}
+			unreadableHook = nil
+			before := s.Status().Repaired
+
+			// A pass after the reconcile: a key still queued would be read for and rewritten.
+			appendFile(t, logPath, "105 \n103 1.1 JobStatus 4\n106 \n")
+			if err := s.Poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := s.Status().Repaired; got != before {
+				t.Errorf("Repaired %d -> %d: a key queued before the reconcile was rewritten after it", before, got)
+			}
+			if len(s.repairs.keys) != 0 {
+				t.Errorf("queued repairs survived a reconcile: %v", s.repairs.keys)
+			}
+			s.repairs.add([]string{"1.1"})
+			if _, ok := s.repairs.keys["1.1"]; !ok {
+				t.Error("a key given up on before the reconcile still cannot be queued after it")
+			}
+		})
 	}
 }
 
@@ -325,4 +356,83 @@ func TestRepairWaitsForReplacedLog(t *testing.T) {
 	if _, queued := s.repairs.keys["1.0"]; !queued {
 		t.Error("the key was dropped rather than left for the reconcile")
 	}
+}
+
+// TestRepairedClusterChainsProcsCreatedWithoutIt: a proc created while its cluster ad could not be
+// read was not chained to it. Rewriting the cluster ad whole has to chain those procs too, or they
+// keep missing the cluster's attributes (Owner here) until the next reconcile.
+func TestRepairedClusterChainsProcsCreatedWithoutIt(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "job_queue.log")
+	writeFile(t, logPath, repairLog)
+	d := persistentDB(t)
+	s := NewJobSync(d, JobSyncConfig{Filename: logPath, Logger: quietLogger()})
+	ctx := context.Background()
+	if err := s.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The cluster ad does not read back: a proc created now finds no parent to chain from.
+	if _, err := s.clusters.Delete("01.-1"); err != nil {
+		t.Fatal(err)
+	}
+	appendFile(t, logPath, "105 \n101 1.2 Job Machine\n103 1.2 ClusterId 1\n103 1.2 ProcId 2\n106 \n")
+	if err := s.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ad, _ := d.LookupClassAd("1.2"); ad != nil {
+		if _, has := ad.Lookup("Owner"); has {
+			t.Fatal("precondition: 1.2 was chained to a cluster ad that could not be read")
+		}
+	}
+
+	appendFile(t, logPath, "105 \n103 01.-1 Cmd \"/bin/x\"\n106 \n")
+	unappliedOnce(t, "01.-1")
+	if err := s.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := NewJobSync(persistentDB(t), JobSyncConfig{Filename: logPath, Logger: quietLogger()})
+	if err := want.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertMatches(t, s.clusters, want.clusters)
+	assertMatches(t, d, want.target)
+}
+
+// TestRepairWaitsForOpenTransaction: the repair builds each ad from the log up to the tailer's
+// position, which inside an open transaction includes ops not yet committed. It waits for the
+// transaction to end, then repairs from the committed state.
+func TestRepairWaitsForOpenTransaction(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "job_queue.log")
+	writeFile(t, logPath, repairLog)
+	d := persistentDB(t)
+	s := NewJobSync(d, JobSyncConfig{Filename: logPath, Logger: quietLogger()})
+	ctx := context.Background()
+	if err := s.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	putAd(t, d, "1.0", map[string]int64{"Stale": 1})
+	appendFile(t, logPath, "105 \n103 1.0 JobStatus 9\n")
+	unappliedOnce(t, "1.0")
+	if err := s.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !s.explicit {
+		t.Fatal("precondition: the pass did not end inside the transaction")
+	}
+	if got := s.Status().Repaired; got != 0 {
+		t.Errorf("Repaired = %d: the key was rewritten inside an open transaction", got)
+	}
+	if ad, _ := d.LookupClassAd("1.0"); ad != nil {
+		if v, ok := ad.EvaluateAttrInt("JobStatus"); ok && v == 9 {
+			t.Error("an op from a transaction not yet committed reached the table")
+		}
+	}
+
+	appendFile(t, logPath, "106 \n")
+	if err := s.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Status().Repaired; got != 1 {
+		t.Errorf("Repaired = %d once the transaction committed, want 1", got)
+	}
+	assertMatches(t, d, tailerMirror(t, logPath))
 }
