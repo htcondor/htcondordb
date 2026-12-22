@@ -324,6 +324,34 @@ counted in `<Source>ReconcileLookupMiss`. These metrics show the state of the st
   segment because a chain still read from it. A healthy store counts some: a delta written
   between the collapse and the reclaim keeps its segment until the next one. A count that
   climbs while the store is quiet means chains are not being collapsed.
+- `htcondordb_store_unresolved_collapses{table}` is the number of keys whose delta chain the
+  collapse could not merge for a reason a retry will not change. A key leaves the count when it is
+  written whole or deleted. It is zero on a healthy store.
+- `htcondordb_store_collapse_failures_total{reason,outcome}` counts the times a collapse could not
+  finish a key, by the reason the merge failed (`commit-conflict` for a commit that kept losing
+  to a concurrent writer). `outcome` is `unresolved` (counted in
+  `htcondordb_store_unresolved_collapses`), `retry` (tried again by the next pass) or `dropped`
+  (the key has no live version). A key is counted once per pass that tries it.
+- `htcondordb_store_corrupt_chain_links_by_kind_total{kind,site}` splits
+  `htcondordb_store_corrupt_chain_links_total` by what was wrong with the link
+  (`segment-out-of-range`, `segment-reaped`, `offset-outside-segment`) and by the walk that found
+  it (`find-current`, `find-visible`, `conflict-check`, `chain-versions`, `resolve`,
+  `newest-whole`, `dir-rebuild`, `other`).
+
+A minute after start, and then whenever a table's unresolved count changes (at most every five
+minutes), the daemon logs a WARN line `delta-chain collapse could not finish keys` with the table,
+the count, and up to ten parked keys:
+
+```
+table=jobs unresolved=454 sample="123.0 unresolved reason=delta-no-base parked=2026-12-22T15:04:05Z read=ok via=chain delta=true; ..."
+```
+
+`reason` is why the collapse could not merge the key, `parked` is when it was first parked, and
+`read`, `via` and `delta` are the result of a point read of the key when the line was written:
+`ok` or the reason the read failed, where the current record was found (`chain`, `sealed-index`,
+or `-` for none), and whether that record is a delta. The line also carries the nonzero
+`collapse_failures` and `corrupt_chain_links` counts. When the count returns to zero, an INFO line
+`delta-chain collapse: no keys left parked as unresolved` is logged.
 
 ### Values a history-import job cannot send
 
