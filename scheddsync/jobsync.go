@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1190,6 +1191,10 @@ func (r *reconciler) apply(e *classadlog.LogEntry) error {
 		}
 		r.curAd.InsertExpr(e.Name, expr)
 		r.destroy = false
+		// A set after a delete of the same attribute in this run undoes the delete. flush applies a
+		// run's sets before its deletes, so curDels must hold only the attributes whose last op in
+		// the run is a delete; otherwise a delete followed by a set loses the attribute.
+		r.curDels = slices.DeleteFunc(r.curDels, func(n string) bool { return strings.EqualFold(n, e.Name) })
 	case classadlog.OpDeleteAttribute:
 		r.curAd.Delete(e.Name)
 		r.curDels = append(r.curDels, e.Name)
