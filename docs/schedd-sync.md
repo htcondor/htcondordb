@@ -290,6 +290,36 @@ and attribute and counted in the collector ad's `<Source>TooDeep` and in
 its cursor past it, counted in `ImportJob_<name>_SkippedTooDeepTotal` and
 `htcondordb_import_job_skipped_too_deep_total{import_job}`.
 
+### Keys the store cannot read
+
+If the store holds a key from `job_queue.log` but cannot read the record behind it, it refuses
+every update to that key. The sync rewrites such a key whole, from the key's ad in the log, which
+makes it readable again. The rewritten row is the one a fresh load of the log would produce: the
+`Key` stamp, and for a proc its cluster ad's attributes.
+
+- **A reconcile** rewrites each key it cannot read once it has replayed the log, and deletes the
+  key if the log no longer has it. A reconcile logs one WARN line giving the number of keys found,
+  the number rewritten, and a sample of any it could not write.
+- **Between reconciles**, the store refuses an update to such a key, and the refusal is logged
+  as before. The tailer then reads `job_queue.log` from the start to its position and rewrites
+  the key. This read takes as long as reading the whole log. It waits at least a minute after
+  the previous one, and at least ten times as long as that read took. Keys refused in the
+  meantime are rewritten together by the next read. If the log was compacted in the
+  meantime, the reconcile that follows rewrites them instead.
+
+Rewritten keys are counted in `<Source>Repaired` on the collector ad and in
+`htcondordb_sync_repaired_keys_total{kind,source}`. Keys a reconcile found it could not read are
+counted in `<Source>ReconcileLookupMiss`. These metrics show the state of the store's delta chains:
+
+- `htcondordb_store_delta_chain_gaps_unclosed_total` counts reads refused because a chain was
+  missing a version between its whole record and its newest record. The ad's
+  `DeltaUnreadableChainGap` counts updates refused for the same reason.
+- `htcondordb_store_reclaim_kept_for_delta_chains_total` counts the times compaction kept a dead
+  segment because a chain still read from it. A count that climbs while the store is quiet means
+  chains are not being collapsed.
+
+Both are zero on a healthy store.
+
 ### Values a history-import job cannot send
 
 A history-import job sends each record to a v0.35.0 or later server exactly, as a

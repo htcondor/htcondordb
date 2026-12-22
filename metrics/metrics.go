@@ -67,6 +67,16 @@ type catalogCollector struct {
 	// maintenance pass's index backfill has left. It falls as passes run and jumps when an
 	// index is added; a value that never falls means the backfill is off or failing.
 	backfill *prometheus.Desc
+	// unresolved is the keys a table's delta-chain collapse could not materialize, for a table
+	// whose handle reports it (see unresolvedCollapser).
+	unresolved *prometheus.Desc
+}
+
+// unresolvedCollapser is a mutable table that reports how many of its keys end in a delta chain
+// the store could not collapse. The count is kept per collection in classad; a table handle that
+// does not expose it simply has no series.
+type unresolvedCollapser interface {
+	UnresolvedCollapses() int
 }
 
 func newCatalogCollector(cat *db.Catalog) *catalogCollector {
@@ -98,6 +108,8 @@ func newCatalogCollector(cat *db.Catalog) *catalogCollector {
 			"Sealed archive segments whose index lacks postings for an indexed attribute and so scan in full on it, by table. Rises when an index is added and falls as the maintenance backfill reaches older segments.", tbl, nil),
 		opMax: prometheus.NewDesc(namespace+"_op_max_seconds",
 			"Longest single occurrence of each store stall point (worst-case latency since start), by table and op. The mean (op_seconds_total/op_ops_total) hides tail stalls; this surfaces them.", tblOp, nil),
+		unresolved: prometheus.NewDesc(namespace+"_store_unresolved_collapses",
+			"Keys ending in a delta chain the store could not collapse for a reason a retry will not fix, by table -- usually a chain whose whole record is gone, so the key does not read. Each stays counted until the key is written whole or deleted. Zero on a healthy store.", tbl, nil),
 	}
 }
 
@@ -114,6 +126,7 @@ func (c *catalogCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.staleIndex
 	ch <- c.mappings
 	ch <- c.backfill
+	ch <- c.unresolved
 }
 
 func (c *catalogCollector) Collect(ch chan<- prometheus.Metric) {
@@ -132,6 +145,7 @@ func (c *catalogCollector) Collect(ch chan<- prometheus.Metric) {
 		gauge(c.live, float64(st.LiveBytes()))
 		gauge(c.dead, float64(st.DeadBytes))
 		gauge(c.segments, float64(st.Segments))
+		c.collectUnresolved(ch, name, t)
 
 		c.collectOpStats(ch, name, t.OpStats())
 	}
@@ -164,6 +178,13 @@ func (c *catalogCollector) Collect(ch chan<- prometheus.Metric) {
 		gauge(c.backfill, float64(pending))
 
 		c.collectOpStats(ch, name, a.OpStats())
+	}
+}
+
+// collectUnresolved emits the table's unresolved-collapse count when its handle reports one.
+func (c *catalogCollector) collectUnresolved(ch chan<- prometheus.Metric, name string, table any) {
+	if u, ok := table.(unresolvedCollapser); ok {
+		ch <- prometheus.MustNewConstMetric(c.unresolved, prometheus.GaugeValue, float64(u.UnresolvedCollapses()), name)
 	}
 }
 
@@ -343,6 +364,7 @@ type syncCollector struct {
 	syncResyncs      *prometheus.Desc
 	syncAbsentKey    *prometheus.Desc
 	syncTooDeep      *prometheus.Desc
+	syncRepaired     *prometheus.Desc
 	deltaFallback    *prometheus.Desc
 	syncReconciles   *prometheus.Desc
 	syncReconcileErr *prometheus.Desc
@@ -393,6 +415,8 @@ func newSyncCollector(sources func() []dbad.StatusSource, exporters func() []dba
 			"Set/DeleteAttribute ops the schedd-sync tailer applied to a key not present in its view, by kind and source. Each fabricates an identity-less 'orphan' ad (only the update's attributes); a valid log writes a key's NewClassAd first, so this should be ~0. A climbing value localizes partial-ad churn to updates landing on unresolvable keys.", sync, nil),
 		syncTooDeep: prometheus.NewDesc(namespace+"_sync_too_deep_total",
 			"Values the schedd-sync tailer dropped because they nest deeper than the store can hold, by kind and source: attribute values on the job_queue.log source (the rest of the job is still mirrored), whole records on the history and epoch sources. The refusal is permanent, so the tailer skips the value instead of retrying; a non-zero value names data the mirror does not have.", sync, nil),
+		syncRepaired: prometheus.NewDesc(namespace+"_sync_repaired_keys_total",
+			"Keys the store held but could not read that the schedd-sync tailer wrote whole from the source log, by kind and source. Such a key refuses every update until it is written whole; a reconcile rewrites each one it finds, and the tailer rewrites one after an update to it is refused. Nonzero means the store lost the record behind those keys; the mirror has since been corrected.", sync, nil),
 		deltaFallback: prometheus.NewDesc(namespace+"_delta_fallback_total",
 			"Patch writes that did NOT store a delta record, by reason. \"removal\": the write deleted an attribute, which a delta cannot express. \"bound\": the key's chain reached DeltaMax. \"no_base\": no whole record to chain to (a create). \"ineligible\": delta records not in use for the write. \"unreadable_base\": REFUSED -- the key was present but its current record could not be read; before that refusal existed each of these stored the transaction's attributes as a whole record, producing an identity-less row (no ClusterId/JobStatus/Key). A climbing unreadable_base means the store is failing to resolve keys it holds.",
 			[]string{"reason"}, nil),
@@ -476,6 +500,7 @@ func (c *syncCollector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(c.syncResyncs, prometheus.CounterValue, float64(s.Resyncs), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncAbsentKey, prometheus.CounterValue, float64(s.SetAttrAbsentKey), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncTooDeep, prometheus.CounterValue, float64(s.TooDeep), s.Kind, s.Source)
+			ch <- prometheus.MustNewConstMetric(c.syncRepaired, prometheus.CounterValue, float64(s.Repaired), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncReconciles, prometheus.CounterValue, float64(s.Reconciles), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncReconcileErr, prometheus.CounterValue, float64(s.ReconcileFailures), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncCommitSecs, prometheus.CounterValue, s.CommitSeconds, s.Kind, s.Source)
@@ -673,6 +698,23 @@ func Handler(ctx context.Context, cat *db.Catalog, sources func() []dbad.StatusS
 			Name: "htcondordb_dbrpc_request_panics_total",
 			Help: "Read requests failed because serving them panicked. Each is a server bug; the daemon log holds the panic and its stack.",
 		}, func() float64 { return float64(requestPanics()) }),
+		// Delta-chain upkeep, process-wide because classad counts it at package level. Both are zero
+		// on a healthy store.
+		//
+		// A reclaim keeps a dead segment when a key ending in a delta still has a version in it, and
+		// frees it once that chain is collapsed: a count that climbs while the store is quiet means
+		// chains are not being collapsed.
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "htcondordb_store_reclaim_kept_for_delta_chains_total",
+			Help: "Times a reclaim left a dead segment in place because a key ending in a delta chain still had a version in it. Each is reclaimed once that chain is collapsed; a value that climbs while the store is quiet means chains are not being collapsed.",
+		}, func() float64 { return float64(collections.ReclaimKeptForDeltaChains()) }),
+		// A delta read refused because a version between the chain's whole record and its newest
+		// record could not be found. Such a key reads as absent until it is written whole, which for
+		// the jobs mirror is what htcondordb_sync_repaired_keys_total counts.
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "htcondordb_store_delta_chain_gaps_unclosed_total",
+			Help: "Delta reads refused because a version between the chain's whole record and its newest record could not be found. The key reads as absent until it is written whole. Zero on a healthy store.",
+		}, func() float64 { return float64(db.DeltaChainGapsUnclosed()) }),
 		newCatalogCollector(cat),
 		&viewCollector{cat: cat},
 		newSyncCollector(sources, exporters, importers),
