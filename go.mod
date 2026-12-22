@@ -28,8 +28,8 @@ require (
 	github.com/hashicorp/go-hclog v1.6.3
 	github.com/hashicorp/raft v1.8.0
 	github.com/hashicorp/raft-boltdb/v2 v2.4.2
-	github.com/htcondor/cedar v0.7.28
-	github.com/htcondor/golang-htcondor v0.38.0
+	github.com/htcondor/cedar v0.7.29
+	github.com/htcondor/golang-htcondor v0.40.0
 	github.com/klauspost/compress v1.21.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3

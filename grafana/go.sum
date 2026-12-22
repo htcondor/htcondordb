@@ -146,10 +146,10 @@ github.com/hashicorp/go-uuid v1.0.3 h1:2gKiV6YVmrJ1i2CKKa9obLvRieoRGviZFL26PcT/C
 github.com/hashicorp/go-uuid v1.0.3/go.mod h1:6SBZvOh/SIDV7/2o3Jml5SYk/TvGqwFJ/bN7x4byOro=
 github.com/hashicorp/yamux v0.1.2 h1:XtB8kyFOyHXYVFnwT5C3+Bdo8gArse7j2AQ0DA0Uey8=
 github.com/hashicorp/yamux v0.1.2/go.mod h1:C+zze2n6e/7wshOZep2A70/aQU6QBRWJO/G6FT1wIns=
-github.com/htcondor/cedar v0.7.28 h1:+ICxmqj06s0GvnrJkAPeEOqd3S4WjOCxdC0kf2fTvug=
-github.com/htcondor/cedar v0.7.28/go.mod h1:4l97LWUyovaM4eGkMJu6Ao/w8s7KpKxsRyaxoeZo0RM=
-github.com/htcondor/golang-htcondor v0.38.0 h1:ihSeghjC+ABji7rOQopV66hTYz1mKVCf/IRFNjaXksw=
-github.com/htcondor/golang-htcondor v0.38.0/go.mod h1:LkCPE8QbSAchNO/CQsVFg9isGBMC8UGUZpY14UvAEFw=
+github.com/htcondor/cedar v0.7.29 h1:kJPLxlegoV2HRbIq5UK5S7h9Ev99QnFyCtSNpxZKxKc=
+github.com/htcondor/cedar v0.7.29/go.mod h1:4l97LWUyovaM4eGkMJu6Ao/w8s7KpKxsRyaxoeZo0RM=
+github.com/htcondor/golang-htcondor v0.40.0 h1:PG8EkH+5+W9Em+T9m3E8WAJF+qAGRqLOE0Fp3lrxepk=
+github.com/htcondor/golang-htcondor v0.40.0/go.mod h1:U/b1XED82ugWAClPAwFs1dtr0QLpNGeTyf3ZHuCupHw=
 github.com/jaegertracing/jaeger-idl v0.14.0 h1:qfeFswJMftWq2CJKvpws5Zlcpfnnmf9+LmDwTYOUMPo=
 github.com/jaegertracing/jaeger-idl v0.14.0/go.mod h1:XGC1/asZXDZTJdN5ZUooZROTlAc6tsbW6sxtF0PNODk=
 github.com/jcmturner/aescts/v2 v2.0.0 h1:9YKLH6ey7H4eDBXW8khjYslgyqG2xZikXP0EQFKrle8=

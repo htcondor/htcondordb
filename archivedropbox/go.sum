@@ -29,10 +29,10 @@ github.com/gorilla/sessions v1.2.1/go.mod h1:dk2InVEVJ0sfLlnXv9EAgkf6ecYs/i80K/z
 github.com/hashicorp/go-uuid v1.0.2/go.mod h1:6SBZvOh/SIDV7/2o3Jml5SYk/TvGqwFJ/bN7x4byOro=
 github.com/hashicorp/go-uuid v1.0.3 h1:2gKiV6YVmrJ1i2CKKa9obLvRieoRGviZFL26PcT/Co8=
 github.com/hashicorp/go-uuid v1.0.3/go.mod h1:6SBZvOh/SIDV7/2o3Jml5SYk/TvGqwFJ/bN7x4byOro=
-github.com/htcondor/cedar v0.7.28 h1:+ICxmqj06s0GvnrJkAPeEOqd3S4WjOCxdC0kf2fTvug=
-github.com/htcondor/cedar v0.7.28/go.mod h1:4l97LWUyovaM4eGkMJu6Ao/w8s7KpKxsRyaxoeZo0RM=
-github.com/htcondor/golang-htcondor v0.38.0 h1:ihSeghjC+ABji7rOQopV66hTYz1mKVCf/IRFNjaXksw=
-github.com/htcondor/golang-htcondor v0.38.0/go.mod h1:LkCPE8QbSAchNO/CQsVFg9isGBMC8UGUZpY14UvAEFw=
+github.com/htcondor/cedar v0.7.29 h1:kJPLxlegoV2HRbIq5UK5S7h9Ev99QnFyCtSNpxZKxKc=
+github.com/htcondor/cedar v0.7.29/go.mod h1:4l97LWUyovaM4eGkMJu6Ao/w8s7KpKxsRyaxoeZo0RM=
+github.com/htcondor/golang-htcondor v0.40.0 h1:PG8EkH+5+W9Em+T9m3E8WAJF+qAGRqLOE0Fp3lrxepk=
+github.com/htcondor/golang-htcondor v0.40.0/go.mod h1:U/b1XED82ugWAClPAwFs1dtr0QLpNGeTyf3ZHuCupHw=
 github.com/jcmturner/aescts/v2 v2.0.0 h1:9YKLH6ey7H4eDBXW8khjYslgyqG2xZikXP0EQFKrle8=
 github.com/jcmturner/aescts/v2 v2.0.0/go.mod h1:AiaICIRyfYg35RUkr8yESTqvSy7csK90qZ5xfvvsoNs=
 github.com/jcmturner/dnsutils/v2 v2.0.0 h1:lltnkeZGL0wILNvrNiVCR6Ro5PGU/SeBvVO/8c/iPbo=
