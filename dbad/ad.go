@@ -370,6 +370,7 @@ func AddAttrs(ad *classad.ClassAd, in Input) {
 		ad.InsertAttr(p+"Reconciles", s.Reconciles)
 		ad.InsertAttr(p+"ReconcileFailures", s.ReconcileFailures)
 		ad.InsertAttr(p+"ReconcileLookupMiss", s.ReconcileLookupMiss)
+		ad.InsertAttr(p+"Repaired", s.Repaired)
 		ad.InsertAttr(p+"Unapplied", s.Unapplied)
 		ad.InsertAttr(p+"TooDeep", s.TooDeep)
 		if !s.LastSync.IsZero() {
