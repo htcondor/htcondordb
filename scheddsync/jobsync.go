@@ -1155,6 +1155,10 @@ type reconciler struct {
 	curTable *db.DB   // the table curKey routes to; nil for a dropped namespace
 	destroy  bool     // the current key was destroyed within the log window
 	reset    bool     // the current run began the key's ad again (a NewClassAd)
+	// runOps counts the current run's data ops so far, and midReset is set when a NewClassAd came
+	// after one of them: the run destroyed or changed the key and then began its ad again.
+	runOps   int
+	midReset bool
 	// curTooDeep names the attributes whose SetAttribute this run skipped as too deep to store.
 	curTooDeep []string
 }
@@ -1169,11 +1173,17 @@ func (r *reconciler) apply(e *classadlog.LogEntry) error {
 			return err
 		}
 		r.curKey, r.curAd, r.curDels, r.destroy, r.reset = e.Key, classad.New(), nil, false, false
+		r.runOps, r.midReset = 0, false
 		r.curTable = routeTable(e.Key, r.jobs, r.users, r.jobsets, r.clusters, r.header, r.clusterprivate)
 	}
+	prior := r.runOps
+	r.runOps++
 	switch e.OpType {
 	case classadlog.OpNewClassAd:
 		r.curAd, r.curDels, r.destroy, r.reset = classad.New(), nil, false, true
+		if prior > 0 {
+			r.midReset = true
+		}
 		if e.MyType != "" && e.MyType != "(unknown)" {
 			r.curAd.InsertAttrString("MyType", e.MyType)
 		}
@@ -1236,7 +1246,9 @@ func (r *reconciler) heldBefore(table *db.DB, key string) bool {
 
 func (r *reconciler) flush() error {
 	key, ad, dels, table, destroy, reset := r.curKey, r.curAd, r.curDels, r.curTable, r.destroy, r.reset
+	midReset := r.midReset
 	r.curKey, r.curAd, r.curDels, r.curTable, r.destroy, r.reset = "", nil, nil, nil, false, false
+	r.runOps, r.midReset = 0, false
 	if deep := r.curTooDeep; len(deep) > 0 {
 		r.curTooDeep = nil
 		r.log.Warn("job_queue.log: skipping attributes that nest too deeply to store",
@@ -1273,6 +1285,7 @@ func (r *reconciler) flush() error {
 		return r.maybeCommit()
 	}
 
+	_, seenBefore := tableSeen[key]
 	tableSeen[key] = struct{}{}
 	if repairing {
 		// A later run for a key that could not be read: it goes onto the log's ad being built for
@@ -1281,6 +1294,18 @@ func (r *reconciler) flush() error {
 		return nil
 	}
 	tx := r.batchTx(table)
+
+	if reset && (midReset || seenBefore) {
+		// The run began the key's ad again after it already had one: a NewClassAd following a
+		// destroy or other ops in this run, or one in a later run for a key an earlier run of this
+		// reconcile wrote. The tailer's row after it is the run's ad and nothing from before, so
+		// it is written whole rather than merged. (A key's first run that opens with its
+		// NewClassAd still merges onto the stored row, below.)
+		ad.InsertAttrString(KeyAttr, key)
+		tx.NewClassAd(key, ad)
+		r.n++
+		return r.maybeCommit()
+	}
 
 	// Merge this run's sets and deletes onto whatever row is already present -- the STORED row on a
 	// key's first run this reconcile, or the row this reconcile already wrote on a later,
