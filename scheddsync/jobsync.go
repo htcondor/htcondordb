@@ -1448,9 +1448,9 @@ func (r *reconciler) finish() error {
 		for key, ad := range ads {
 			ad.InsertAttrString(KeyAttr, key)
 		}
-		written, failed, err := writeWhole(table, ads, nil)
-		r.repaired += int64(written)
-		r.repairFailed = append(r.repairFailed, failed...)
+		res, err := writeWhole(table, ads, nil)
+		r.repaired += int64(len(res.written))
+		r.repairFailed = append(r.repairFailed, res.notWritten()...)
 		if err != nil {
 			return err
 		}

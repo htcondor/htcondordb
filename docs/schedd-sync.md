@@ -308,8 +308,9 @@ makes it readable again. The rewritten row is the one a fresh load of the log wo
   the previous one, and at least ten times as long as that read took. Keys refused in the
   meantime are rewritten together by the next read. If the log was compacted in the
   meantime, the reconcile that follows rewrites them instead. The tailer applies nothing else
-  while this read runs. A key still not rewritten after two reads is logged once and left to
-  the next reconcile.
+  while this read runs. A key the store refuses to take whole after two reads is logged once
+  and left to the next reconcile. A key missed for another reason, such as a conflict or a
+  failed commit, stays queued for the next read.
 
 Rewritten keys are counted in `<Source>Repaired` on the collector ad and in
 `htcondordb_sync_repaired_keys_total{kind,source}`. Keys a reconcile found it could not read are

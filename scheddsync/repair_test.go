@@ -353,8 +353,10 @@ func TestRepairWaitsForReplacedLog(t *testing.T) {
 	if got := s.Status().Repaired; got != 0 {
 		t.Errorf("Repaired = %d from a log the tailer did not read", got)
 	}
-	if _, queued := s.repairs.keys["1.0"]; !queued {
+	if n, queued := s.repairs.keys["1.0"]; !queued {
 		t.Error("the key was dropped rather than left for the reconcile")
+	} else if n != 0 {
+		t.Errorf("the key was charged %d reads for a log that was not read", n)
 	}
 }
 

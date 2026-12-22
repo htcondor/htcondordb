@@ -23,13 +23,14 @@ import (
 // so it queues the key and builds the ad by reading the log from its start to the tailer's
 // position, which is a read of the whole file, done in the poll: the tailer applies nothing else
 // while it runs. That read is paced (repairPacing) so a store with many such keys, each refused on
-// its next update, does not re-read a large log on every poll, and each key gets at most
-// repairMaxReads of them, so a key that cannot be written whole does not cost one every period
-// until the next reconcile.
+// its next update, does not re-read a large log on every poll. A key the store refuses to take
+// whole on repairMaxReads of them is given up on, so it does not cost one every period until the
+// next reconcile; a key missed for a reason that may pass (a conflict, a commit error, a read that
+// failed) is not charged.
 
 // repairQueue is the incremental path's set of keys awaiting a whole rewrite.
 type repairQueue struct {
-	// keys maps each queued key to the number of reads of the log already spent on it.
+	// keys maps each queued key to the number of reads after which the store refused its write.
 	keys map[string]int
 	// abandoned holds the keys given up on after repairMaxReads, which are not queued again: each
 	// refused update to one would otherwise start its reads over. The next reconcile settles them.
@@ -55,8 +56,8 @@ func (q *repairQueue) add(keys []string) {
 // clear forgets every queued and abandoned key: a reconcile has read each one.
 func (q *repairQueue) clear() { q.keys, q.abandoned = nil, nil }
 
-// spent records a read of the log that did not repair keys, and returns the keys that have now
-// had repairMaxReads, which it moves from the queue to abandoned.
+// spent records a read after which the store refused to write keys whole, and returns the keys
+// refused repairMaxReads times, which it moves from the queue to abandoned.
 func (q *repairQueue) spent(keys []string) []string {
 	var dropped []string
 	for _, k := range keys {
@@ -78,8 +79,8 @@ func (q *repairQueue) spent(keys []string) []string {
 	return dropped
 }
 
-// repairMaxReads is how many reads of the log a queued key gets before it is left to the next
-// reconcile.
+// repairMaxReads is how many reads of the log after which the store refuses a key's whole write
+// it takes to leave the key to the next reconcile.
 const repairMaxReads = 2
 
 // repairMinInterval is the least time between two reads of the log for repairs, and
@@ -99,13 +100,27 @@ func repairPacing(took time.Duration) time.Duration {
 // the next reconcile settles any that still conflict.
 const writeWholeAttempts = 3
 
+// wholeResult is what writeWhole did with each key.
+type wholeResult struct {
+	written []string // stored whole, or deleted
+	// refused were turned down by the store (db.UnappliedError): it will not take this write, and
+	// trying again cannot change that.
+	refused []string
+	// pending were not written for a reason a later attempt may not meet: a conflict on every
+	// attempt, or a commit error. Whether a key in a failed commit landed is not known.
+	pending []string
+}
+
+func (r wholeResult) notWritten() []string {
+	return append(append([]string(nil), r.refused...), r.pending...)
+}
+
 // writeWhole stores each ad in ads whole and deletes each key in destroy, in transactions of at most
 // reconcileBatch writes, re-issuing conflicted keys. Nothing else is written to these keys in the
 // same transaction: a SetAttribute or DeleteAttribute ahead of the NewClassAd would take the patch
-// path, which is what the store refuses for an unreadable key. It returns how many keys were written
-// and which were not: conflicted every time, or refused (db.UnappliedError). Any other commit error
-// is returned.
-func writeWhole(table *db.DB, ads map[string]*classad.ClassAd, destroy []string) (int, []string, error) {
+// path, which is what the store refuses for an unreadable key. A commit error other than a conflict
+// or an unapplied write stops it: that batch and the rest are returned pending, with the error.
+func writeWhole(table *db.DB, ads map[string]*classad.ClassAd, destroy []string) (wholeResult, error) {
 	type write struct {
 		key string
 		ad  *classad.ClassAd // nil: delete
@@ -117,8 +132,7 @@ func writeWhole(table *db.DB, ads map[string]*classad.ClassAd, destroy []string)
 	for _, k := range destroy {
 		pending = append(pending, write{k, nil})
 	}
-	written := 0
-	var failed []string
+	var res wholeResult
 	for start := 0; start < len(pending); start += reconcileBatch {
 		batch := pending[start:min(start+reconcileBatch, len(pending))]
 		for attempt := 1; len(batch) > 0; attempt++ {
@@ -139,7 +153,9 @@ func writeWhole(table *db.DB, ads map[string]*classad.ClassAd, destroy []string)
 				err = writeWholeCommitHook(keys, err)
 			}
 			if err == nil {
-				written += len(batch)
+				for _, w := range batch {
+					res.written = append(res.written, w.key)
+				}
 				break
 			}
 			var conflict *db.ConflictError
@@ -152,26 +168,36 @@ func writeWhole(table *db.DB, ads map[string]*classad.ClassAd, destroy []string)
 				for _, w := range batch {
 					if _, ok := retry[w.key]; ok {
 						next = append(next, w)
+					} else {
+						res.written = append(res.written, w.key)
 					}
 				}
-				written += len(batch) - len(next)
 				if attempt >= writeWholeAttempts {
 					for _, w := range next {
-						failed = append(failed, w.key)
+						res.pending = append(res.pending, w.key)
 					}
 					next = nil
 				}
 				batch = next
 			case errors.As(err, &unapplied):
-				written += len(batch) - len(unapplied.Keys)
-				failed = append(failed, unapplied.Keys...)
+				refused := keySet(unapplied.Keys)
+				for _, w := range batch {
+					if _, no := refused[w.key]; no {
+						res.refused = append(res.refused, w.key)
+					} else {
+						res.written = append(res.written, w.key)
+					}
+				}
 				batch = nil
 			default:
-				return written, failed, err
+				for _, w := range pending[start:] {
+					res.pending = append(res.pending, w.key)
+				}
+				return res, err
 			}
 		}
 	}
-	return written, failed, nil
+	return res, nil
 }
 
 // writeWholeCommitHook, when non-nil, replaces the error a whole write's commit returned, given the
@@ -232,7 +258,8 @@ func (s *JobSync) repairUnreadable(ctx context.Context) {
 	took := time.Since(start)
 	s.repairs.nextAt = start.Add(repairPacing(took))
 	if !ok {
-		s.abandonRepairs(s.repairs.spent(setKeys(keys)))
+		// Nothing was written and nothing was learned about the keys; they stay queued. The pacing
+		// bounds what another read costs, and a replaced log brings a reconcile that settles them.
 		return
 	}
 
@@ -259,8 +286,7 @@ func (s *JobSync) repairUnreadable(ctx context.Context) {
 		}
 		byTable[table][key] = ad
 	}
-	var repaired int
-	var failed []string
+	var all wholeResult
 	var werr error
 	// Cluster ads first, so a proc repaired alongside its cluster chains to the repaired ad.
 	for _, table := range []*db.DB{s.clusters, s.users, s.jobsets, s.header, s.clusterprivate, s.target} {
@@ -275,34 +301,36 @@ func (s *JobSync) repairUnreadable(ctx context.Context) {
 			}
 			s.stripTooDeepLogged(key, ad)
 		}
-		n, f, err := writeWhole(table, byTable[table], destroys[table])
-		repaired += n
-		failed = append(failed, f...)
+		res, err := writeWhole(table, byTable[table], destroys[table])
+		all.written = append(all.written, res.written...)
+		all.refused = append(all.refused, res.refused...)
+		all.pending = append(all.pending, res.pending...)
 		if err != nil && werr == nil {
 			werr = err
 		}
-		if table == s.clusters && err == nil {
-			s.rechainChildren(byTable[table], f)
+		if table == s.clusters {
+			s.rechainChildren(byTable[table], res.written)
 		}
 	}
+	repaired := len(all.written)
 	s.mRepaired.Add(int64(repaired))
-	// Every key this read covered leaves the queue unless its write failed, and a failed one is
-	// charged the read.
-	notDone := failed
-	if werr != nil {
-		notDone = setKeys(keys)
-	}
-	notDoneSet := keySet(notDone)
+	// A key leaves the queue once written, or once the read showed nothing to write. A key the
+	// store refused is charged the read, toward repairMaxReads: the store has said it will not take
+	// that write. A key not written for any other reason -- a conflict every time, a commit error --
+	// stays queued uncharged, since the next read may well land it.
+	stay := keySet(all.notWritten())
 	for k := range keys {
-		if _, bad := notDoneSet[k]; !bad {
+		if _, ok := stay[k]; !ok {
 			delete(s.repairs.keys, k)
 		}
 	}
-	dropped := s.repairs.spent(notDone)
+	dropped := s.repairs.spent(all.refused)
+	failed := all.notWritten()
 	if repaired > 0 || len(failed) > 0 || werr != nil {
 		attrs := []any{"repaired", repaired, "seconds", took.Seconds(), "offset", s.parser.GetNextOffset()}
 		if len(failed) > 0 {
-			attrs = append(attrs, "not_repaired", len(failed), "sample", sampleKeys(failed))
+			attrs = append(attrs, "not_repaired", len(failed), "refused", len(all.refused),
+				"sample", sampleKeys(failed))
 		}
 		if werr != nil {
 			attrs = append(attrs, "err", werr.Error())
@@ -329,23 +357,15 @@ func held(table *db.DB, key string) bool {
 	return tx.Has(key)
 }
 
-func setKeys(m map[string]struct{}) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	return out
-}
-
 // rechainChildren copies a just-repaired cluster ad's attributes onto its proc rows that lack them.
 // A proc created while its cluster ad could not be read was not chained to it.
-func (s *JobSync) rechainChildren(clusters map[string]*classad.ClassAd, failed []string) {
-	notWritten := keySet(failed)
+func (s *JobSync) rechainChildren(clusters map[string]*classad.ClassAd, written []string) {
 	tx := s.target.Begin()
 	n := 0
-	for ckey, cad := range clusters {
-		if _, bad := notWritten[ckey]; bad {
-			continue
+	for _, ckey := range written {
+		cad := clusters[ckey]
+		if cad == nil {
+			continue // a delete
 		}
 		for child := range s.children[ckey] {
 			proc, ok := tx.LookupClassAd(child)

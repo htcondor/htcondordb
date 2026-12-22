@@ -3,6 +3,7 @@ package scheddsync
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"path/filepath"
 	"strconv"
@@ -111,5 +112,92 @@ func TestRepairDoesNotResurrectDestroyedKey(t *testing.T) {
 	}
 	if len(s.repairs.keys) != 0 {
 		t.Errorf("the destroyed key is still queued: %v", s.repairs.keys)
+	}
+}
+
+// failWholeWrites makes whole writes fail with the error mk returns while *on is true.
+func failWholeWrites(t *testing.T, on *bool, mk func(keys []string) error) {
+	t.Helper()
+	writeWholeCommitHook = func(keys []string, err error) error {
+		if *on {
+			return mk(keys)
+		}
+		return err
+	}
+	t.Cleanup(func() { writeWholeCommitHook = nil })
+}
+
+// repairNow runs a repair read now, past the pacing.
+func repairNow(s *JobSync) {
+	s.repairs.nextAt = time.Time{}
+	s.repairUnreadable(context.Background())
+}
+
+// TestRepairMissForPassingReasonIsNotCharged: only the store refusing a key's whole write counts
+// toward giving up on it. A commit error and a conflict on every attempt may well not recur, and
+// giving up on a key leaves it refusing every update until the next reconcile, which can be a day
+// away. Such keys stay queued, uncharged, and are repaired once the writes land.
+func TestRepairMissForPassingReasonIsNotCharged(t *testing.T) {
+	for name, mk := range map[string]func([]string) error{
+		"commit error": func([]string) error { return errors.New("write /store: no space left on device") },
+		"conflict":     func(keys []string) error { return &db.ConflictError{Keys: keys} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "job_queue.log")
+			writeFile(t, logPath, repairLog)
+			d := persistentDB(t)
+			s := NewJobSync(d, JobSyncConfig{Filename: logPath, Logger: quietLogger()})
+			if err := s.Poll(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			putAd(t, d, "1.0", map[string]int64{"Stale": 1})
+			putAd(t, d, "1.1", map[string]int64{"Stale": 1})
+			failing := true
+			failWholeWrites(t, &failing, mk)
+			for range repairMaxReads + 1 {
+				s.repairs.add([]string{"1.0", "1.1"})
+				repairNow(s)
+			}
+			for _, k := range []string{"1.0", "1.1"} {
+				if n, queued := s.repairs.keys[k]; !queued || n != 0 {
+					t.Errorf("%s: queued=%v charged=%d, want queued and uncharged", k, queued, n)
+				}
+				if _, gone := s.repairs.abandoned[k]; gone {
+					t.Errorf("%s was given up on for a %s", k, name)
+				}
+			}
+
+			failing = false
+			repairNow(s)
+			if got := s.Status().Repaired; got != 2 {
+				t.Errorf("Repaired = %d once writes landed, want 2", got)
+			}
+			assertMatches(t, d, tailerMirror(t, logPath))
+		})
+	}
+}
+
+// TestRepairChargesOnlyTheRefusedKey: a read that writes some keys and has one refused charges the
+// refused key alone; the written ones leave the queue.
+func TestRepairChargesOnlyTheRefusedKey(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "job_queue.log")
+	writeFile(t, logPath, repairLog)
+	s := NewJobSync(persistentDB(t), JobSyncConfig{Filename: logPath, Logger: quietLogger()})
+	if err := s.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	refuseWholeWrites(t, "1.0")
+	s.repairs.add([]string{"1.0", "1.1", "01.-1"})
+	repairNow(s)
+	if n := s.repairs.keys["1.0"]; n != 1 {
+		t.Errorf("1.0 charged %d reads, want 1", n)
+	}
+	for _, k := range []string{"1.1", "01.-1"} {
+		if _, queued := s.repairs.keys[k]; queued {
+			t.Errorf("%s is still queued after its write landed", k)
+		}
+	}
+	if got := s.Status().Repaired; got != 2 {
+		t.Errorf("Repaired = %d, want 2", got)
 	}
 }
