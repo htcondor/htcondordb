@@ -1153,6 +1153,8 @@ type reconciler struct {
 	curTable *db.DB   // the table curKey routes to; nil for a dropped namespace
 	destroy  bool     // the current key was destroyed within the log window
 	reset    bool     // the current run began the key's ad again (a NewClassAd)
+	// curTooDeep names the attributes whose SetAttribute this run skipped as too deep to store.
+	curTooDeep []string
 }
 
 func (r *reconciler) apply(e *classadlog.LogEntry) error {
@@ -1179,11 +1181,15 @@ func (r *reconciler) apply(e *classadlog.LogEntry) error {
 	case classadlog.OpDestroyClassAd:
 		r.destroy = true
 	case classadlog.OpSetAttribute:
-		// Old ClassAd syntax, as job_queue.log is written and as db.Txn.SetAttribute parses it on
-		// the incremental path. The new-syntax parser reads a backslash in a string as an escape,
-		// so "host\.example" would be stored as "host.example" -- a different value from the one
-		// the tailer stores for the same line.
-		expr, perr := classad.ParseExprOld(e.Value)
+		expr, perr := parseLogValue(e.Name, e.Value)
+		if errors.Is(perr, db.ErrTooDeep) {
+			// Skipped as the incremental path's refused SetAttribute is: the attribute keeps the
+			// value it had before this op. Dropping it from the merged run instead would lose that
+			// earlier value too.
+			r.tooDeep.Add(1)
+			r.curTooDeep = append(r.curTooDeep, e.Name)
+			return nil
+		}
 		if perr != nil {
 			r.log.Warn("job_queue.log: skipping unparseable attribute",
 				"key", e.Key, "attr", e.Name, "err", perr.Error())
@@ -1229,6 +1235,11 @@ func (r *reconciler) heldBefore(table *db.DB, key string) bool {
 func (r *reconciler) flush() error {
 	key, ad, dels, table, destroy, reset := r.curKey, r.curAd, r.curDels, r.curTable, r.destroy, r.reset
 	r.curKey, r.curAd, r.curDels, r.curTable, r.destroy, r.reset = "", nil, nil, nil, false, false
+	if deep := r.curTooDeep; len(deep) > 0 {
+		r.curTooDeep = nil
+		r.log.Warn("job_queue.log: skipping attributes that nest too deeply to store",
+			"key", key, "attrs", deep)
+	}
 	if key == "" {
 		return nil
 	}
@@ -1301,14 +1312,8 @@ func (r *reconciler) flush() error {
 	if !hadRow {
 		base = classad.New()
 	}
-	// A value nested too deeply to store would get the whole row refused at commit, leaving the
-	// key's previous row (or none) and losing every other attribute of this run with it. Drop just
-	// that value; the incremental path's refused SetAttribute leaves the same attribute as it was.
-	if names := stripTooDeep(ad); len(names) > 0 {
-		r.tooDeep.Add(int64(len(names)))
-		r.log.Warn("job_queue.log: skipping attributes that nest too deeply to store",
-			"key", key, "attrs", names)
-	}
+	// A value nested too deeply to store never reaches ad: apply skips its SetAttribute, as the
+	// store refuses it on the incremental path, so the row keeps the value it had.
 	for _, name := range ad.GetAttributes() {
 		expr, ok := ad.Lookup(name)
 		if !ok {
@@ -1439,11 +1444,6 @@ func (r *reconciler) finish() error {
 	}
 	for table, ads := range r.repair {
 		for key, ad := range ads {
-			if names := stripTooDeep(ad); len(names) > 0 {
-				r.tooDeep.Add(int64(len(names)))
-				r.log.Warn("job_queue.log: skipping attributes that nest too deeply to store",
-					"key", key, "attrs", names)
-			}
 			ad.InsertAttrString(KeyAttr, key)
 		}
 		written, failed, err := writeWhole(table, ads, nil)
@@ -2077,6 +2077,22 @@ func (s *JobSync) chainFromParent(jobsTx *db.Txn, procKey, parentKey string) {
 		s.stripTooDeepLogged(procKey, proc)
 		jobsTx.NewClassAd(procKey, proc)
 	}
+}
+
+// parseLogValue parses a job_queue.log SetAttribute value the way db.Txn.SetAttribute does on the
+// incremental path: as old ClassAd syntax, which is what the log holds, refused with db.ErrTooDeep
+// when it nests deeper than the store can hold. The new-syntax parser reads a backslash in a string
+// as an escape, so "host\.example" would be stored as "host.example" -- a different value from the
+// one the tailer stores for the same line. Every path that builds an ad from the log uses this.
+func parseLogValue(name, value string) (*classad.Expr, error) {
+	expr, err := classad.ParseExprOld(value)
+	if err != nil {
+		return nil, err
+	}
+	if err := wire.CheckExprDepth(name, expr.AST()); err != nil {
+		return nil, err
+	}
+	return expr, nil
 }
 
 // stripTooDeep deletes from ad every attribute whose value nests deeper than the store can hold
