@@ -94,6 +94,7 @@ quarantine-copies subcommand:
   archive's quarantine/ directory, which the store does not load. Dry run unless -apply.
   -dir <path>          database directory (default: HTCONDORDB_DIR, else $(SPOOL)/htcondordb,
                        from the configuration as the daemon reads it)
+  -local-name <name>   the daemon's -local-name, so its <name>.-scoped configuration applies
   -table <name>        the archive table
   -identity <a,b,...>  attributes whose values together identify a record; required. The audit
                        archive htcondor-auditd writes: Source,StreamId,Seq,Type

@@ -958,7 +958,8 @@ htcondordb-cli quarantine-copies -restore <manifest> -apply
 `-dir` names the database directory; the default is `HTCONDORDB_DIR`, else
 `$(SPOOL)/htcondordb`, read from the configuration as the daemon reads it, as
 is the encryption-at-rest configuration (`HTCONDORDB_ENCRYPT_AT_REST`,
-`HTCONDORDB_ENCRYPT_ATTRS`, the pool signing keys).
+`HTCONDORDB_ENCRYPT_ATTRS`, the pool signing keys). For a daemon started with
+`-local-name <name>`, pass the same `-local-name <name>`.
 
 A segment is kept when:
 

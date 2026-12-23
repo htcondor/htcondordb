@@ -49,6 +49,8 @@ type quarantineArgs struct {
 	identity []string
 	apply    bool
 	restore  string // manifest to restore from
+	// localName is the daemon's -local-name: configuration is read as that daemon reads it.
+	localName string
 }
 
 // parseQuarantineArgs reads the subcommand's own flags out of what the global parser left
@@ -76,6 +78,12 @@ func parseQuarantineArgs(args []string) (quarantineArgs, error) {
 			qa.identity = attrs
 		case "-apply", "--apply":
 			qa.apply = true
+		case "-local-name", "--local-name":
+			v, ok := next()
+			if !ok || strings.TrimSpace(v) == "" {
+				return qa, fmt.Errorf("-local-name needs the daemon's local name")
+			}
+			qa.localName = strings.TrimSpace(v)
 		case "-restore", "--restore":
 			v, ok := next()
 			if !ok {
@@ -118,14 +126,15 @@ func parseIdentityAttrs(s string) ([]string, error) {
 }
 
 // runQuarantineCommand is the subcommand's entry from main: it resolves the database directory
-// and encryption at rest from the configuration as the daemon does (subsystem HTCONDORDB).
+// and encryption at rest from the configuration as the daemon does (subsystem HTCONDORDB, and
+// the daemon's -local-name when given).
 func runQuarantineCommand(out io.Writer, fs *flags) error {
 	qa, err := parseQuarantineArgs(fs.args[1:])
 	if err != nil {
 		return err
 	}
 	qa.table = strings.TrimSpace(fs.loadTable)
-	cfg, err := config.NewWithOptions(config.ConfigOptions{Subsystem: "HTCONDORDB"})
+	cfg, err := config.NewWithOptions(config.ConfigOptions{Subsystem: "HTCONDORDB", LocalName: qa.localName})
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}

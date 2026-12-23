@@ -700,3 +700,30 @@ func TestQuarantineCopiesIdentityMustBeALiteral(t *testing.T) {
 		t.Error("-5 and 5 were taken for the same identity")
 	}
 }
+
+// TestQuarantineCopiesLocalName: -local-name reads the configuration as a daemon started with
+// that local name does, so its <name>.HTCONDORDB_DIR is the directory used.
+func TestQuarantineCopiesLocalName(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "condor_config")
+	body := "HTCONDORDB_DIR = " + filepath.Join(tmp, "plain") + "\n" +
+		"AUDITDB.HTCONDORDB_DIR = " + filepath.Join(tmp, "auditdb") + "\n"
+	if err := os.WriteFile(cfgPath, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONDOR_CONFIG", cfgPath)
+	var out bytes.Buffer
+	err := runQuarantineCommand(&out, &flags{loadTable: "audit",
+		args: []string{quarantineCopiesCmd, "-local-name", "AUDITDB", "-identity", "Seq"}})
+	if err == nil || !strings.Contains(err.Error(), filepath.Join(tmp, "auditdb")) {
+		t.Errorf("with -local-name AUDITDB: %v; want the AUDITDB directory", err)
+	}
+	err = runQuarantineCommand(&out, &flags{loadTable: "audit",
+		args: []string{quarantineCopiesCmd, "-identity", "Seq"}})
+	if err == nil || !strings.Contains(err.Error(), filepath.Join(tmp, "plain")) {
+		t.Errorf("without -local-name: %v; want the plain directory", err)
+	}
+	if _, err := parseQuarantineArgs([]string{"-local-name"}); err == nil {
+		t.Error("a trailing -local-name parsed")
+	}
+}
