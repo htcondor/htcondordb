@@ -624,6 +624,15 @@ doubles from one second to five minutes while it keeps failing. Each one is coun
 `htcondordb_sync_reconcile_failures_total{kind,source}` (`JobQueueReconcileFailures` in the
 daemon ad).
 
+A commit the tailer loses to another writer in the daemon (a write-write conflict) is re-applied
+from the last saved position: the first at once, then after a delay that doubles from one second
+to thirty seconds while commits from that position keep conflicting. While it waits, the tailer
+reads nothing past that position. Once the conflicts from one position have gone on for five
+minutes and numbered at least ten, the tailer reconciles. Each conflict is logged at WARN with the
+delay and counted in `htcondordb_sync_commit_conflicts_total{kind,source}`
+(`JobQueueCommitConflicts` in the daemon ad); each reconcile it starts is counted in
+`htcondordb_sync_conflict_reconciles_total{kind,source}` (`JobQueueConflictReconciles`).
+
 When commits cannot be sampled, two counters record it:
 
 - `htcondordb_job_metrics_unsampled_bytes_total` counts the bytes of log applied without

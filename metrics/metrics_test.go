@@ -64,7 +64,7 @@ func TestHandlerExposesSyncExporterAndImporterMetrics(t *testing.T) {
 	sources := func() []dbad.StatusSource {
 		return []dbad.StatusSource{
 			// No Source path -> live-lag recompute leaves the reported values as-is.
-			fakeSource{st: scheddsync.SyncStatus{Kind: "history", Offset: 500, FileSize: 700, LagBytes: 200, CaughtUp: false, LastSync: time.Unix(1_700_000_400, 0), Resyncs: 2, TooDeep: 4}},
+			fakeSource{st: scheddsync.SyncStatus{Kind: "history", Offset: 500, FileSize: 700, LagBytes: 200, CaughtUp: false, LastSync: time.Unix(1_700_000_400, 0), Resyncs: 2, TooDeep: 4, CommitConflicts: 9, ConflictReconciles: 1}},
 		}
 	}
 	exporters := func() []dbad.ExporterStatus {
@@ -94,6 +94,8 @@ func TestHandlerExposesSyncExporterAndImporterMetrics(t *testing.T) {
 		`htcondordb_sync_behind_seconds_total{kind="history",source=""} `, // present (value grows over time)
 		`htcondordb_sync_resyncs_total{kind="history",source=""} 2`,
 		`htcondordb_sync_too_deep_total{kind="history",source=""} 4`,
+		`htcondordb_sync_commit_conflicts_total{kind="history",source=""} 9`,
+		`htcondordb_sync_conflict_reconciles_total{kind="history",source=""} 1`,
 		`htcondordb_sync_commit_seconds_total{kind="history",source=""} 0`,
 		`htcondordb_sync_poll_seconds_total{kind="history",source=""} 0`,
 		`htcondordb_sync_reconcile_seconds_total{kind="history",source=""} 0`,

@@ -353,6 +353,8 @@ type syncCollector struct {
 	deltaFallback    *prometheus.Desc
 	syncReconciles   *prometheus.Desc
 	syncReconcileErr *prometheus.Desc
+	syncConflicts    *prometheus.Desc
+	syncConflictRec  *prometheus.Desc
 	syncCommitSecs   *prometheus.Desc
 	syncPollSecs     *prometheus.Desc
 	syncReconcileSec *prometheus.Desc
@@ -416,6 +418,10 @@ func newSyncCollector(sources func() []dbad.StatusSource, exporters func() []dba
 			"Full reconcile-reload runs the schedd-sync tailer has performed (replay + sweep), by kind and source. Expected to be rare (about one per source-file compaction).", sync, nil),
 		syncReconcileErr: prometheus.NewDesc(namespace+"_sync_reconcile_failures_total",
 			"Reconcile-reload runs that did not finish (an error, or shutdown), by kind and source. Each is run again, backing off from one second to five minutes while it keeps failing.", sync, nil),
+		syncConflicts: prometheus.NewDesc(namespace+"_sync_commit_conflicts_total",
+			"Incremental commits the schedd-sync tailer lost to another writer in the process (a write-write conflict), by kind and source. Each is re-applied from the last saved position: the first at once, then after a backoff from one second to thirty.", sync, nil),
+		syncConflictRec: prometheus.NewDesc(namespace+"_sync_conflict_reconciles_total",
+			"Full reconcile-reload runs started because incremental commits kept conflicting at one position (see sync_commit_conflicts_total), by kind and source. Also counted in sync_reconciles_total.", sync, nil),
 		syncCommitSecs: prometheus.NewDesc(namespace+"_sync_commit_seconds_total",
 			"Cumulative wall-clock seconds the schedd-sync tailer spent in incremental commits, by kind and source. rate() rising during a behind period (vs poll_seconds) means the tailer is commit-bound -- a DB-side stall (fsync spike, write-lock contention, a Truncate/Restore holding the DB lock); cross-check the op_seconds_total{op=\"commit_sync\"/\"snapshot_lock\"/...} series.", sync, nil),
 		syncPollSecs: prometheus.NewDesc(namespace+"_sync_poll_seconds_total",
@@ -488,6 +494,8 @@ func (c *syncCollector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(c.syncRepaired, prometheus.CounterValue, float64(s.Repaired), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncReconciles, prometheus.CounterValue, float64(s.Reconciles), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncReconcileErr, prometheus.CounterValue, float64(s.ReconcileFailures), s.Kind, s.Source)
+			ch <- prometheus.MustNewConstMetric(c.syncConflicts, prometheus.CounterValue, float64(s.CommitConflicts), s.Kind, s.Source)
+			ch <- prometheus.MustNewConstMetric(c.syncConflictRec, prometheus.CounterValue, float64(s.ConflictReconciles), s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncCommitSecs, prometheus.CounterValue, s.CommitSeconds, s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncPollSecs, prometheus.CounterValue, s.PollSeconds, s.Kind, s.Source)
 			ch <- prometheus.MustNewConstMetric(c.syncReconcileSec, prometheus.CounterValue, s.ReconcileSeconds, s.Kind, s.Source)

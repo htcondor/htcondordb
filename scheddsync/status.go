@@ -58,6 +58,12 @@ type SyncStatus struct {
 	// epoch sources (an archive record is appended whole or not at all). The refusal is
 	// permanent, so the sync skips the value and carries on rather than wedging on it.
 	TooDeep int64
+	// CommitConflicts counts incremental commits that lost a write-write race to another writer
+	// in the process (db.ConflictError); each one is re-applied from the last saved position.
+	// ConflictReconciles counts the full reconciles a streak of them at one position escalated to
+	// (also counted in Reconciles). Job source only.
+	CommitConflicts    int64
+	ConflictReconciles int64
 
 	// Cumulative wall-clock time the tailer has spent, to localize WHERE a behind tailer's time
 	// goes (surfaced as *_seconds_total counters). CommitSeconds is incremental commits only;
@@ -140,6 +146,8 @@ func (s *JobSync) publishStatus(progressed bool) {
 	st.TooDeep = s.mTooDeep.Load()
 	st.Reconciles = s.mReconciles.Load()
 	st.ReconcileFailures = s.mReconcileFailures.Load()
+	st.CommitConflicts = s.mConflicts.Load()
+	st.ConflictReconciles = s.mConflictReconciles.Load()
 	st.CommitSeconds = float64(s.mCommitNanos.Load()) / 1e9
 	st.PollSeconds = float64(s.mPollNanos.Load()) / 1e9
 	st.ReconcileSeconds = float64(s.mReconcileNanos.Load()) / 1e9

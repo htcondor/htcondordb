@@ -24,7 +24,7 @@ func TestAddAttrs(t *testing.T) {
 			WatchSupported:               true,
 		},
 		Sources: []scheddsync.SyncStatus{
-			{Kind: "job_queue.log", Source: "/spool/job_queue.log", Offset: 900, FileSize: 900, LagBytes: 0, CaughtUp: true, LastSync: time.Unix(1_700_000_480, 0)},
+			{Kind: "job_queue.log", Source: "/spool/job_queue.log", Offset: 900, FileSize: 900, LagBytes: 0, CaughtUp: true, LastSync: time.Unix(1_700_000_480, 0), CommitConflicts: 17, ConflictReconciles: 1},
 			{Kind: "history", Source: "/spool/history", Offset: 500, FileSize: 700, LagBytes: 200, CaughtUp: false, LastSync: time.Unix(1_700_000_400, 0), Resyncs: 2, LastResync: time.Unix(1_700_000_300, 0), TooDeep: 4},
 		},
 		Now: now,
@@ -70,6 +70,10 @@ func TestAddAttrs(t *testing.T) {
 	}
 	if i("HistoryResyncs") != 2 || !b("HistoryGapDetected") || i("HistoryLastResyncTime") != 1_700_000_300 {
 		t.Errorf("history resync/gap wrong: resyncs=%d gap=%v", i("HistoryResyncs"), b("HistoryGapDetected"))
+	}
+	if i("JobQueueCommitConflicts") != 17 || i("JobQueueConflictReconciles") != 1 {
+		t.Errorf("JobQueueCommitConflicts = %d, JobQueueConflictReconciles = %d, want 17 and 1",
+			i("JobQueueCommitConflicts"), i("JobQueueConflictReconciles"))
 	}
 	if i("HistoryTooDeep") != 4 {
 		t.Errorf("HistoryTooDeep = %d, want 4", i("HistoryTooDeep"))
