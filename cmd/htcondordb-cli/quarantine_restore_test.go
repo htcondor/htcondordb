@@ -670,11 +670,13 @@ func TestQuarantineCopiesRewrittenCopies(t *testing.T) {
 	}
 }
 
-// TestQuarantineCopiesPlanProperty: random segments with overlapping identities, some damaged,
-// some holding a record that is not an ad. Every identity stays in a kept segment, and every
-// identity of a quarantined segment in a clean kept one.
+// TestQuarantineCopiesPlanProperty: random segments with overlapping identities, some repeated
+// within a segment, some damaged, some holding a record that is not an ad. Every identity stays
+// in a kept segment, and every identity of a quarantined segment in one clean kept segment at
+// least as many times.
 func TestQuarantineCopiesPlanProperty(t *testing.T) {
 	rng := rand.New(rand.NewSource(534))
+	quarantinedWithRepeat := 0
 	for iter := range 3000 {
 		p := newCopyPlanner([]string{"Seq"})
 		type segRecs struct {
@@ -738,6 +740,13 @@ func TestQuarantineCopiesPlanProperty(t *testing.T) {
 				t.Fatalf("iter %d: identity %d lost", iter, id)
 			}
 		}
+		counts := func(ids []int) map[int]int {
+			c := map[int]int{}
+			for _, id := range ids {
+				c[id]++
+			}
+			return c
+		}
 		for i, s := range segs {
 			if !p.segs[i].remove {
 				continue
@@ -745,11 +754,27 @@ func TestQuarantineCopiesPlanProperty(t *testing.T) {
 			if !s.clean {
 				t.Fatalf("iter %d: damaged segment quarantined", iter)
 			}
-			for _, id := range s.ids {
+			if p.segs[i].repeated > 0 {
+				quarantinedWithRepeat++
+			}
+			for id, c := range counts(s.ids) {
 				if !keptClean[id] {
 					t.Fatalf("iter %d: quarantined segment %d holds %d with no clean kept holder", iter, i, id)
 				}
+				held := false
+				for j, k := range segs {
+					if j != i && !p.segs[j].remove && k.clean && counts(k.ids)[id] >= c {
+						held = true
+					}
+				}
+				if !held {
+					t.Fatalf("iter %d: quarantined segment %d holds %d %d times; no clean kept segment holds it that often",
+						iter, i, id, c)
+				}
 			}
 		}
+	}
+	if quarantinedWithRepeat == 0 {
+		t.Error("no quarantined segment held a repeated identity; the property was not exercised")
 	}
 }

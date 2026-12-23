@@ -561,8 +561,8 @@ func TestQuarantineCopiesKeepsTheWriteTarget(t *testing.T) {
 	}
 }
 
-// TestQuarantineCopiesRepeatWithinSegment: an identity twice in one segment makes the segment
-// not removable, and is reported.
+// TestQuarantineCopiesRepeatWithinSegment: a segment holding an identity twice is kept when no
+// other segment holds it twice, and the repeat is reported.
 func TestQuarantineCopiesRepeatWithinSegment(t *testing.T) {
 	p := newCopyPlanner([]string{"Seq"})
 	ad := classad.New()
@@ -582,7 +582,8 @@ func TestQuarantineCopiesRepeatWithinSegment(t *testing.T) {
 	if err := p.verify(); err != nil {
 		t.Fatal(err)
 	}
-	if p.segs[0].remove || !strings.Contains(p.segs[0].reason, "repeat an identity") || !strings.Contains(p.segs[0].reason, "Seq=7") {
+	if p.segs[0].remove || !strings.Contains(p.segs[0].reason, "as often as here") ||
+		!strings.Contains(p.segs[0].reason, "repeat an identity") || !strings.Contains(p.segs[0].reason, "Seq=7") {
 		t.Errorf("the segment with a repeat: remove %v, %s", p.segs[0].remove, p.segs[0].reason)
 	}
 	// The other segment holds the one identity the first keeps, so it goes.

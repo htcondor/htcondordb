@@ -969,14 +969,15 @@ A segment is kept when:
 - any of its records lacks an identity attribute, or has one whose expression
   is not a string, integer, real or boolean literal (a number may have a leading
   minus); expressions are not evaluated;
-- an identity occurs more than once in it;
-- one of its identities is held by no other kept segment that read cleanly;
+- one of its identities is held by no other kept segment that read cleanly, or
+  by none as many times as it occurs in this one;
 - it is its shard's write target.
 
 The remaining segments are considered lowest file number first; each is
-quarantined only if every identity in it is held by another clean segment that
-is still kept. The plan is then checked again from scratch: every identity
-must remain in a kept segment.
+quarantined only if every identity in it is held, at least as many times, by
+one other clean segment that is still kept. The plan is then checked again from
+scratch: every identity must remain in a kept segment, and every identity of a
+quarantined segment in one clean kept segment at least as many times.
 
 The output lists every segment with its file number, record count, sequence
 range, verdict and reason; the records scanned, the distinct identities, and
@@ -990,8 +991,8 @@ With `-apply`, a manifest (`quarantine/copies-<time>.json`) listing every move
 and the dictionaries the moved segments are written under is written and
 synced before anything moves, and updated afterwards. After the moves, still
 holding the lock, the archive is read again and checked against the first read
-alone: every identity must still be present, and the record count must equal
-the plan's. If not, the segments are moved back, the manifest is marked
+alone: every identity must still be present, in one segment as many times as
+any segment held it before, and the record count must equal the plan's. If not, the segments are moved back, the manifest is marked
 `failed`, and the command exits non-zero.
 
 `-restore <manifest>` moves the segments it lists back, with their sidecars; it
