@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/PelicanPlatform/classad/ast"
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections"
 )
@@ -141,8 +142,52 @@ func (p *copyPlanner) visit(seg collections.SegmentInfo, rec *collections.Segmen
 	return nil
 }
 
+// literal is the value of an identity attribute's expression when the expression is a literal:
+// a string, integer, real or boolean literal, or a minus sign directly on an integer or real
+// literal (how a negative number is written). Nothing is evaluated: an expression that would
+// evaluate to a constant, such as 1+1 or time(), is not a literal.
+func literal(e ast.Expr) (classad.Value, bool) {
+	switch x := e.(type) {
+	case *ast.StringLiteral:
+		return classad.NewStringValue(x.Value), true
+	case *ast.IntegerLiteral:
+		return classad.NewIntValue(x.Value), true
+	case *ast.RealLiteral:
+		return classad.NewRealValue(x.Value), true
+	case *ast.BooleanLiteral:
+		return classad.NewBoolValue(x.Value), true
+	case *ast.UnaryOp:
+		if x.Op != "-" {
+			return classad.Value{}, false
+		}
+		switch y := x.Expr.(type) {
+		case *ast.IntegerLiteral:
+			if y.Value == math.MinInt64 {
+				return classad.Value{}, false
+			}
+			return classad.NewIntValue(-y.Value), true
+		case *ast.RealLiteral:
+			return classad.NewRealValue(-y.Value), true
+		}
+	}
+	return classad.Value{}, false
+}
+
+// renderAttr writes an attribute's expression for a report: its literal value, or the
+// expression as written.
+func renderAttr(ad *classad.ClassAd, name string) string {
+	expr, ok := ad.Lookup(name)
+	if !ok {
+		return "(absent)"
+	}
+	if v, ok := literal(expr.AST()); ok {
+		return v.String()
+	}
+	return expr.String()
+}
+
 // identity interns ad's identity, or reports on ps why it has none: an identity attribute is
-// absent, or does not evaluate to a string, integer, real or boolean.
+// absent, or its expression is not a literal (see literal).
 func (p *copyPlanner) identity(ps *planSeg, ad *classad.ClassAd) (uint32, bool) {
 	p.buf = p.buf[:0]
 	complete := true
@@ -151,12 +196,19 @@ func (p *copyPlanner) identity(ps *planSeg, ad *classad.ClassAd) (uint32, bool) 
 		if i == p.groupN {
 			groupLen = len(p.buf)
 		}
-		if _, ok := ad.Lookup(name); !ok {
+		expr, ok := ad.Lookup(name)
+		if !ok {
 			ps.missing[i]++
 			complete = false
 			continue
 		}
-		tok, ok := p.token(i, ad.EvaluateAttr(name))
+		v, ok := literal(expr.AST())
+		if !ok {
+			ps.nonLiteral[i]++
+			complete = false
+			continue
+		}
+		tok, ok := p.token(i, v)
 		if !ok {
 			ps.nonLiteral[i]++
 			complete = false
@@ -183,7 +235,7 @@ func (p *copyPlanner) identity(ps *planSeg, ad *classad.ClassAd) (uint32, bool) 
 		p.groups[string(p.buf[:groupLen])] = g
 		label := make([]string, p.groupN)
 		for i := range label {
-			label[i] = ad.EvaluateAttr(p.attrs[i]).String()
+			label[i] = renderAttr(ad, p.attrs[i])
 		}
 		p.groupLabels = append(p.groupLabels, label)
 	}
@@ -227,7 +279,7 @@ func (p *copyPlanner) token(i int, v classad.Value) (uint64, bool) {
 func (p *copyPlanner) render(ad *classad.ClassAd) string {
 	parts := make([]string, len(p.attrs))
 	for i, name := range p.attrs {
-		parts[i] = name + "=" + ad.EvaluateAttr(name).String()
+		parts[i] = name + "=" + renderAttr(ad, name)
 	}
 	return strings.Join(parts, " ")
 }
@@ -263,7 +315,8 @@ func (p *copyPlanner) candidateReason(ps *planSeg) string {
 			lacks = append(lacks, fmt.Sprintf("%d record(s) lack %s", ps.missing[i], name))
 		}
 		if ps.nonLiteral[i] > 0 {
-			lacks = append(lacks, fmt.Sprintf("%d record(s) have a %s that is not a literal", ps.nonLiteral[i], name))
+			lacks = append(lacks, fmt.Sprintf("%d record(s) have a %s that is not a string, integer, real or boolean literal",
+				ps.nonLiteral[i], name))
 		}
 	}
 	if len(lacks) > 0 {

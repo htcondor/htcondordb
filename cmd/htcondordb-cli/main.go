@@ -100,9 +100,11 @@ quarantine-copies subcommand:
   -apply               move the segments; a manifest of the moves is written to quarantine/ first
   -restore <manifest>  move the segments a manifest lists back (dry run unless -apply)
 
+  Each identity attribute must be a string, integer, real or boolean literal (a number may
+  have a leading minus); an expression is not evaluated.
   A segment is kept when it is unreadable, damaged, or empty; when any record does not decode,
-  is not a whole ad, or lacks an identity attribute or has one that is not a literal; when an
-  identity repeats within it; or when one of its identities is in no other kept segment.
+  is not a whole ad, or lacks an identity attribute or has one that is not such a literal; when
+  an identity repeats within it; or when one of its identities is in no other kept segment.
   Segments are considered lowest file number first. The shard's write target is never moved.
 
 load subcommand:

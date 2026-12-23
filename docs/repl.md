@@ -965,8 +965,9 @@ A segment is kept when:
 - it cannot be read, is damaged, or holds no records;
 - any of its records does not decode, is not a whole ad, is superseded, or is
   in the system keyspace;
-- any of its records lacks an identity attribute, or has one that does not
-  evaluate to a string, integer, real or boolean;
+- any of its records lacks an identity attribute, or has one whose expression
+  is not a string, integer, real or boolean literal (a number may have a leading
+  minus); expressions are not evaluated;
 - an identity occurs more than once in it;
 - one of its identities is held by no other kept segment that read cleanly;
 - it is its shard's write target.

@@ -646,3 +646,57 @@ func TestParseQuarantineArgs(t *testing.T) {
 		t.Errorf("no -identity: %v", err)
 	}
 }
+
+// planOf feeds one synthetic segment per entry of segs, each record parsed from new-ClassAd
+// text, through the planner, and plans.
+func planOf(t *testing.T, attrs []string, segs [][]string) *copyPlanner {
+	t.Helper()
+	p := newCopyPlanner(attrs)
+	for i, recs := range segs {
+		info := collections.SegmentInfo{Path: fmt.Sprintf("/x/0/seg-%d.d0.dat", i+1), FileNum: uint64(i + 1),
+			Records: len(recs), MinSeq: 1, MaxSeq: 1}
+		if err := p.visit(info, nil); err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range recs {
+			ad, err := classad.Parse(s)
+			if err != nil {
+				t.Fatalf("%s: %v", s, err)
+			}
+			if err := p.visit(info, &collections.SegmentRecord{Kind: collections.SegmentAd, Ad: ad}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	p.plan(nil)
+	if err := p.verify(); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestQuarantineCopiesIdentityMustBeALiteral: an identity attribute's expression is not
+// evaluated. Two different records whose Seq is time() would evaluate alike; neither has an
+// identity, so neither segment goes. A negative number is a literal.
+func TestQuarantineCopiesIdentityMustBeALiteral(t *testing.T) {
+	for _, expr := range []string{`time()`, `1 + 1`, `(5)`, `Other`, `undefined`, `!true`} {
+		p := planOf(t, []string{"Source", "Seq"}, [][]string{
+			{`[Source="a"; Seq=` + expr + `; Payload="first record"]`},
+			{`[Source="a"; Seq=` + expr + `; Payload="second record"]`},
+		})
+		for _, ps := range p.segs {
+			if ps.remove || !strings.Contains(ps.reason, "Seq that is not a string, integer, real or boolean literal") {
+				t.Errorf("Seq = %s: %s remove %v, reason %q", expr, ps.info.Path, ps.remove, ps.reason)
+			}
+		}
+	}
+	p := planOf(t, []string{"Seq"}, [][]string{{`[Seq = -5]`, `[Seq = -5.5]`}, {`[Seq = -5]`, `[Seq = -5.5]`}})
+	if !p.segs[0].remove || p.segs[1].remove || len(p.ids) != 2 {
+		t.Errorf("negative numbers: %d identities, verdicts %v/%v (%s / %s)", len(p.ids),
+			p.segs[0].remove, p.segs[1].remove, p.segs[0].reason, p.segs[1].reason)
+	}
+	p = planOf(t, []string{"Seq"}, [][]string{{`[Seq = -5]`}, {`[Seq = 5]`}})
+	if p.segs[0].remove || p.segs[1].remove {
+		t.Error("-5 and 5 were taken for the same identity")
+	}
+}
