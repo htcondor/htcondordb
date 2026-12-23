@@ -56,6 +56,8 @@ Usage:
   htcondordb-cli [flags] -e "<sql>"      run one statement and exit
   htcondordb-cli [flags] load [-key A]   load a ClassAd stream from stdin
   htcondordb-cli fsck [-dir D] [-table T] check the database files on disk
+  htcondordb-cli quarantine-copies -table T -identity A,B,... [-apply]
+                                         set aside archive segments that only repeat records
 
 Flags:
   -addr <host:port>   daemon address (default: HTCONDORDB_ADDRESS_FILE / HTCONDORDB_HOST,
@@ -81,6 +83,27 @@ fsck subcommand:
   that has already passed. Exits non-zero when any table is damaged.
   -dir <path>         database directory (default: HTCONDORDB_DIR, else $(SPOOL)/htcondordb)
   -table <name>       inspect only this table (e.g. jobs, or archives/history)
+
+quarantine-copies subcommand:
+  htcondordb-cli quarantine-copies -table audit -identity Source,StreamId,Seq,Type
+  htcondordb-cli quarantine-copies -table audit -identity Source,StreamId,Seq,Type -apply
+  htcondordb-cli quarantine-copies -restore <manifest> [-apply]
+  Reads an archive table's segment files with htcondordb stopped, holding the daemon's lock
+  on the database directory, and finds the segments whose every record has the same identity
+  as a record in another kept segment. Those segments move, with their sidecars, under the
+  archive's quarantine/ directory, which the store does not load. Dry run unless -apply.
+  -dir <path>          database directory (default: HTCONDORDB_DIR, else $(SPOOL)/htcondordb,
+                       from the configuration as the daemon reads it)
+  -table <name>        the archive table
+  -identity <a,b,...>  attributes whose values together identify a record; required. The audit
+                       archive htcondor-auditd writes: Source,StreamId,Seq,Type
+  -apply               move the segments; a manifest of the moves is written to quarantine/ first
+  -restore <manifest>  move the segments a manifest lists back (dry run unless -apply)
+
+  A segment is kept when it is unreadable, damaged, or empty; when any record does not decode,
+  is not a whole ad, or lacks an identity attribute or has one that is not a literal; when an
+  identity repeats within it; or when one of its identities is in no other kept segment.
+  Segments are considered lowest file number first. The shard's write target is never moved.
 
 load subcommand:
   condor_status -long        | htcondordb-cli load -table machines
@@ -197,6 +220,12 @@ func run() error {
 			return errDamageFound
 		}
 		return nil
+	}
+
+	// Subcommand: `quarantine-copies` reads and moves an archive's files with the daemon
+	// stopped, so like fsck it contacts no daemon.
+	if len(fs.args) > 0 && fs.args[0] == quarantineCopiesCmd {
+		return runQuarantineCommand(os.Stdout, fs)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -7,7 +7,7 @@ quickstart. These pages cover the details:
   queue and history into queryable tables (the primary use case).
 - **[REPL reference](repl.md)** — the full SQL-like language: tables, indexes,
   `SELECT`/aggregates, `MATCH` matchmaking, formatting, diagnostics/index tuning,
-  and bulk-loading ads.
+  bulk-loading ads, and quarantining archive segments that repeat records.
 - **[Scheduled roll-ups](schedules.md)** — `CREATE SCHEDULE … EVERY '1h' AS
   INSERT … SELECT`: the daemon keeps a summary table current, with a status
   table and metrics saying how far it covers.
