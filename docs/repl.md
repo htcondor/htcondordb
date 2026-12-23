@@ -974,8 +974,9 @@ A segment is kept when:
 - it is its shard's write target.
 
 The remaining segments are considered lowest file number first; each is
-quarantined only if every identity in it is held, at least as many times, by
-one other clean segment that is still kept. The plan is then checked again from
+quarantined only if each identity in it is held, at least as many times, by
+some other clean segment that is still kept; different identities may be held
+by different segments. The plan is then checked again from
 scratch: every identity must remain in a kept segment, and every identity of a
 quarantined segment in one clean kept segment at least as many times.
 

@@ -385,8 +385,9 @@ func repeatExampleNote(ps *planSeg) string {
 
 // plan decides every segment's verdict. A segment named in exclude is kept with the reason
 // given. Candidates are visited lowest file number first, so the newest copy of a record is the
-// one kept; a candidate is quarantined only when every identity it holds is held, at least as
-// many times, by one other clean segment still kept.
+// one kept; a candidate is quarantined only when each identity it holds is held, at least as
+// many times, by some other clean segment still kept (not necessarily the same segment for
+// every identity).
 func (p *copyPlanner) plan(exclude map[string]string) {
 	cover := slices.Clone(p.cover)
 	repeated := p.repeatHolders()
