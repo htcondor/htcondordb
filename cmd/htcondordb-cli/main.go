@@ -175,7 +175,10 @@ func main() {
 }
 
 func run() error {
-	fs := parseFlags()
+	fs, err := parseFlags()
+	if err != nil {
+		return err
+	}
 	if fs.version {
 		fmt.Println("htcondordb-cli", version)
 		return nil
@@ -411,84 +414,64 @@ func applyDialectFlag(exec *repl.Executor, name string) error {
 	return nil
 }
 
-func parseFlags() *flags {
+func parseFlags() (*flags, error) { return parseArgs(os.Args[1:]) }
+
+// parseArgs reads the global flags; what it does not recognize is left in args, in order, for
+// the statement or the subcommand. A flag that takes a value and has none is an error, not a
+// flag silently ignored.
+func parseArgs(args []string) (*flags, error) {
 	f := &flags{}
 	// Minimal hand-rolled flag handling so a bare statement can follow.
-	args := os.Args[1:]
 	var rest []string
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
+		flag := args[i]
+		value := func() (string, error) {
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("%s needs a value", flag)
+			}
+			i++
+			return args[i], nil
+		}
+		var dst *string
+		switch flag {
 		case "-addr", "--addr":
-			i++
-			if i < len(args) {
-				f.addr = args[i]
-			}
+			dst = &f.addr
 		case "-pool", "--pool":
-			i++
-			if i < len(args) {
-				f.pool = args[i]
-			}
+			dst = &f.pool
 		case "-dir", "--dir":
-			if i+1 < len(args) {
-				i++
-				f.fsckDir = args[i]
-			}
+			dst = &f.fsckDir
 		case "-name", "--name":
-			i++
-			if i < len(args) {
-				f.name = args[i]
-			}
+			dst = &f.name
 		case "-e", "--execute":
-			i++
-			if i < len(args) {
-				f.stmt = args[i]
-			}
+			dst = &f.stmt
 		case "-key-attr", "--key-attr":
-			i++
-			if i < len(args) {
-				f.keyAttr = args[i]
-			}
+			dst = &f.keyAttr
 		case "-consistent", "--consistent":
 			f.consistent = true
 		case "-debug", "--debug":
 			f.debug = true
 		case "-key", "--key":
-			i++
-			if i < len(args) {
-				f.loadKey = args[i]
-			}
+			dst = &f.loadKey
 		case "-format", "--format":
-			i++
-			if i < len(args) {
-				f.format = args[i]
-			}
+			dst = &f.format
 		case "-dialect", "--dialect":
-			i++
-			if i < len(args) {
-				f.dialect = args[i]
-			}
+			dst = &f.dialect
 		case "-table", "--table":
-			i++
-			if i < len(args) {
-				f.loadTable = args[i]
-			}
+			dst = &f.loadTable
 		case "-o", "--o", "-out", "--out":
-			i++
-			if i < len(args) {
-				f.arrowOut = args[i]
-			}
+			dst = &f.arrowOut
 		case "-where", "--where":
-			i++
-			if i < len(args) {
-				f.arrowWhere = args[i]
-			}
+			dst = &f.arrowWhere
 		case "-limit", "--limit":
-			i++
-			if i < len(args) {
-				if n, err := strconv.Atoi(args[i]); err == nil {
-					f.arrowLimit = n
-				}
+			v, err := value()
+			if err != nil {
+				return nil, err
 			}
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return nil, fmt.Errorf("%s %q: not an integer", flag, v)
+			}
+			f.arrowLimit = n
 		case "-auto", "--auto":
 			f.loadAuto = true
 		case "-version", "--version":
@@ -496,11 +479,18 @@ func parseFlags() *flags {
 		case "-h", "-help", "--help":
 			f.help = true
 		default:
-			rest = append(rest, args[i])
+			rest = append(rest, flag)
+		}
+		if dst != nil {
+			v, err := value()
+			if err != nil {
+				return nil, err
+			}
+			*dst = v
 		}
 	}
 	f.args = rest
-	return f
+	return f, nil
 }
 
 func oneShotStatements(f *flags) string {
