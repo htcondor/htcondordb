@@ -406,7 +406,7 @@ func writeQuarantinePlan(out io.Writer, adir string, p *copyPlanner, t planTotal
 			rem, t.KeptNoIdentity, t.KeptRepeats, t.KeptCross)
 	}
 	pr.printf("check: every identity remains in a kept segment, and every identity of a " +
-		"quarantined segment in a clean kept one\n")
+		"quarantined segment in one clean kept segment at least as many times\n")
 
 	rows := p.groupSummary()
 	withID := 0

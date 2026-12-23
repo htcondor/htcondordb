@@ -322,21 +322,78 @@ func (p *copyPlanner) candidateReason(ps *planSeg) string {
 	if len(lacks) > 0 {
 		return "no complete identity: " + strings.Join(lacks, ", ")
 	}
-	if ps.repeated > 0 {
-		return fmt.Sprintf("%d record(s) repeat an identity already in this segment (%s)",
-			ps.repeated, strings.Join(ps.repeatExamples, "; "))
-	}
 	return ""
+}
+
+// holder is a clean segment holding an identity, and how many times it holds it.
+type holder struct {
+	seg int32
+	n   uint32
+}
+
+// repeatHolders maps each identity that some clean segment holds more than once to every clean
+// segment holding it, with its count there. An identity not in the map is held at most once by
+// each clean segment.
+func (p *copyPlanner) repeatHolders() map[uint32][]holder {
+	count := make([]uint32, len(p.ids))
+	repeated := map[uint32][]holder{}
+	for _, ps := range p.segs {
+		if !ps.clean || ps.repeated == 0 {
+			continue
+		}
+		for _, id := range ps.ids {
+			count[id]++
+			if count[id] == 2 {
+				repeated[id] = nil
+			}
+		}
+		for _, id := range ps.ids {
+			count[id] = 0
+		}
+	}
+	if len(repeated) == 0 {
+		return repeated
+	}
+	for i, ps := range p.segs {
+		if !ps.clean {
+			continue
+		}
+		for _, id := range ps.ids {
+			if _, ok := repeated[id]; ok {
+				count[id]++
+			}
+		}
+		for _, id := range ps.ids {
+			if count[id] > 0 {
+				repeated[id] = append(repeated[id], holder{int32(i), count[id]})
+				count[id] = 0
+			}
+		}
+	}
+	return repeated
+}
+
+// repeatExampleNote is the end of a kept segment's reason when some of its identities repeat
+// within it.
+func repeatExampleNote(ps *planSeg) string {
+	if ps.repeated == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; %d record(s) repeat an identity already in this segment (%s)",
+		ps.repeated, strings.Join(ps.repeatExamples, "; "))
 }
 
 // plan decides every segment's verdict. A segment named in exclude is kept with the reason
 // given. Candidates are visited lowest file number first, so the newest copy of a record is the
-// one kept; a candidate is quarantined only when every identity it holds is held by at least
-// one other clean segment still kept.
+// one kept; a candidate is quarantined only when each identity it holds is held, at least as
+// many times, by some other clean segment still kept (not necessarily the same segment for
+// every identity).
 func (p *copyPlanner) plan(exclude map[string]string) {
 	cover := slices.Clone(p.cover)
-	var order []*planSeg
-	for _, ps := range p.segs {
+	repeated := p.repeatHolders()
+	removed := make([]bool, len(p.segs))
+	var order []int
+	for i, ps := range p.segs {
 		ps.remove = false
 		ps.reason = p.candidateReason(ps)
 		if ps.reason == "" {
@@ -345,42 +402,91 @@ func (p *copyPlanner) plan(exclude map[string]string) {
 			}
 		}
 		if ps.reason == "" {
-			order = append(order, ps)
+			order = append(order, i)
 		}
 	}
 	sort.SliceStable(order, func(a, b int) bool {
-		if order[a].info.FileNum != order[b].info.FileNum {
-			return order[a].info.FileNum < order[b].info.FileNum
+		sa, sb := p.segs[order[a]].info, p.segs[order[b]].info
+		if sa.FileNum != sb.FileNum {
+			return sa.FileNum < sb.FileNum
 		}
-		return order[a].info.Shard < order[b].info.Shard
+		return sa.Shard < sb.Shard
 	})
-	for _, ps := range order {
-		alone := 0
+	for _, i := range order {
+		ps := p.segs[i]
+		distinct, alone := 0, 0
+		var seen map[uint32]bool // repeated identities already counted for ps
 		for _, id := range ps.ids {
-			if cover[id] < 2 {
+			hs, rep := repeated[id]
+			if !rep {
+				// Held at most once by any clean segment, ps (a candidate, so clean) included.
+				distinct++
+				if cover[id] < 2 {
+					alone++
+				}
+				continue
+			}
+			if seen[id] {
+				continue
+			}
+			if seen == nil {
+				seen = map[uint32]bool{}
+			}
+			seen[id] = true
+			distinct++
+			if !heldAsOften(hs, int32(i), removed) {
 				alone++
 			}
 		}
 		if alone > 0 {
-			ps.reason = fmt.Sprintf("%d of its %d identities are held by no other kept segment", alone, len(ps.ids))
+			ps.reason = fmt.Sprintf("%d of its %d identities are held by no other kept segment as often as here",
+				alone, distinct)
 			continue
 		}
 		ps.remove = true
+		removed[i] = true
 		for _, id := range ps.ids {
-			cover[id]--
+			if _, rep := repeated[id]; !rep {
+				cover[id]--
+			}
+		}
+	}
+	for _, ps := range p.segs {
+		if !ps.remove {
+			ps.reason += repeatExampleNote(ps)
 		}
 	}
 }
 
+// heldAsOften reports whether a clean segment other than seg, and not removed, holds the identity
+// hs describes at least as many times as seg does.
+func heldAsOften(hs []holder, seg int32, removed []bool) bool {
+	var need uint32
+	for _, h := range hs {
+		if h.seg == seg {
+			need = h.n
+		}
+	}
+	for _, h := range hs {
+		if h.seg != seg && !removed[h.seg] && h.n >= need {
+			return true
+		}
+	}
+	return false
+}
+
 // verify checks the plan from scratch, without the counts plan worked from: no segment is
 // quarantined that is not a candidate, every identity remains in a kept segment, and every
-// identity of a quarantined segment remains in a clean kept one. It fills keeper.
+// identity of a quarantined segment remains in one clean kept segment at least as many times.
+// It fills keeper with, for each identity, the clean kept segment holding it most often.
 func (p *copyPlanner) verify() error {
 	n := len(p.ids)
 	p.keeper = make([]int32, n)
 	for i := range p.keeper {
 		p.keeper[i] = -1
 	}
+	keptMax := make([]uint32, n)
+	count := make([]uint32, n)
 	kept := make([]bool, n)
 	for i, ps := range p.segs {
 		if ps.remove {
@@ -391,8 +497,17 @@ func (p *copyPlanner) verify() error {
 		}
 		for _, id := range ps.ids {
 			kept[id] = true
-			if ps.clean && p.keeper[id] < 0 {
-				p.keeper[id] = int32(i)
+			if ps.clean {
+				count[id]++
+			}
+		}
+		for _, id := range ps.ids {
+			if c := count[id]; c > 0 {
+				if c > keptMax[id] {
+					keptMax[id] = c
+					p.keeper[id] = int32(i)
+				}
+				count[id] = 0
 			}
 		}
 	}
@@ -406,9 +521,26 @@ func (p *copyPlanner) verify() error {
 			continue
 		}
 		for _, id := range ps.ids {
-			if p.keeper[id] < 0 {
-				return fmt.Errorf("plan check: %s holds identity %d, which no clean kept segment holds", ps.info.Path, id)
+			count[id]++
+		}
+		var bad error
+		for _, id := range ps.ids {
+			c := count[id]
+			if c == 0 {
+				continue
 			}
+			count[id] = 0
+			switch {
+			case bad != nil:
+			case p.keeper[id] < 0:
+				bad = fmt.Errorf("plan check: %s holds identity %d, which no clean kept segment holds", ps.info.Path, id)
+			case c > keptMax[id]:
+				bad = fmt.Errorf("plan check: %s holds identity %d %d times, and no clean kept segment holds it that often",
+					ps.info.Path, id, c)
+			}
+		}
+		if bad != nil {
+			return bad
 		}
 	}
 	return nil
@@ -526,10 +658,27 @@ func (p *copyPlanner) groupSummary() []groupRow {
 	return rows
 }
 
+// maxCounts is, for each identity, the most times one segment holds it.
+func (p *copyPlanner) maxCounts() []uint32 {
+	most := make([]uint32, len(p.ids))
+	count := make([]uint32, len(p.ids))
+	for _, ps := range p.segs {
+		for _, id := range ps.ids {
+			count[id]++
+		}
+		for _, id := range ps.ids {
+			most[id] = max(most[id], count[id])
+			count[id] = 0
+		}
+	}
+	return most
+}
+
 // checkAfterMove compares a scan made after the move with the one made before it, sharing
 // nothing with the plan: post is a fresh planner, so its values and identities are numbered
 // afresh and are matched to pre's through the values themselves. Every identity pre saw must
-// be in post, and post must hold wantRecords records.
+// be in post, held by one segment as many times as pre's segments held it at most, and post
+// must hold wantRecords records.
 func checkAfterMove(pre, post *copyPlanner, wantRecords int) error {
 	var problems []string
 	got := 0
@@ -550,6 +699,8 @@ func checkAfterMove(pre, post *copyPlanner, wantRecords int) error {
 		}
 	}
 	found := make([]bool, len(pre.ids))
+	postMost := make([]uint32, len(pre.ids))
+	postCounts := post.maxCounts()
 	var buf []byte
 next:
 	for key := range post.ids {
@@ -572,6 +723,7 @@ next:
 		}
 		if id, ok := pre.ids[string(buf)]; ok {
 			found[id] = true
+			postMost[id] = postCounts[post.ids[key]]
 		}
 	}
 	missing := 0
@@ -583,6 +735,19 @@ next:
 	if missing > 0 {
 		problems = append(problems, fmt.Sprintf("%d of %d identities missing (%s)",
 			missing, len(pre.ids), strings.Join(pre.renderMissing(found, maxRepeatExamples), "; ")))
+	}
+	preMost := pre.maxCounts()
+	enough := make([]bool, len(pre.ids))
+	fewer := 0
+	for id := range enough {
+		enough[id] = !found[id] || postMost[id] >= preMost[id]
+		if !enough[id] {
+			fewer++
+		}
+	}
+	if fewer > 0 {
+		problems = append(problems, fmt.Sprintf("%d identities held fewer times by any one segment than before (%s)",
+			fewer, strings.Join(pre.renderMissing(enough, maxRepeatExamples), "; ")))
 	}
 	if len(problems) > 0 {
 		return fmt.Errorf("%s", strings.Join(problems, ", "))
