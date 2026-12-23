@@ -56,6 +56,8 @@ Usage:
   htcondordb-cli [flags] -e "<sql>"      run one statement and exit
   htcondordb-cli [flags] load [-key A]   load a ClassAd stream from stdin
   htcondordb-cli fsck [-dir D] [-table T] check the database files on disk
+  htcondordb-cli quarantine-copies -table T -identity A,B,... [-apply]
+                                         set aside archive segments that only repeat records
 
 Flags:
   -addr <host:port>   daemon address (default: HTCONDORDB_ADDRESS_FILE / HTCONDORDB_HOST,
@@ -81,6 +83,36 @@ fsck subcommand:
   that has already passed. Exits non-zero when any table is damaged.
   -dir <path>         database directory (default: HTCONDORDB_DIR, else $(SPOOL)/htcondordb)
   -table <name>       inspect only this table (e.g. jobs, or archives/history)
+
+quarantine-copies subcommand:
+  htcondordb-cli quarantine-copies -table audit -identity Source,StreamId,Seq,Type
+  htcondordb-cli quarantine-copies -table audit -identity Source,StreamId,Seq,Type -apply
+  htcondordb-cli quarantine-copies -restore <manifest> [-apply]
+  Reads an archive table's segment files with htcondordb stopped, holding the daemon's lock
+  on the database directory, and finds the segments whose every record has the same identity
+  as a record in another kept segment. Those segments move, with their sidecars, under the
+  archive's quarantine/ directory, which the store does not load. Dry run unless -apply.
+  -dir <path>          database directory (default: HTCONDORDB_DIR, else $(SPOOL)/htcondordb,
+                       from the configuration as the daemon reads it)
+  -local-name <name>   the daemon's -local-name, so its <name>.-scoped configuration applies
+  -table <name>        the archive table
+  -identity <a,b,...>  attributes whose values together identify a record; required. The audit
+                       archive htcondor-auditd writes: Source,StreamId,Seq,Type
+  -apply               move the segments; a manifest of the moves is written to quarantine/ first
+  -restore <manifest>  move the segments a manifest lists back (dry run unless -apply)
+
+  Each identity attribute must be a string, integer, real or boolean literal (a number may
+  have a leading minus); an expression is not evaluated.
+  A segment is kept when it is unreadable, damaged, or empty; when any record does not decode,
+  is not a whole ad, or lacks an identity attribute or has one that is not such a literal; when
+  an identity repeats within it; or when one of its identities is in no other kept segment.
+  Segments are considered lowest file number first. The shard's write target is never moved.
+  Nothing moves while a kept segment names a dictionary that dicts/ does not hold. After the
+  moves the archive is read again; if an identity, or any of the records the plan keeps, is
+  missing, the segments are moved back and the command fails.
+  -restore moves back whatever of the manifest is still under quarantine/, so it can be run
+  again after an interruption; it moves nothing if a file is both there and in place, or in
+  neither. A dictionary the daemon set aside in dicts/attic/ meanwhile is moved back with it.
 
 load subcommand:
   condor_status -long        | htcondordb-cli load -table machines
@@ -150,7 +182,10 @@ func main() {
 }
 
 func run() error {
-	fs := parseFlags()
+	fs, err := parseFlags()
+	if err != nil {
+		return err
+	}
 	if fs.version {
 		fmt.Println("htcondordb-cli", version)
 		return nil
@@ -197,6 +232,12 @@ func run() error {
 			return errDamageFound
 		}
 		return nil
+	}
+
+	// Subcommand: `quarantine-copies` reads and moves an archive's files with the daemon
+	// stopped, so like fsck it contacts no daemon.
+	if len(fs.args) > 0 && fs.args[0] == quarantineCopiesCmd {
+		return runQuarantineCommand(os.Stdout, fs)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -380,84 +421,64 @@ func applyDialectFlag(exec *repl.Executor, name string) error {
 	return nil
 }
 
-func parseFlags() *flags {
+func parseFlags() (*flags, error) { return parseArgs(os.Args[1:]) }
+
+// parseArgs reads the global flags; what it does not recognize is left in args, in order, for
+// the statement or the subcommand. A flag that takes a value and has none is an error, not a
+// flag silently ignored.
+func parseArgs(args []string) (*flags, error) {
 	f := &flags{}
 	// Minimal hand-rolled flag handling so a bare statement can follow.
-	args := os.Args[1:]
 	var rest []string
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
+		flag := args[i]
+		value := func() (string, error) {
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("%s needs a value", flag)
+			}
+			i++
+			return args[i], nil
+		}
+		var dst *string
+		switch flag {
 		case "-addr", "--addr":
-			i++
-			if i < len(args) {
-				f.addr = args[i]
-			}
+			dst = &f.addr
 		case "-pool", "--pool":
-			i++
-			if i < len(args) {
-				f.pool = args[i]
-			}
+			dst = &f.pool
 		case "-dir", "--dir":
-			if i+1 < len(args) {
-				i++
-				f.fsckDir = args[i]
-			}
+			dst = &f.fsckDir
 		case "-name", "--name":
-			i++
-			if i < len(args) {
-				f.name = args[i]
-			}
+			dst = &f.name
 		case "-e", "--execute":
-			i++
-			if i < len(args) {
-				f.stmt = args[i]
-			}
+			dst = &f.stmt
 		case "-key-attr", "--key-attr":
-			i++
-			if i < len(args) {
-				f.keyAttr = args[i]
-			}
+			dst = &f.keyAttr
 		case "-consistent", "--consistent":
 			f.consistent = true
 		case "-debug", "--debug":
 			f.debug = true
 		case "-key", "--key":
-			i++
-			if i < len(args) {
-				f.loadKey = args[i]
-			}
+			dst = &f.loadKey
 		case "-format", "--format":
-			i++
-			if i < len(args) {
-				f.format = args[i]
-			}
+			dst = &f.format
 		case "-dialect", "--dialect":
-			i++
-			if i < len(args) {
-				f.dialect = args[i]
-			}
+			dst = &f.dialect
 		case "-table", "--table":
-			i++
-			if i < len(args) {
-				f.loadTable = args[i]
-			}
+			dst = &f.loadTable
 		case "-o", "--o", "-out", "--out":
-			i++
-			if i < len(args) {
-				f.arrowOut = args[i]
-			}
+			dst = &f.arrowOut
 		case "-where", "--where":
-			i++
-			if i < len(args) {
-				f.arrowWhere = args[i]
-			}
+			dst = &f.arrowWhere
 		case "-limit", "--limit":
-			i++
-			if i < len(args) {
-				if n, err := strconv.Atoi(args[i]); err == nil {
-					f.arrowLimit = n
-				}
+			v, err := value()
+			if err != nil {
+				return nil, err
 			}
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return nil, fmt.Errorf("%s %q: not an integer", flag, v)
+			}
+			f.arrowLimit = n
 		case "-auto", "--auto":
 			f.loadAuto = true
 		case "-version", "--version":
@@ -465,11 +486,18 @@ func parseFlags() *flags {
 		case "-h", "-help", "--help":
 			f.help = true
 		default:
-			rest = append(rest, args[i])
+			rest = append(rest, flag)
+		}
+		if dst != nil {
+			v, err := value()
+			if err != nil {
+				return nil, err
+			}
+			*dst = v
 		}
 	}
 	f.args = rest
-	return f
+	return f, nil
 }
 
 func oneShotStatements(f *flags) string {

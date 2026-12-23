@@ -103,7 +103,10 @@ func TestParseFlagsPoolAndName(t *testing.T) {
 	defer func() { os.Args = saved }()
 	os.Args = []string{"htcondordb-cli", "-pool", "cm.example.com", "-name", "db.example.com",
 		"-e", "SELECT 1"}
-	f := parseFlags()
+	f, err := parseFlags()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if f.pool != "cm.example.com" || f.name != "db.example.com" {
 		t.Fatalf("got pool=%q name=%q", f.pool, f.name)
 	}

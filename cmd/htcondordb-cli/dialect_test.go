@@ -16,7 +16,10 @@ func TestParseFlagsDialect(t *testing.T) {
 	defer func() { os.Args = saved }()
 
 	os.Args = []string{"htcondordb-cli", "-dialect", "ansi", "-e", "SELECT 1"}
-	f := parseFlags()
+	f, err := parseFlags()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if f.dialect != "ansi" {
 		t.Fatalf("dialect = %q, want ansi", f.dialect)
 	}
@@ -28,7 +31,7 @@ func TestParseFlagsDialect(t *testing.T) {
 
 	// Absent means unset, which is what leaves the executor on its default.
 	os.Args = []string{"htcondordb-cli", "-e", "SELECT 1"}
-	if f := parseFlags(); f.dialect != "" {
+	if f, err := parseFlags(); err != nil || f.dialect != "" {
 		t.Errorf("dialect = %q with no flag, want empty", f.dialect)
 	}
 

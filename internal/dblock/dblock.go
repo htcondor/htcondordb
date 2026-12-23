@@ -1,4 +1,7 @@
-package main
+// Package dblock is the exclusive lock an htcondordb database directory is used under. The daemon
+// holds it for its whole run; a tool that reads or moves the database's files while the daemon is
+// stopped takes the same lock, so the two cannot overlap.
+package dblock
 
 import (
 	"errors"
@@ -8,27 +11,27 @@ import (
 	"syscall"
 )
 
-// dbDirLockName is the lock file kept in the database directory. The daemon holds an exclusive
+// LockName is the lock file kept in the database directory. The daemon holds an exclusive
 // advisory lock (flock) on it for its whole run, so a second htcondordb pointed at the same
 // directory refuses to start rather than double-opening it. Two processes with independent
 // *db.Catalogs over the same mmap'd segment files corrupt them -- a silent failure, distinct from
 // the in-process MVCC ConflictError two writers in ONE process raise, and not otherwise guarded
 // (db.OpenCatalog takes no lock). In-memory mode (empty dir) needs no lock.
-const dbDirLockName = "htcondordb.lock"
+const LockName = "htcondordb.lock"
 
-// lockDatabaseDir takes an exclusive advisory lock on dir so only one daemon uses the database at a
+// Lock takes an exclusive advisory lock on dir so only one daemon uses the database at a
 // time. It returns a release func (idempotent-safe to call via defer) and an error if the lock is
 // already held by another process. dir == "" (in-memory) is a no-op. The lock is advisory: it only
 // stops other flock-cooperating openers (all htcondordb daemons), which is exactly the double-start
 // case; it releases automatically if the process dies, so a crash leaves no stale lock.
-func lockDatabaseDir(dir string) (func(), error) {
+func Lock(dir string) (func(), error) {
 	if dir == "" {
 		return func() {}, nil
 	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, fmt.Errorf("preparing database dir %q: %w", dir, err)
 	}
-	path := filepath.Join(dir, dbDirLockName)
+	path := filepath.Join(dir, LockName)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o640)
 	if err != nil {
 		return nil, fmt.Errorf("opening database lock %q: %w", path, err)
@@ -37,7 +40,7 @@ func lockDatabaseDir(dir string) (func(), error) {
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, fmt.Errorf("another htcondordb process is already using database dir %q (lock %s is held); "+
-				"refusing to start a second instance (two daemons on one directory would corrupt it)", dir, dbDirLockName)
+				"refusing to start a second instance (two daemons on one directory would corrupt it)", dir, LockName)
 		}
 		return nil, fmt.Errorf("locking database dir %q: %w", dir, err)
 	}

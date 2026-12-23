@@ -32,3 +32,25 @@ func TestUsageTextDoesNotDenyJoins(t *testing.T) {
 		}
 	}
 }
+
+// TestParseArgsMissingValue: a flag that takes a value and is given none is an error. A
+// trailing -dir used to be dropped, so fsck and quarantine-copies fell back to the configured
+// directory instead of the one the user meant to name.
+func TestParseArgsMissingValue(t *testing.T) {
+	for _, flag := range []string{"-addr", "-pool", "-dir", "--dir", "-name", "-e", "-key-attr", "-key",
+		"-format", "-dialect", "-table", "-o", "-where", "-limit"} {
+		if _, err := parseArgs([]string{"fsck", flag}); err == nil || !strings.Contains(err.Error(), "needs a value") {
+			t.Errorf("trailing %s: %v", flag, err)
+		}
+	}
+	if _, err := parseArgs([]string{"-limit", "ten", "arrow"}); err == nil {
+		t.Error("-limit ten parsed")
+	}
+	f, err := parseArgs([]string{"quarantine-copies", "-dir", "/db", "-table", "audit", "-identity", "Seq", "-apply"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.fsckDir != "/db" || f.loadTable != "audit" || strings.Join(f.args, " ") != "quarantine-copies -identity Seq -apply" {
+		t.Errorf("parsed %+v", f)
+	}
+}
