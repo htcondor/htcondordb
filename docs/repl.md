@@ -983,7 +983,20 @@ range, verdict and reason; the records scanned, the distinct identities, and
 the records left after quarantine, with the difference broken down; counts per
 value of the first two identity attributes; and the moves.
 
+Nothing moves while a kept segment names a compression dictionary that
+`dicts/` does not hold.
+
 With `-apply`, a manifest (`quarantine/copies-<time>.json`) listing every move
-is written and synced before anything moves, and updated afterwards. `-restore
-<manifest>` moves exactly the segments it lists back, with their sidecars; it
-is also a dry run unless `-apply` is given.
+and the dictionaries the moved segments are written under is written and
+synced before anything moves, and updated afterwards. After the moves, still
+holding the lock, the archive is read again and checked against the first read
+alone: every identity must still be present, and the record count must equal
+the plan's. If not, the segments are moved back, the manifest is marked
+`failed`, and the command exits non-zero.
+
+`-restore <manifest>` moves the segments it lists back, with their sidecars; it
+is also a dry run unless `-apply` is given. It moves back only what is still
+under `quarantine/`, so a restore can be run again after an interrupted
+quarantine or restore. It moves nothing if a file is both under `quarantine/`
+and in place, or in neither. A dictionary the daemon moved to `dicts/attic/`
+while the segments were away is moved back to `dicts/`.

@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -40,6 +41,7 @@ const (
 	manifestPlanned     = "planned"     // written; nothing moved yet
 	manifestQuarantined = "quarantined" // every listed segment moved
 	manifestFailed      = "failed"      // the move stopped; Segments lists what moved
+	manifestRestoring   = "restoring"   // -restore -apply began; it can be run again
 	manifestRestored    = "restored"    // moved back by -restore -apply
 )
 
@@ -198,7 +200,7 @@ func runQuarantineCopies(out io.Writer, ccfg db.CatalogConfig, qa quarantineArgs
 		return err
 	}
 	p := newCopyPlanner(qa.identity)
-	if err := db.ScanArchiveSegments(ccfg, qa.table, p.visit); err != nil {
+	if err := scanArchiveSegments(ccfg, qa.table, p.visit); err != nil {
 		return fmt.Errorf("reading archive %s: %w", qa.table, err)
 	}
 	dry, err := planAndCheck(adir, p)
@@ -219,6 +221,12 @@ func runQuarantineCopies(out io.Writer, ccfg db.CatalogConfig, qa quarantineArgs
 		pr.printf("nothing to quarantine\n")
 		return nil
 	}
+	if missing := missingKeptDictionaries(adir, p); len(missing) > 0 {
+		pr.printf("\nrefusing: kept segments are written under dictionaries dicts/ does not hold, and "+
+			"may be readable only through a copy carried in a segment that would be moved:\n  %s\n",
+			strings.Join(missing, "\n  "))
+		return fmt.Errorf("kept segments need dictionaries missing from %s", filepath.Join(adir, "dicts"))
+	}
 	if !qa.apply {
 		pr.printf("dry run: nothing was moved; pass -apply to move these segments\n")
 		return nil
@@ -236,16 +244,14 @@ func runQuarantineCopies(out io.Writer, ccfg db.CatalogConfig, qa quarantineArgs
 	}
 	m.Updated = m.Created
 	m.setSegments(p, dry)
+	m.Dictionaries = movedDictionaries(p)
 	mpath, err := m.create(dry.Dir)
 	if err != nil {
 		return fmt.Errorf("writing the manifest (nothing was moved): %w", err)
 	}
+	// The manifest keeps the planned moves: a restore finds where each file is, so one that
+	// did not move is simply already in place.
 	rep, qerr := collections.QuarantineSegments(adir, paths, collections.QuarantineOptions{})
-	if rep != nil {
-		m.setSegments(p, rep)
-	} else {
-		m.Segments = nil
-	}
 	m.State = manifestQuarantined
 	if qerr != nil {
 		m.State, m.Error = manifestFailed, qerr.Error()
@@ -263,8 +269,62 @@ func runQuarantineCopies(out io.Writer, ccfg db.CatalogConfig, qa quarantineArgs
 	if serr != nil {
 		return fmt.Errorf("the segments moved, but updating the manifest failed: %w", serr)
 	}
+
+	// Read the archive again, still under the lock, and check it against the first scan with
+	// nothing from the plan: every identity is still there, and so is the number of records
+	// the plan said would be. Anything else undoes the moves.
+	post := newCopyPlanner(qa.identity)
+	verr := scanArchiveSegments(ccfg, qa.table, post.visit)
+	if verr == nil {
+		verr = checkAfterMove(p, post, t.After)
+	}
+	if verr != nil {
+		pr.printf("\nthe archive after the move does not hold what it held before: %v\nmoving the segments back\n", verr)
+		rerr := restoreFromManifest(pr, dry.Dir, m, mpath, true)
+		m.State, m.Error = manifestFailed, "after the move: "+verr.Error()
+		if rerr != nil {
+			m.Error += "; moving back: " + rerr.Error()
+		}
+		m.Updated = time.Now().UTC()
+		serr := m.save(mpath)
+		return errors.Join(fmt.Errorf("the check after the move failed: %w", verr), rerr, serr)
+	}
+	pr.printf("checked after the move: %d record(s), every one of the %d identities present\n", t.After, t.Distinct)
 	pr.printf("undo with: htcondordb-cli %s -dir %s -restore %s -apply\n", quarantineCopiesCmd, ccfg.Dir, mpath)
 	return nil
+}
+
+// scanArchiveSegments reads an archive's segments with the catalog closed; a variable so a test
+// can stand in for the scan after the move.
+var scanArchiveSegments = db.ScanArchiveSegments
+
+// missingKeptDictionaries lists each kept segment written under a dictionary that dicts/ does
+// not hold as a file. Such a segment can only be decoded through a copy of the dictionary
+// carried in some segment's trailer, which may be one about to move.
+func missingKeptDictionaries(adir string, p *copyPlanner) []string {
+	var out []string
+	for _, ps := range p.segs {
+		if ps.remove || ps.info.DictID == 0 {
+			continue
+		}
+		path := filepath.Join(adir, "dicts", fmt.Sprintf("%d.zst", ps.info.DictID))
+		if _, err := os.Stat(path); err != nil {
+			out = append(out, fmt.Sprintf("%s needs %s: %v", ps.info.Path, path, err))
+		}
+	}
+	return out
+}
+
+// movedDictionaries lists the dictionaries the quarantined segments are written under.
+func movedDictionaries(p *copyPlanner) []uint32 {
+	var out []uint32
+	for _, ps := range p.segs {
+		if ps.remove && ps.info.DictID != 0 && !slices.Contains(out, ps.info.DictID) {
+			out = append(out, ps.info.DictID)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // planAndCheck plans and verifies, then has QuarantineSegments check the list in a dry run. A
@@ -395,7 +455,11 @@ type quarantineManifest struct {
 	// quarantine/.
 	Segments         []manifestSegment `json:"segments"`
 	DroppedSnapshots []string          `json:"dropped_snapshots,omitempty"`
-	// Restored lists the moves -restore -apply made.
+	// Dictionaries are the compression dictionaries the quarantined segments are written
+	// under (dicts/<id>.zst); a restore needs each of them back in dicts/.
+	Dictionaries []uint32 `json:"dictionaries,omitempty"`
+	// Restored lists the moves -restore -apply made, dictionaries brought back from
+	// dicts/attic/ included.
 	Restored []manifestMove `json:"restored,omitempty"`
 }
 
@@ -511,82 +575,4 @@ func readManifest(path string) (*quarantineManifest, error) {
 		return nil, fmt.Errorf("%s is not a %s manifest (format %q)", path, quarantineCopiesCmd, m.Format)
 	}
 	return &m, nil
-}
-
-// runRestoreQuarantined moves the segments a manifest lists back into the archive, with
-// RestoreQuarantined, under the daemon's lock. Dry run unless qa.apply.
-func runRestoreQuarantined(out io.Writer, dbDir string, qa quarantineArgs) error {
-	abs, err := filepath.Abs(dbDir)
-	if err != nil {
-		return err
-	}
-	release, err := lockDatabase(abs)
-	if err != nil {
-		return err
-	}
-	defer release()
-
-	m, err := readManifest(qa.restore)
-	if err != nil {
-		return err
-	}
-	if qa.table != "" && qa.table != m.Archive {
-		return fmt.Errorf("the manifest is for archive %s, not %s", m.Archive, qa.table)
-	}
-	switch m.State {
-	case manifestQuarantined, manifestFailed, manifestPlanned:
-		// A planned manifest is one whose update after the move failed, or a move that never
-		// started; RestoreQuarantined refuses a segment that is not in quarantine/.
-	case manifestRestored:
-		return fmt.Errorf("the manifest's segments were restored at %s", m.Updated.Format(time.RFC3339))
-	default:
-		return fmt.Errorf("the manifest is in an unknown state %q", m.State)
-	}
-	adir, err := db.ArchiveDir(db.CatalogConfig{Dir: abs}, m.Archive)
-	if err != nil {
-		return err
-	}
-	resolved, err := filepath.EvalSymlinks(adir)
-	if err != nil {
-		return err
-	}
-	if resolved != m.ArchiveDir {
-		return fmt.Errorf("the manifest is for %s; this database's archive %s is %s", m.ArchiveDir, m.Archive, resolved)
-	}
-	paths := make([]string, len(m.Segments))
-	for i, s := range m.Segments {
-		paths[i] = s.To
-	}
-	rep, rerr := collections.RestoreQuarantined(adir, paths, collections.QuarantineOptions{DryRun: !qa.apply})
-	pr := &printer{w: out}
-	if rep != nil {
-		pr.printf("%s", rep.String())
-	}
-	if !qa.apply {
-		if rerr != nil {
-			return rerr
-		}
-		pr.printf("dry run: nothing was moved; pass -apply to move these segments back\n")
-		return nil
-	}
-	if rep != nil {
-		for _, s := range rep.Segments {
-			m.Restored = append(m.Restored, manifestMoves(s.Moves)...)
-		}
-	}
-	if rerr == nil {
-		m.State = manifestRestored
-	} else {
-		m.Error = "restore: " + rerr.Error()
-	}
-	m.Updated = time.Now().UTC()
-	serr := m.save(qa.restore)
-	if rerr != nil {
-		return errors.Join(fmt.Errorf("restore stopped: %w; the manifest's restored list says what moved back", rerr), serr)
-	}
-	if serr != nil {
-		return fmt.Errorf("the segments moved back, but updating the manifest failed: %w", serr)
-	}
-	pr.printf("manifest: %s (%s)\n", qa.restore, m.State)
-	return nil
 }

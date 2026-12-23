@@ -107,6 +107,12 @@ quarantine-copies subcommand:
   is not a whole ad, or lacks an identity attribute or has one that is not such a literal; when
   an identity repeats within it; or when one of its identities is in no other kept segment.
   Segments are considered lowest file number first. The shard's write target is never moved.
+  Nothing moves while a kept segment names a dictionary that dicts/ does not hold. After the
+  moves the archive is read again; if an identity, or any of the records the plan keeps, is
+  missing, the segments are moved back and the command fails.
+  -restore moves back whatever of the manifest is still under quarantine/, so it can be run
+  again after an interruption; it moves nothing if a file is both there and in place, or in
+  neither. A dictionary the daemon set aside in dicts/attic/ meanwhile is moved back with it.
 
 load subcommand:
   condor_status -long        | htcondordb-cli load -table machines

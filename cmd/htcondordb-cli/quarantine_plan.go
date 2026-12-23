@@ -525,3 +525,117 @@ func (p *copyPlanner) groupSummary() []groupRow {
 	})
 	return rows
 }
+
+// checkAfterMove compares a scan made after the move with the one made before it, sharing
+// nothing with the plan: post is a fresh planner, so its values and identities are numbered
+// afresh and are matched to pre's through the values themselves. Every identity pre saw must
+// be in post, and post must hold wantRecords records.
+func checkAfterMove(pre, post *copyPlanner, wantRecords int) error {
+	var problems []string
+	got := 0
+	for _, ps := range post.segs {
+		got += ps.info.Records
+	}
+	if got != wantRecords {
+		problems = append(problems, fmt.Sprintf("%d record(s), where the plan left %d", got, wantRecords))
+	}
+	// Each of post's value numbers as pre numbered the same value; inline integers are the same.
+	trans := make([]map[uint64]uint64, len(pre.attrs))
+	for i := range pre.attrs {
+		trans[i] = make(map[uint64]uint64, len(post.vals[i]))
+		for key, t2 := range post.vals[i] {
+			if t1, ok := pre.vals[i][key]; ok {
+				trans[i][t2] = t1
+			}
+		}
+	}
+	found := make([]bool, len(pre.ids))
+	var buf []byte
+next:
+	for key := range post.ids {
+		buf = buf[:0]
+		rest := []byte(key)
+		for i := range pre.attrs {
+			tok, n := binary.Uvarint(rest)
+			if n <= 0 {
+				return fmt.Errorf("check after the move: malformed identity")
+			}
+			rest = rest[n:]
+			if tok&1 == 1 {
+				t1, ok := trans[i][tok]
+				if !ok {
+					continue next // a value the first scan never saw
+				}
+				tok = t1
+			}
+			buf = binary.AppendUvarint(buf, tok)
+		}
+		if id, ok := pre.ids[string(buf)]; ok {
+			found[id] = true
+		}
+	}
+	missing := 0
+	for _, f := range found {
+		if !f {
+			missing++
+		}
+	}
+	if missing > 0 {
+		problems = append(problems, fmt.Sprintf("%d of %d identities missing (%s)",
+			missing, len(pre.ids), strings.Join(pre.renderMissing(found, maxRepeatExamples), "; ")))
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("%s", strings.Join(problems, ", "))
+	}
+	return nil
+}
+
+// renderMissing writes up to limit of the identities found does not mark.
+func (p *copyPlanner) renderMissing(found []bool, limit int) []string {
+	rev := make([]map[uint64]string, len(p.attrs))
+	for i := range p.vals {
+		rev[i] = make(map[uint64]string, len(p.vals[i]))
+		for key, tok := range p.vals[i] {
+			rev[i][tok] = key
+		}
+	}
+	var out []string
+	for key, id := range p.ids {
+		if found[id] || len(out) >= limit {
+			continue
+		}
+		rest := []byte(key)
+		parts := make([]string, len(p.attrs))
+		for i, name := range p.attrs {
+			tok, n := binary.Uvarint(rest)
+			if n <= 0 {
+				break
+			}
+			rest = rest[n:]
+			parts[i] = name + "=" + renderToken(tok, rev[i])
+		}
+		out = append(out, strings.Join(parts, " "))
+	}
+	return out
+}
+
+// renderToken writes a value token: an inline integer, or an interned value by its key.
+func renderToken(tok uint64, rev map[uint64]string) string {
+	if tok&1 == 0 {
+		z := tok >> 1
+		return strconv.FormatInt(int64(z>>1)^-int64(z&1), 10)
+	}
+	key := rev[tok]
+	if key == "" {
+		return "?"
+	}
+	switch key[0] {
+	case 's':
+		return strconv.Quote(key[1:])
+	case 'r':
+		if bits, err := strconv.ParseUint(key[1:], 16, 64); err == nil {
+			return strconv.FormatFloat(math.Float64frombits(bits), 'g', -1, 64)
+		}
+	}
+	return key[1:]
+}
