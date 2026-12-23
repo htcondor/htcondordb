@@ -18,8 +18,8 @@ toolchain go1.27.0
 require (
 	github.com/PelicanPlatform/classad v0.56.1
 	github.com/PelicanPlatform/classad/changefeed v0.56.1
-	github.com/PelicanPlatform/classad/collections v0.56.2-0.20261223020820-7e3e747d2bf0
-	github.com/PelicanPlatform/classad/db v0.56.2-0.20261223020820-7e3e747d2bf0
+	github.com/PelicanPlatform/classad/collections v0.56.2-0.20261223024958-26b5b941cab9
+	github.com/PelicanPlatform/classad/db v0.56.2-0.20261223024958-26b5b941cab9
 	github.com/PelicanPlatform/classad/dbrpc v0.56.1
 	github.com/PelicanPlatform/classad/wasmudf v0.56.1
 	github.com/apache/arrow-go/v18 v18.9.0
