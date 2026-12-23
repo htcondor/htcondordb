@@ -1,4 +1,4 @@
-package main
+package dblock
 
 import (
 	"os"
@@ -7,18 +7,18 @@ import (
 	"testing"
 )
 
-// TestLockDatabaseDirExcludesSecond: a second lock on the same directory is refused while the first
+// TestLockExcludesSecond: a second lock on the same directory is refused while the first
 // is held, and succeeds again once the first is released.
-func TestLockDatabaseDirExcludesSecond(t *testing.T) {
+func TestLockExcludesSecond(t *testing.T) {
 	dir := t.TempDir()
 
-	release1, err := lockDatabaseDir(dir)
+	release1, err := Lock(dir)
 	if err != nil {
 		t.Fatalf("first lock should succeed: %v", err)
 	}
 
 	// A second acquirer (a would-be second daemon) is refused with a clear message.
-	if _, err := lockDatabaseDir(dir); err == nil {
+	if _, err := Lock(dir); err == nil {
 		t.Fatal("second lock on a held directory should fail")
 	} else if !strings.Contains(err.Error(), "already using") {
 		t.Errorf("error should explain the double-start; got %v", err)
@@ -26,22 +26,22 @@ func TestLockDatabaseDirExcludesSecond(t *testing.T) {
 
 	// After release, the directory can be locked again (a clean restart).
 	release1()
-	release2, err := lockDatabaseDir(dir)
+	release2, err := Lock(dir)
 	if err != nil {
 		t.Fatalf("lock after release should succeed: %v", err)
 	}
 	release2()
 
 	// The lock file is created inside the directory.
-	if _, err := os.Stat(filepath.Join(dir, dbDirLockName)); err != nil {
-		t.Errorf("lock file %s should exist in the dir: %v", dbDirLockName, err)
+	if _, err := os.Stat(filepath.Join(dir, LockName)); err != nil {
+		t.Errorf("lock file %s should exist in the dir: %v", LockName, err)
 	}
 }
 
-// TestLockDatabaseDirInMemoryNoop: an empty dir (in-memory database) needs no lock and returns a
+// TestLockInMemoryNoop: an empty dir (in-memory database) needs no lock and returns a
 // usable no-op release.
-func TestLockDatabaseDirInMemoryNoop(t *testing.T) {
-	release, err := lockDatabaseDir("")
+func TestLockInMemoryNoop(t *testing.T) {
+	release, err := Lock("")
 	if err != nil {
 		t.Fatalf("empty dir should be a no-op, got %v", err)
 	}

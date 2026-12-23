@@ -27,7 +27,6 @@ import (
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections"
-	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 	"github.com/dustin/go-humanize"
 	"github.com/htcondor/cedar/addresses"
@@ -42,6 +41,8 @@ import (
 	"github.com/htcondor/htcondordb/command"
 	"github.com/htcondor/htcondordb/dbad"
 	"github.com/htcondor/htcondordb/dbdir"
+	"github.com/htcondor/htcondordb/internal/atrest"
+	"github.com/htcondor/htcondordb/internal/dblock"
 	"github.com/htcondor/htcondordb/locate"
 	"github.com/htcondor/htcondordb/metrics"
 	"github.com/htcondor/htcondordb/schedule"
@@ -233,7 +234,7 @@ func run() error {
 
 	// Encryption at rest (opt-in via HTCONDORDB_ENCRYPT_AT_REST): wrap each table's
 	// master key under the pool signing keys. Node-local -- a follower uses its own keys.
-	poolKeys, encAttrs, err := encryptionConfig(cfg)
+	poolKeys, encAttrs, err := atrest.Config(cfg)
 	if err != nil {
 		return err
 	}
@@ -255,7 +256,7 @@ func run() error {
 	// second instance) refuses to start rather than double-opening the mmap'd segments and
 	// corrupting them. No-op for an in-memory database (empty dir).
 	dbDir := databaseDir(d, cfg)
-	unlockDB, err := lockDatabaseDir(dbDir)
+	unlockDB, err := dblock.Lock(dbDir)
 	if err != nil {
 		return err
 	}
@@ -883,29 +884,6 @@ func databaseDir(d *daemon.Daemon, cfg *config.Config) string {
 		d.Logger().Warn(logging.DestinationGeneral, "no HTCONDORDB_DIR or SPOOL configured; database is in-memory only")
 	}
 	return dir
-}
-
-// encryptionConfig resolves encryption at rest from configuration. It is opt-in via
-// HTCONDORDB_ENCRYPT_AT_REST; when enabled it loads the pool signing keys (the same
-// SEC_PASSWORD_DIRECTORY keys used for token signing) as the KEKs that wrap each
-// table's master key, and reads any extra attributes to encrypt beyond the always-on
-// private attributes. Disabled ⇒ (nil, nil, nil). Enabled with no signing keys is an
-// error: encryption was asked for but cannot be keyed.
-func encryptionConfig(cfg *config.Config) (poolKeys []db.KEK, attrs []string, err error) {
-	if !configBool(cfg, "HTCONDORDB_ENCRYPT_AT_REST") {
-		return nil, nil, nil
-	}
-	keyMap, err := htcondor.LoadSigningKeys(cfg)
-	if err != nil {
-		return nil, nil, fmt.Errorf("encryption at rest: loading pool signing keys: %w", err)
-	}
-	if len(keyMap) == 0 {
-		return nil, nil, fmt.Errorf("encryption at rest: HTCONDORDB_ENCRYPT_AT_REST is set but no signing keys found (configure SEC_PASSWORD_DIRECTORY)")
-	}
-	for id, material := range keyMap {
-		poolKeys = append(poolKeys, db.KEK{ID: id, Material: material})
-	}
-	return poolKeys, splitAttrs(getStr(cfg, "HTCONDORDB_ENCRYPT_ATTRS")), nil
 }
 
 // startCollectorAdvertise launches the periodic HTCondorDB ad advertisement to the collector
