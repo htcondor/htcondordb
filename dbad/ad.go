@@ -373,6 +373,8 @@ func AddAttrs(ad *classad.ClassAd, in Input) {
 		ad.InsertAttr(p+"Repaired", s.Repaired)
 		ad.InsertAttr(p+"Unapplied", s.Unapplied)
 		ad.InsertAttr(p+"TooDeep", s.TooDeep)
+		ad.InsertAttr(p+"CommitConflicts", s.CommitConflicts)
+		ad.InsertAttr(p+"ConflictReconciles", s.ConflictReconciles)
 		if !s.LastSync.IsZero() {
 			ad.InsertAttr(p+"LastSyncTime", s.LastSync.Unix())
 			secs := int64(in.Now.Sub(s.LastSync).Seconds())

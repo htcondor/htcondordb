@@ -158,18 +158,22 @@ func TestJobSyncCommitConflictRecovers(t *testing.T) {
 
 	// Poll B: the EndTransaction arrives; committing the tailer's transaction now conflicts. The
 	// conflict must be handled internally (rewound), not returned as a poll error.
+	// The first conflict at an offset is re-applied at once, in the same poll: the rewind re-reads
+	// the whole (now-complete) transaction on a fresh snapshot and commits it -- so the tailer's
+	// values win over the interloper and nothing was dropped.
 	appendFile(t, logPath, "106\n")
 	if err := s.Poll(ctx); err != nil {
 		t.Fatalf("poll B should handle the conflict, not return it: %v", err)
 	}
-	if s.mConflicts.Load() == 0 {
-		t.Fatal("expected a commit conflict to be recorded")
+	if got := s.mConflicts.Load(); got != 1 {
+		t.Fatalf("mConflicts = %d, want 1", got)
 	}
-
-	// Poll C: the rewind re-reads the whole (now-complete) transaction on a fresh snapshot and
-	// commits it -- so the tailer's values win over the interloper and nothing was dropped.
-	if err := s.Poll(ctx); err != nil {
-		t.Fatalf("poll C (re-apply): %v", err)
+	if s.conflictRuns != 0 || !s.conflictRetryAt.IsZero() {
+		t.Fatalf("the re-apply succeeded but the streak is still open: runs=%d retryAt=%v",
+			s.conflictRuns, s.conflictRetryAt)
+	}
+	if got := s.mReconciles.Load(); got != 0 {
+		t.Fatalf("mReconciles = %d, want 0", got)
 	}
 	ad, ok := target.LookupClassAd("1.0")
 	if !ok {
@@ -180,54 +184,6 @@ func TestJobSyncCommitConflictRecovers(t *testing.T) {
 	}
 	if v, _ := ad.EvaluateAttrInt("JobStatus"); v != 1 {
 		t.Fatalf("1.0 JobStatus = %d, want 1", v)
-	}
-}
-
-// TestJobSyncCommitConflictEscalatesToReconcile verifies the retry is bounded: after
-// maxConflictRetries consecutive conflicts rewinding to the same offset (a persistent second
-// writer), it escalates to a full reconcileReload rather than spinning.
-func TestJobSyncCommitConflictEscalatesToReconcile(t *testing.T) {
-	dir := t.TempDir()
-	logPath := filepath.Join(dir, "job_queue.log")
-	writeFile(t, logPath, "105\n101 7.0 Job Machine\n103 7.0 Owner \"grace\"\n103 7.0 ProcId 0\n106\n")
-
-	target, err := db.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer target.Close()
-	s := NewJobSync(target, JobSyncConfig{Filename: logPath})
-	ctx := context.Background()
-	// Prime the parser so reconcileReload has a real file to replay.
-	if err := s.Poll(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if s.mReconciles.Load() != 0 {
-		t.Fatalf("priming poll should not reconcile, got mReconciles=%d", s.mReconciles.Load())
-	}
-
-	conflict := &db.ConflictError{Keys: []string{"7.0"}}
-	// The first maxConflictRetries-1 conflicts just rewind and retry, no reconcile.
-	for i := 1; i < maxConflictRetries; i++ {
-		if err := s.handleCommitConflict(ctx, conflict); err != nil {
-			t.Fatalf("conflict %d returned error: %v", i, err)
-		}
-		if got := s.mReconciles.Load(); got != 0 {
-			t.Fatalf("reconcile fired early after %d conflicts (mReconciles=%d)", i, got)
-		}
-	}
-	// The maxConflictRetries-th consecutive conflict escalates to a full reload.
-	if err := s.handleCommitConflict(ctx, conflict); err != nil {
-		t.Fatalf("escalating conflict returned error: %v", err)
-	}
-	if got := s.mReconciles.Load(); got != 1 {
-		t.Fatalf("expected exactly one reconcileReload on escalation, got mReconciles=%d", got)
-	}
-	if s.conflictRuns != 0 {
-		t.Fatalf("conflict streak should reset after escalation, got %d", s.conflictRuns)
-	}
-	if got := s.mConflicts.Load(); got != int64(maxConflictRetries) {
-		t.Fatalf("mConflicts = %d, want %d", got, maxConflictRetries)
 	}
 }
 

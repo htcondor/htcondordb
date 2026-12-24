@@ -214,9 +214,11 @@ type JobSync struct {
 	// (db.ErrTooDeep). The refusal is permanent, so the value is skipped and the rest of the job
 	// is mirrored; the attribute keeps whatever value the row held before.
 	mTooDeep atomic.Int64
-	// mConflicts counts commit ConflictErrors recovered by the rewind-and-retry path (see Poll's
-	// ProbeAddition handling). Observe-only.
-	mConflicts atomic.Int64
+	// mConflicts counts commit ConflictErrors on the incremental path (see handleCommitConflict),
+	// and mConflictReconciles the full reconciles they escalated to. Published as
+	// SyncStatus.CommitConflicts and ConflictReconciles.
+	mConflicts          atomic.Int64
+	mConflictReconciles atomic.Int64
 
 	// mCommitNanos, mPollNanos, mReconcileNanos are cumulative wall-clock time (nanoseconds) the
 	// tailer spent committing (incremental commitAll), in Poll overall, and in full reconcile
@@ -244,15 +246,14 @@ type JobSync struct {
 	// its earlier ops. 0 until the first checkpoint (replay-from-start).
 	persistedOffset int64
 
-	// conflictOffset/conflictRuns bound the commit-conflict retry. A commit conflict on the
-	// incremental append path means another writer superseded one of this pass's keys after our
-	// snapshot -- in a single serialized tailer, that is a second writer (e.g. an overlapping
-	// resync that double-launched a tailer). Poll then rewinds to persistedOffset and re-applies
-	// next tick on a fresh snapshot (every op is an idempotent upsert/delete). conflictRuns counts
-	// consecutive conflicts rewinding to the SAME offset; after maxConflictRetries Poll escalates
-	// to a full reconcileReload rather than spin forever against a persistent second writer.
-	conflictOffset int64
-	conflictRuns   int
+	// conflictOffset, conflictRuns and conflictSince describe the current commit-conflict streak:
+	// the offset its retries rewind to, how many conflicts it has had there, and when the first
+	// one happened. conflictRetryAt is when the next retry may read; until then Poll reads nothing
+	// and the read position stays at conflictOffset. See handleCommitConflict.
+	conflictOffset  int64
+	conflictRuns    int
+	conflictSince   time.Time
+	conflictRetryAt time.Time
 
 	// status holds the latest published SyncStatus snapshot, read lock-free by Status().
 	status atomic.Pointer[SyncStatus]
@@ -578,6 +579,11 @@ func (s *JobSync) poll(ctx context.Context) error {
 			return s.reconcileCompacted(ctx, "log file identity changed (rotation)")
 		}
 	}
+	// A commit conflict is waiting out its backoff. The read position is at the durable offset
+	// the retry starts from; nothing past it is read until the retry is due.
+	if !s.conflictRetryAt.IsZero() && nowFn().Before(s.conflictRetryAt) {
+		return nil
+	}
 	result, err := s.prober.Probe(s.parser.GetFilename(), s.parser.GetNextOffset())
 	if err != nil {
 		return err
@@ -619,7 +625,7 @@ func (s *JobSync) poll(ctx context.Context) error {
 		if !s.haveSeq && seqKnown {
 			s.curSeq, s.curTS = headSeq, headTS
 		}
-		if err := s.applyAppended(ctx); err != nil {
+		if err := s.applyAppended(ctx, head); err != nil {
 			return err
 		}
 		// Record the seq of the file we just read. Captured pre-read (headSeq), so a compaction that
@@ -637,17 +643,30 @@ func (s *JobSync) poll(ctx context.Context) error {
 
 // applyAppended reads and applies the log from the tailer's position to its end, through the
 // sampled path, with the error routing every incremental pass gets: a commit conflict rewinds,
-// an unapplied write is recorded and passed.
-func (s *JobSync) applyAppended(ctx context.Context) error {
+// an unapplied write is recorded and passed. head is the log's 107 header as read before the
+// pass; a conflict is re-applied in place only while the file still carries it.
+func (s *JobSync) applyAppended(ctx context.Context, head logHead) error {
 	aerr := s.readAndApply(ctx, true)
 	if applyErrorHook != nil {
 		aerr = applyErrorHook(aerr)
 	}
-	if aerr != nil {
-		var conflict *db.ConflictError
-		if errors.As(aerr, &conflict) {
-			return s.handleCommitConflict(ctx, conflict)
+	var conflict *db.ConflictError
+	if errors.As(aerr, &conflict) {
+		again, err := s.handleCommitConflict(ctx, conflict, head)
+		if !again {
+			return err
 		}
+		// The first conflict at this offset: re-apply from it at once, once.
+		aerr = s.readAndApply(ctx, true)
+		if applyErrorHook != nil {
+			aerr = applyErrorHook(aerr)
+		}
+		if errors.As(aerr, &conflict) {
+			_, err := s.handleCommitConflict(ctx, conflict, head)
+			return err
+		}
+	}
+	if aerr != nil {
 		var unapplied *db.UnappliedError
 		if !errors.As(aerr, &unapplied) {
 			return aerr
@@ -674,7 +693,7 @@ func (s *JobSync) applyAppended(ctx context.Context) error {
 		s.publishStatus(true)
 	}
 	// A clean pass clears any prior conflict streak.
-	s.conflictOffset, s.conflictRuns = 0, 0
+	s.clearConflicts()
 	s.repairUnreadable(ctx)
 	return nil
 }
@@ -710,44 +729,121 @@ var applyErrorHook func(error) error
 // must still be written -- the offset advances past them either way.
 var commitErrorHook func(err error, samples int) error
 
-// maxConflictRetries bounds in-place commit-conflict re-applies at one offset before Poll escalates
-// to a full reconcileReload. Small: a transient conflict clears in a tick or two; a persistent one
-// (a stuck second writer) should heal via reconcile promptly, not spin.
-const maxConflictRetries = 3
+// tableCommitHook, when non-nil, replaces the error one table's commit returned inside commitAll,
+// before commitAll picks the error it reports. Test-only: it is the only way to have two tables
+// fail the same commit in different ways.
+var tableCommitHook func(table *db.DB, err error) error
+
+// The commit-conflict retry policy (see handleCommitConflict). The first conflict at an offset is
+// re-applied at once; each further one waits conflictBackoff, from conflictBackoffMin doubling to
+// conflictBackoffMax. A streak escalates to a full reconcile only once it has lasted
+// conflictEscalateAfter AND counted conflictEscalateRuns conflicts.
+//
+// The window is long because the escalation is expensive and a colliding writer is usually brief.
+// A reconcile replays the whole job_queue.log and the jobs table does not move until it ends: on a
+// log of a few gigabytes that takes many minutes, and a job that starts and finishes inside it
+// never appears in the mirror. The in-process writers that can collide with the tailer -- an
+// operator's write through dbrpc, the store's background compaction, which runs every two minutes
+// and rewrites whole records -- each finish within seconds; five minutes spans more than two
+// compaction cycles. The count keeps two conflicts far apart in time (a stalled process, polls
+// minutes apart) from satisfying the window alone: with the backoff above, ten conflicts take
+// about two minutes, so in a steady streak the window is what decides.
+const (
+	conflictBackoffMin    = time.Second
+	conflictBackoffMax    = 30 * time.Second
+	conflictEscalateAfter = 5 * time.Minute
+	conflictEscalateRuns  = 10
+)
+
+// conflictBackoff is how long the n-th consecutive conflict at one offset waits before its retry
+// reads: nothing after the first, then conflictBackoffMin doubling to conflictBackoffMax.
+func conflictBackoff(n int) time.Duration {
+	if n <= 1 {
+		return 0
+	}
+	d := conflictBackoffMin
+	for i := 2; i < n && d < conflictBackoffMax; i++ {
+		d *= 2
+	}
+	return min(d, conflictBackoffMax)
+}
+
+// clearConflicts ends the current commit-conflict streak.
+func (s *JobSync) clearConflicts() {
+	s.conflictOffset, s.conflictRuns = 0, 0
+	s.conflictSince, s.conflictRetryAt = time.Time{}, time.Time{}
+}
 
 // handleCommitConflict recovers from a commit ConflictError on the incremental append path. A
 // conflict means another writer superseded one of this pass's keys after our snapshot -- in a
-// single serialized tailer, that is a second writer (e.g. an overlapping resync that double-launched
-// a tailer). The failed commit was partial: the non-conflicted writes landed, the listed keys did
-// not, and the durable position was NOT advanced (readAndApply checkpoints only on a clean pass, and
-// commitAll already cleared the open txns). So we rewind the in-memory read position to the durable
-// resume offset -- always a transaction boundary, so an in-flight explicit transaction that spanned
-// the poll boundary is re-read in full -- and reset the prober, so the next poll re-reads and
-// re-applies from there on a fresh snapshot; every op is an idempotent upsert/delete, so the
-// already-landed writes simply repeat. It is bounded: repeated conflicts at the same offset (a
-// persistent second writer) escalate to a full reconcileReload after maxConflictRetries rather than
-// spin, and the WARN names the stuck offset.
-func (s *JobSync) handleCommitConflict(ctx context.Context, conflict *db.ConflictError) error {
+// single serialized tailer, that is a second in-process writer. The failed commit was partial:
+// the non-conflicted writes landed, the listed keys did not, and the durable position was NOT
+// advanced (readAndApply checkpoints only on a clean pass, and commitAll already cleared the open
+// txns). So the in-memory read position is rewound to the durable resume offset -- always a
+// transaction boundary, so an in-flight explicit transaction that spanned the poll boundary is
+// re-read in full -- and the prober reset, so the retry re-reads and re-applies from there on a
+// fresh snapshot; every op is an idempotent upsert/delete, so the already-landed writes repeat.
+//
+// The first conflict at an offset reports retryNow: the caller re-applies at once, in the same
+// poll, when the path still names the file just read and that file still carries head, the 107
+// header read before the pass (otherwise the next poll's rotation checks run first). Each further
+// conflict at the same offset parks the read position there for conflictBackoff, and the streak
+// escalates to a full reconcileReload once it has lasted conflictEscalateAfter and counted
+// conflictEscalateRuns conflicts. A clean pass ends the streak.
+func (s *JobSync) handleCommitConflict(ctx context.Context, conflict *db.ConflictError, head logHead) (retryNow bool, err error) {
 	s.mConflicts.Add(1)
+	now := nowFn()
 	rewind := s.persistedOffset
 	s.parser.SetNextOffset(rewind)
 	s.prober.Reset()
-	if rewind == s.conflictOffset {
+	if s.conflictRuns > 0 && rewind == s.conflictOffset {
 		s.conflictRuns++
 	} else {
-		s.conflictOffset, s.conflictRuns = rewind, 1
+		s.clearConflicts()
+		s.conflictOffset, s.conflictRuns, s.conflictSince = rewind, 1, now
 	}
-	if s.conflictRuns >= maxConflictRetries {
+	runs, lasted := s.conflictRuns, now.Sub(s.conflictSince)
+	if runs >= conflictEscalateRuns && lasted >= conflictEscalateAfter {
 		// The keys themselves, not just how many: one key that can never be written escalates
 		// every time, and without its name the log shows an endless rebuild with nothing to act on.
 		s.log.Warn("scheddsync: job commit kept conflicting; rebuilding jobs mirror from the current log",
-			"offset", rewind, "attempts", s.conflictRuns, "keys", conflict.Keys)
-		s.conflictOffset, s.conflictRuns = 0, 0
-		return s.reconcileReload(ctx, "commit kept conflicting")
+			"offset", rewind, "attempts", runs, "conflicting_for", lasted.Round(time.Second).String(),
+			"escalate_after", conflictEscalateAfter.String(), "escalate_attempts", conflictEscalateRuns,
+			"keys", conflict.Keys)
+		s.clearConflicts()
+		s.mConflictReconciles.Add(1)
+		return false, s.reconcileReload(ctx, "commit kept conflicting")
 	}
-	s.log.Warn("scheddsync: job commit conflicted; will re-apply next poll",
-		"offset", rewind, "attempt", s.conflictRuns, "keys", conflict.Keys)
-	return nil
+	delay := conflictBackoff(runs)
+	if delay == 0 {
+		s.conflictRetryAt = time.Time{}
+		cur, serr := statIdentity(s.parser.GetFilename())
+		retryNow = s.haveID && serr == nil && sameFileIdentity(cur, s.curID)
+		if retryNow {
+			// A compaction can rewrite the file in place and keep its inode; the header, which
+			// the schedd bumps on every compaction, tells the two apart.
+			seq, ts, ok := readLogSequence(s.parser.GetFilename(), s.seqBuf)
+			retryNow = logHead{seq: seq, ts: ts, ok: ok} == head
+		}
+		when := "next poll"
+		if retryNow {
+			when = "now"
+		}
+		s.log.Warn("scheddsync: job commit conflicted; re-applying from the last saved position",
+			"offset", rewind, "attempt", runs, "retry", when,
+			"escalate_after", conflictEscalateAfter.String(), "escalate_attempts", conflictEscalateRuns,
+			"keys", conflict.Keys)
+	} else {
+		s.conflictRetryAt = now.Add(delay)
+		s.log.Warn("scheddsync: job commit conflicted again; backing off before re-applying from the last saved position",
+			"offset", rewind, "attempt", runs, "retry_in", delay.String(),
+			"conflicting_for", lasted.Round(time.Second).String(),
+			"escalate_after", conflictEscalateAfter.String(), "escalate_attempts", conflictEscalateRuns,
+			"keys", conflict.Keys)
+	}
+	// readAndApply published before this conflict was counted.
+	s.publishStatus(false)
+	return retryNow, nil
 }
 
 // reconcileCompacted is the reconcile after the log the tailer was reading was replaced. With
@@ -761,7 +857,8 @@ func (s *JobSync) reconcileCompacted(ctx context.Context, reason string) error {
 		return err
 	}
 	if cur, err := statIdentity(s.parser.GetFilename()); err == nil && cur.Size > s.parser.GetNextOffset() {
-		return s.applyAppended(ctx)
+		// The reload recorded the header it read before replaying, as curSeq.
+		return s.applyAppended(ctx, logHead{seq: s.curSeq, ts: s.curTS, ok: s.haveSeq})
 	}
 	return nil
 }
@@ -784,6 +881,8 @@ func (s *JobSync) reconcileReload(ctx context.Context, reason string) (err error
 	defer func() {
 		if err == nil {
 			s.reconcileFails, s.reconcileRetryAt = 0, time.Time{}
+			// The read position is a new one; a conflict streak at the old one is over.
+			s.clearConflicts()
 			return
 		}
 		s.reconcileFails++
@@ -2183,7 +2282,10 @@ func (s *JobSync) ensureTx(table *db.DB) *db.Txn {
 }
 
 // commitAll commits every open per-table transaction (the tables are independent, so order does
-// not matter) and clears the set. It returns the first commit error, if any. It records the commit
+// not matter) and clears the set. It returns one commit error, if any, by kind rather than by
+// the map's order: a ConflictError first, since the pass must rewind and re-read whatever the
+// other tables reported; then any other error; and a db.UnappliedError only when that is all
+// there is, since the caller takes it as progress and ends a conflict streak. It records the commit
 // wall time (mCommitNanos) and WARNs on a commit slower than slowCommitThreshold, so a DB-side
 // stall behind a commit is visible in the log at the moment it happens.
 func (s *JobSync) commitAll() error {
@@ -2201,11 +2303,36 @@ func (s *JobSync) commitAll() error {
 		}
 	}
 	start := nowFn()
-	var firstErr error
-	for _, tx := range s.txs {
-		if err := tx.Commit(); err != nil && firstErr == nil {
-			firstErr = err
+	var conflictErr, otherErr, unappliedErr error
+	for table, tx := range s.txs {
+		err := tx.Commit()
+		if tableCommitHook != nil {
+			err = tableCommitHook(table, err)
 		}
+		var conflict *db.ConflictError
+		var unapplied *db.UnappliedError
+		switch {
+		case err == nil:
+		case errors.As(err, &conflict):
+			if conflictErr == nil {
+				conflictErr = err
+			}
+		case errors.As(err, &unapplied):
+			if unappliedErr == nil {
+				unappliedErr = err
+			}
+		default:
+			if otherErr == nil {
+				otherErr = err
+			}
+		}
+	}
+	firstErr := conflictErr
+	if firstErr == nil {
+		firstErr = otherErr
+	}
+	if firstErr == nil {
+		firstErr = unappliedErr
 	}
 	// The samples follow the WRITES, not the error. db.UnappliedError means the transaction
 	// committed and a few keys could not be composed -- "a caller should record these and make
