@@ -626,7 +626,8 @@ daemon ad).
 
 A commit the tailer loses to another writer in the daemon (a write-write conflict) is re-applied
 from the last saved position: the first at once, then after a delay that doubles from one second
-to thirty seconds while commits from that position keep conflicting. While it waits, the tailer
+to thirty seconds while commits from that position keep conflicting. If the log was replaced or
+compacted since it was read, the first is not re-applied; the next poll reconciles instead. While it waits, the tailer
 reads nothing past that position. Once the conflicts from one position have gone on for five
 minutes and numbered at least ten, the tailer reconciles. Each conflict is logged at WARN with the
 delay and counted in `htcondordb_sync_commit_conflicts_total{kind,source}`

@@ -625,7 +625,7 @@ func (s *JobSync) poll(ctx context.Context) error {
 		if !s.haveSeq && seqKnown {
 			s.curSeq, s.curTS = headSeq, headTS
 		}
-		if err := s.applyAppended(ctx); err != nil {
+		if err := s.applyAppended(ctx, head); err != nil {
 			return err
 		}
 		// Record the seq of the file we just read. Captured pre-read (headSeq), so a compaction that
@@ -643,15 +643,16 @@ func (s *JobSync) poll(ctx context.Context) error {
 
 // applyAppended reads and applies the log from the tailer's position to its end, through the
 // sampled path, with the error routing every incremental pass gets: a commit conflict rewinds,
-// an unapplied write is recorded and passed.
-func (s *JobSync) applyAppended(ctx context.Context) error {
+// an unapplied write is recorded and passed. head is the log's 107 header as read before the
+// pass; a conflict is re-applied in place only while the file still carries it.
+func (s *JobSync) applyAppended(ctx context.Context, head logHead) error {
 	aerr := s.readAndApply(ctx, true)
 	if applyErrorHook != nil {
 		aerr = applyErrorHook(aerr)
 	}
 	var conflict *db.ConflictError
 	if errors.As(aerr, &conflict) {
-		again, err := s.handleCommitConflict(ctx, conflict)
+		again, err := s.handleCommitConflict(ctx, conflict, head)
 		if !again {
 			return err
 		}
@@ -661,7 +662,7 @@ func (s *JobSync) applyAppended(ctx context.Context) error {
 			aerr = applyErrorHook(aerr)
 		}
 		if errors.As(aerr, &conflict) {
-			_, err := s.handleCommitConflict(ctx, conflict)
+			_, err := s.handleCommitConflict(ctx, conflict, head)
 			return err
 		}
 	}
@@ -728,6 +729,11 @@ var applyErrorHook func(error) error
 // must still be written -- the offset advances past them either way.
 var commitErrorHook func(err error, samples int) error
 
+// tableCommitHook, when non-nil, replaces the error one table's commit returned inside commitAll,
+// before commitAll picks the error it reports. Test-only: it is the only way to have two tables
+// fail the same commit in different ways.
+var tableCommitHook func(table *db.DB, err error) error
+
 // The commit-conflict retry policy (see handleCommitConflict). The first conflict at an offset is
 // re-applied at once; each further one waits conflictBackoff, from conflictBackoffMin doubling to
 // conflictBackoffMax. A streak escalates to a full reconcile only once it has lasted
@@ -779,11 +785,12 @@ func (s *JobSync) clearConflicts() {
 // fresh snapshot; every op is an idempotent upsert/delete, so the already-landed writes repeat.
 //
 // The first conflict at an offset reports retryNow: the caller re-applies at once, in the same
-// poll, when the path still names the file just read (otherwise the next poll's rotation checks
-// run first). Each further conflict at the same offset parks the read position there for
-// conflictBackoff, and the streak escalates to a full reconcileReload once it has lasted
-// conflictEscalateAfter and counted conflictEscalateRuns conflicts. A clean pass ends the streak.
-func (s *JobSync) handleCommitConflict(ctx context.Context, conflict *db.ConflictError) (retryNow bool, err error) {
+// poll, when the path still names the file just read and that file still carries head, the 107
+// header read before the pass (otherwise the next poll's rotation checks run first). Each further
+// conflict at the same offset parks the read position there for conflictBackoff, and the streak
+// escalates to a full reconcileReload once it has lasted conflictEscalateAfter and counted
+// conflictEscalateRuns conflicts. A clean pass ends the streak.
+func (s *JobSync) handleCommitConflict(ctx context.Context, conflict *db.ConflictError, head logHead) (retryNow bool, err error) {
 	s.mConflicts.Add(1)
 	now := nowFn()
 	rewind := s.persistedOffset
@@ -812,6 +819,12 @@ func (s *JobSync) handleCommitConflict(ctx context.Context, conflict *db.Conflic
 		s.conflictRetryAt = time.Time{}
 		cur, serr := statIdentity(s.parser.GetFilename())
 		retryNow = s.haveID && serr == nil && sameFileIdentity(cur, s.curID)
+		if retryNow {
+			// A compaction can rewrite the file in place and keep its inode; the header, which
+			// the schedd bumps on every compaction, tells the two apart.
+			seq, ts, ok := readLogSequence(s.parser.GetFilename(), s.seqBuf)
+			retryNow = logHead{seq: seq, ts: ts, ok: ok} == head
+		}
 		when := "next poll"
 		if retryNow {
 			when = "now"
@@ -844,7 +857,8 @@ func (s *JobSync) reconcileCompacted(ctx context.Context, reason string) error {
 		return err
 	}
 	if cur, err := statIdentity(s.parser.GetFilename()); err == nil && cur.Size > s.parser.GetNextOffset() {
-		return s.applyAppended(ctx)
+		// The reload recorded the header it read before replaying, as curSeq.
+		return s.applyAppended(ctx, logHead{seq: s.curSeq, ts: s.curTS, ok: s.haveSeq})
 	}
 	return nil
 }
@@ -2268,7 +2282,10 @@ func (s *JobSync) ensureTx(table *db.DB) *db.Txn {
 }
 
 // commitAll commits every open per-table transaction (the tables are independent, so order does
-// not matter) and clears the set. It returns the first commit error, if any. It records the commit
+// not matter) and clears the set. It returns one commit error, if any, by kind rather than by
+// the map's order: a ConflictError first, since the pass must rewind and re-read whatever the
+// other tables reported; then any other error; and a db.UnappliedError only when that is all
+// there is, since the caller takes it as progress and ends a conflict streak. It records the commit
 // wall time (mCommitNanos) and WARNs on a commit slower than slowCommitThreshold, so a DB-side
 // stall behind a commit is visible in the log at the moment it happens.
 func (s *JobSync) commitAll() error {
@@ -2286,11 +2303,36 @@ func (s *JobSync) commitAll() error {
 		}
 	}
 	start := nowFn()
-	var firstErr error
-	for _, tx := range s.txs {
-		if err := tx.Commit(); err != nil && firstErr == nil {
-			firstErr = err
+	var conflictErr, otherErr, unappliedErr error
+	for table, tx := range s.txs {
+		err := tx.Commit()
+		if tableCommitHook != nil {
+			err = tableCommitHook(table, err)
 		}
+		var conflict *db.ConflictError
+		var unapplied *db.UnappliedError
+		switch {
+		case err == nil:
+		case errors.As(err, &conflict):
+			if conflictErr == nil {
+				conflictErr = err
+			}
+		case errors.As(err, &unapplied):
+			if unappliedErr == nil {
+				unappliedErr = err
+			}
+		default:
+			if otherErr == nil {
+				otherErr = err
+			}
+		}
+	}
+	firstErr := conflictErr
+	if firstErr == nil {
+		firstErr = otherErr
+	}
+	if firstErr == nil {
+		firstErr = unappliedErr
 	}
 	// The samples follow the WRITES, not the error. db.UnappliedError means the transaction
 	// committed and a few keys could not be composed -- "a caller should record these and make

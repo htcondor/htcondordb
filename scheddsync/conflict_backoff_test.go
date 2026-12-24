@@ -2,7 +2,11 @@ package scheddsync
 
 import (
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,11 +32,12 @@ func TestConflictBackoff(t *testing.T) {
 // makes loses to an interloper that writes back the job as it was before the update -- what a
 // second writer holding an older copy of the record does -- and reports the conflict.
 type conflictFixture struct {
-	s      *JobSync
-	target *db.DB
-	clock  *time.Time
-	active *bool
-	start  time.Time
+	s       *JobSync
+	target  *db.DB
+	logPath string
+	clock   *time.Time
+	active  *bool
+	start   time.Time
 	// reconciles is how many reconciles the setup ran (the first poll, with no saved position,
 	// loads the log by one).
 	reconciles int64
@@ -84,7 +89,7 @@ func newConflictFixture(t *testing.T) *conflictFixture {
 		return &db.ConflictError{Keys: []string{"1.0"}}
 	}
 	appendFile(t, logPath, "105\n103 1.0 JobStatus 2\n106\n")
-	return &conflictFixture{s: s, target: target, clock: &clock, active: &active, start: clock,
+	return &conflictFixture{s: s, target: target, logPath: logPath, clock: &clock, active: &active, start: clock,
 		reconciles: s.mReconciles.Load()}
 }
 
@@ -244,7 +249,7 @@ func TestJobSyncCommitConflictSparseDoesNotEscalate(t *testing.T) {
 	ctx := context.Background()
 	conflict := &db.ConflictError{Keys: []string{"1.0"}}
 	for i := 1; i < conflictEscalateRuns; i++ {
-		if _, err := s.handleCommitConflict(ctx, conflict); err != nil {
+		if _, err := s.handleCommitConflict(ctx, conflict, logHead{}); err != nil {
 			t.Fatalf("conflict %d: %v", i, err)
 		}
 		*f.clock = f.clock.Add(conflictEscalateAfter)
@@ -252,10 +257,335 @@ func TestJobSyncCommitConflictSparseDoesNotEscalate(t *testing.T) {
 	if got := f.escalations(); got != 0 {
 		t.Fatalf("%d conflicts over %v escalated", conflictEscalateRuns-1, f.clock.Sub(f.start))
 	}
-	if _, err := s.handleCommitConflict(ctx, conflict); err != nil {
+	if _, err := s.handleCommitConflict(ctx, conflict, logHead{}); err != nil {
 		t.Fatalf("conflict %d: %v", conflictEscalateRuns, err)
 	}
 	if got := f.escalations(); got != 1 {
 		t.Fatalf("%d reconciles after %d conflicts over %v, want 1", got, conflictEscalateRuns, f.clock.Sub(f.start))
+	}
+}
+
+// compactionFixture is a JobSync over a log holding jobs 1.0 (JobStatus 1) and 2.0, synced and
+// checkpointed, with an update of 1.0 to JobStatus 2 and the removal of 2.0 appended and not yet
+// read. compacted is the log the schedd writes when it compacts that one: 1.0 running, 2.0 gone,
+// and a job 3.0 submitted since. Each test sets commitErrorHook itself.
+type compactionFixture struct {
+	s         *JobSync
+	target    *db.DB
+	logPath   string
+	store     *FileStore
+	clock     *time.Time
+	compacted string
+	// reconciles is how many reconciles the setup ran.
+	reconciles int64
+}
+
+const (
+	compactionJobs = "105\n101 1.0 Job Machine\n103 1.0 ProcId 0\n103 1.0 Owner \"alice\"\n103 1.0 JobStatus 1\n" +
+		"101 2.0 Job Machine\n103 2.0 ProcId 0\n103 2.0 Owner \"bob\"\n106\n"
+	compactionAppend    = "105\n103 1.0 JobStatus 2\n102 2.0\n106\n"
+	compactionCompacted = "105\n101 1.0 Job Machine\n103 1.0 ProcId 0\n103 1.0 Owner \"alice\"\n103 1.0 JobStatus 2\n" +
+		"101 3.0 Job Machine\n103 3.0 ProcId 0\n103 3.0 Owner \"carol\"\n106\n"
+)
+
+// newCompactionFixture builds the fixture. With header, an op-107 line leads the log, and the
+// compacted log carries the next sequence number.
+func newCompactionFixture(t *testing.T, header bool) *compactionFixture {
+	t.Helper()
+	clock := time.Unix(base, 0)
+	realNow := nowFn
+	t.Cleanup(func() { nowFn = realNow })
+	nowFn = func() time.Time { return clock }
+	prev := commitErrorHook
+	t.Cleanup(func() { commitErrorHook = prev })
+
+	initial, compacted := compactionJobs, compactionCompacted
+	if header {
+		initial = "107 1 CreationTimestamp 1000\n" + initial
+		compacted = "107 2 CreationTimestamp 1000\n" + compacted
+	}
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "job_queue.log")
+	writeFile(t, logPath, initial)
+	target, err := db.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = target.Close() })
+	store := &FileStore{Path: filepath.Join(dir, "jobs.pos")}
+	s := NewJobSync(target, JobSyncConfig{Filename: logPath, Store: store})
+	if err := s.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if s.persistedOffset == 0 {
+		t.Fatal("no durable position after the first poll")
+	}
+	appendFile(t, logPath, compactionAppend)
+	return &compactionFixture{s: s, target: target, logPath: logPath, store: store, clock: &clock,
+		compacted: compacted, reconciles: s.mReconciles.Load()}
+}
+
+func (f *compactionFixture) escalations() int64 { return f.s.mReconciles.Load() - f.reconciles }
+
+// jobStatus is job key's JobStatus in the mirror.
+func (f *compactionFixture) jobStatus(t *testing.T, key string) int64 {
+	t.Helper()
+	ad, ok := f.target.LookupClassAd(key)
+	if !ok {
+		t.Fatalf("job %s missing", key)
+	}
+	v, _ := ad.EvaluateAttrInt("JobStatus")
+	return v
+}
+
+// checkCompacted fails unless the mirror holds the compacted log's jobs.
+func (f *compactionFixture) checkCompacted(t *testing.T) {
+	t.Helper()
+	if _, ok := f.target.LookupClassAd("2.0"); ok {
+		t.Error("job 2.0, removed before the compaction, is still in the mirror")
+	}
+	if _, ok := f.target.LookupClassAd("3.0"); !ok {
+		t.Error("job 3.0, only in the compacted log, is missing from the mirror")
+	}
+	if got := f.jobStatus(t, "1.0"); got != 2 {
+		t.Errorf("1.0 JobStatus = %d, want 2", got)
+	}
+}
+
+// The log is replaced (a new inode, no 107 header) between the read and the first conflict. The
+// immediate re-apply must not read the new file at the old offset; the next poll sees the
+// rotation and rebuilds.
+func TestJobSyncCommitConflictRotationSkipsImmediateRetry(t *testing.T) {
+	f := newCompactionFixture(t, false)
+	s := f.s
+	ctx := context.Background()
+	durable := s.persistedOffset
+	fired := false
+	commitErrorHook = func(err error, _ int) error {
+		if fired {
+			return err
+		}
+		fired = true
+		renameOver(t, f.logPath, f.compacted)
+		return &db.ConflictError{Keys: []string{"1.0"}}
+	}
+	if err := s.Poll(ctx); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if got := s.mConflicts.Load(); got != 1 {
+		t.Fatalf("mConflicts = %d, want 1", got)
+	}
+	if got := s.parser.GetNextOffset(); got != durable {
+		t.Fatalf("read position %d after the conflict, want the durable offset %d", got, durable)
+	}
+	if err := s.Poll(ctx); err != nil {
+		t.Fatalf("poll after the rotation: %v", err)
+	}
+	if got := f.escalations(); got != 1 {
+		t.Fatalf("%d reconciles after the rotation, want 1", got)
+	}
+	f.checkCompacted(t)
+}
+
+// The schedd compacts the log in place -- the same inode, a bumped 107 sequence -- between the
+// read and the first conflict. The inode alone says the path names the file just read; the
+// header says otherwise, so the conflict is not re-applied at the old offset in the new file, and
+// the next poll rebuilds.
+func TestJobSyncCommitConflictInPlaceCompactionSkipsImmediateRetry(t *testing.T) {
+	f := newCompactionFixture(t, true)
+	s := f.s
+	ctx := context.Background()
+	durable := s.persistedOffset
+	// Long enough that the old offset falls inside it, so a re-apply there would read.
+	compacted := f.compacted + "105\n103 3.0 Note \"" + strings.Repeat("x", int(durable)) + "\"\n106\n"
+	before, err := statIdentity(f.logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fired := false
+	commitErrorHook = func(err error, _ int) error {
+		if fired {
+			return err
+		}
+		fired = true
+		if werr := os.WriteFile(f.logPath, []byte(compacted), 0o644); werr != nil {
+			t.Error(werr)
+		}
+		return &db.ConflictError{Keys: []string{"1.0"}}
+	}
+	if err := s.Poll(ctx); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if after, err := statIdentity(f.logPath); err != nil || !sameFileIdentity(before, after) {
+		t.Fatalf("the rewrite did not keep the inode (err %v); the test needs it to", err)
+	}
+	if got := s.mConflicts.Load(); got != 1 {
+		t.Fatalf("mConflicts = %d, want 1", got)
+	}
+	if got := s.parser.GetNextOffset(); got != durable {
+		t.Fatalf("read position %d after the conflict, want the durable offset %d: the retry read the compacted file at the old offset",
+			got, durable)
+	}
+	if err := s.Poll(ctx); err != nil {
+		t.Fatalf("poll after the compaction: %v", err)
+	}
+	if got := f.escalations(); got != 1 {
+		t.Fatalf("%d reconciles after the compaction, want 1", got)
+	}
+	f.checkCompacted(t)
+}
+
+// The log is replaced while a conflict waits out its backoff. The rotation checks come before the
+// backoff gate, so the next poll rebuilds without waiting, the rebuild ends the streak, and the
+// tailer reads on from the new log at once.
+func TestJobSyncCommitConflictRotationDuringBackoff(t *testing.T) {
+	f := newCompactionFixture(t, false)
+	s := f.s
+	ctx := context.Background()
+	active := true
+	commitErrorHook = func(err error, _ int) error {
+		if !active {
+			return err
+		}
+		return &db.ConflictError{Keys: []string{"1.0"}}
+	}
+	if err := s.Poll(ctx); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if s.conflictRetryAt.IsZero() || s.conflictRuns != 2 {
+		t.Fatalf("no backoff after two conflicts: runs=%d retryAt=%v", s.conflictRuns, s.conflictRetryAt)
+	}
+	active = false
+	renameOver(t, f.logPath, f.compacted)
+	*f.clock = f.clock.Add(conflictBackoffMin / 2) // the retry is not due yet
+	if err := s.Poll(ctx); err != nil {
+		t.Fatalf("poll during the backoff: %v", err)
+	}
+	if got := f.escalations(); got != 1 {
+		t.Fatalf("%d reconciles after a rotation during the backoff, want 1", got)
+	}
+	if s.conflictRuns != 0 || !s.conflictRetryAt.IsZero() {
+		t.Fatalf("streak still open after the reconcile: runs=%d retryAt=%v", s.conflictRuns, s.conflictRetryAt)
+	}
+	f.checkCompacted(t)
+	appendFile(t, f.logPath, "105\n103 3.0 JobStatus 2\n106\n")
+	if err := s.Poll(ctx); err != nil {
+		t.Fatalf("poll after the reconcile: %v", err)
+	}
+	if got := f.jobStatus(t, "3.0"); got != 2 {
+		t.Fatalf("3.0 JobStatus = %d, want 2: the tailer still waited on the old backoff", got)
+	}
+}
+
+// A shutdown during a backoff saves no position past the conflicted region, so a restart
+// re-applies it, and Run returns promptly when cancelled while backing off.
+func TestJobSyncCommitConflictShutdownDuringBackoff(t *testing.T) {
+	f := newCompactionFixture(t, false)
+	s := f.s
+	active := true
+	commitErrorHook = func(err error, _ int) error {
+		if !active {
+			return err
+		}
+		return &db.ConflictError{Keys: []string{"1.0"}}
+	}
+	durable := s.persistedOffset
+	s.interval, s.idleMax = 5*time.Millisecond, 5*time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }() // the clock is pinned, so the backoff never ends
+	for deadline := time.Now().Add(5 * time.Second); s.mConflicts.Load() < 2; {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("Run reached %d conflicts, want 2", s.mConflicts.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // a few polls inside the backoff
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after a cancel during the backoff")
+	}
+	if got := s.mConflicts.Load(); got != 2 {
+		t.Fatalf("mConflicts = %d, want 2: a poll during the backoff re-applied", got)
+	}
+	blob, ok, err := f.store.Load()
+	if err != nil || !ok {
+		t.Fatalf("load position: ok=%v err=%v", ok, err)
+	}
+	pos, err := decodeJobPosition(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pos.Offset != durable {
+		t.Fatalf("saved offset %d, want the durable offset from before the conflict, %d", pos.Offset, durable)
+	}
+	active = false
+	s2 := restartJobSync(f.target, f.logPath, f.store)
+	if err := s2.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.jobStatus(t, "1.0"); got != 2 {
+		t.Errorf("1.0 JobStatus = %d after the restart, want 2", got)
+	}
+	if _, ok := f.target.LookupClassAd("2.0"); ok {
+		t.Error("2.0 is still in the mirror: the restart lost the removal in the conflicted region")
+	}
+}
+
+// One commit spans two tables: one conflicts and the other reports writes it could not apply.
+// The conflict decides: the pass rewinds and is re-applied, whichever table commitAll reached
+// first. Reporting the unapplied write instead would take the pass as progress and drop the
+// conflicted table's writes. The tables are committed in map order, so the test runs several
+// rounds to see both orders.
+func TestJobSyncCommitConflictInOneTableWinsOverUnappliedInAnother(t *testing.T) {
+	f := newConflictFixture(t)
+	s := f.s
+	*f.active = false
+	ctx := context.Background()
+	if err := s.Poll(ctx); err != nil { // apply the fixture's update
+		t.Fatalf("poll: %v", err)
+	}
+	t.Cleanup(func() { tableCommitHook = nil })
+	for round := range 16 {
+		conflictFired, unappliedFired := false, false
+		tableCommitHook = func(table *db.DB, err error) error {
+			switch {
+			case table == s.clusters && !conflictFired:
+				conflictFired = true
+				return &db.ConflictError{Keys: []string{"2.-1"}}
+			case table == s.target && !unappliedFired:
+				unappliedFired = true
+				return &db.UnappliedError{Keys: []string{"1.0"}, Reasons: []string{"test"}, Errs: []error{nil}}
+			}
+			return err
+		}
+		conflicts, unapplied := s.mConflicts.Load(), s.mUnapplied.Load()
+		status := 10 + round
+		appendFile(t, f.logPath, "105\n103 1.0 JobStatus "+strconv.Itoa(status)+"\n"+
+			"101 2.-1 Job Machine\n103 2.-1 Round "+strconv.Itoa(round)+"\n106\n")
+		if err := s.Poll(ctx); err != nil {
+			t.Fatalf("round %d: poll: %v", round, err)
+		}
+		if !conflictFired || !unappliedFired {
+			t.Fatalf("round %d: the pass did not commit to both tables", round)
+		}
+		if got := s.mConflicts.Load() - conflicts; got != 1 {
+			t.Fatalf("round %d: %d conflicts counted, want 1", round, got)
+		}
+		if got := s.mUnapplied.Load() - unapplied; got != 0 {
+			t.Fatalf("round %d: %d unapplied writes counted, want 0: the unapplied write hid the conflict", round, got)
+		}
+		if s.conflictRuns != 0 {
+			t.Fatalf("round %d: streak open after the clean re-apply: runs=%d", round, s.conflictRuns)
+		}
+		if got := f.jobStatus(t); got != int64(status) {
+			t.Fatalf("round %d: JobStatus = %d, want %d", round, got, status)
+		}
 	}
 }
