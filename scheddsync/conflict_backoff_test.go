@@ -208,7 +208,11 @@ func TestJobSyncCommitConflictEscalatesToReconcile(t *testing.T) {
 	if err := s.Poll(context.Background()); err != nil {
 		t.Fatalf("poll: %v", err)
 	}
-	for f.escalations() == 0 {
+	for i := 0; f.escalations() == 0; i++ {
+		// The policy escalates within about 15 conflicts; a streak this long never will.
+		if i >= 1000 {
+			t.Fatalf("no reconcile after %d conflicts (runs=%d)", i, s.conflictRuns)
+		}
 		runs, lasted := s.conflictRuns, f.s.conflictRetryAt.Sub(f.start)
 		if lasted >= conflictEscalateAfter && runs+1 >= conflictEscalateRuns {
 			f.retry(t) // this one escalates
