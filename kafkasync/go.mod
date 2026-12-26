@@ -9,17 +9,17 @@ go 1.26.0
 toolchain go1.27.0
 
 require (
-	github.com/PelicanPlatform/classad v0.55.0
-	github.com/PelicanPlatform/classad/db v0.55.0
-	github.com/PelicanPlatform/classad/dbrpc v0.55.0
-	github.com/htcondor/cedar v0.7.29
-	github.com/htcondor/golang-htcondor v0.40.0
-	github.com/twmb/franz-go v1.22.4
+	github.com/PelicanPlatform/classad v0.57.1
+	github.com/PelicanPlatform/classad/db v0.57.1
+	github.com/PelicanPlatform/classad/dbrpc v0.57.1
+	github.com/htcondor/cedar v0.7.31
+	github.com/htcondor/golang-htcondor v0.41.0
+	github.com/twmb/franz-go v1.22.5
 	github.com/twmb/franz-go/pkg/kadm v1.20.1
 )
 
 require (
-	github.com/PelicanPlatform/classad/collections v0.55.0 // indirect
+	github.com/PelicanPlatform/classad/collections v0.57.1 // indirect
 	github.com/RoaringBitmap/roaring/v2 v2.29.0 // indirect
 	github.com/bbockelm/gosssd v0.0.4 // indirect
 	github.com/bits-and-blooms/bitset v1.24.4 // indirect
@@ -39,9 +39,9 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.34 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/tidwall/btree v1.8.1 // indirect
-	github.com/twmb/franz-go/pkg/kmsg v1.15.2 // indirect
-	golang.org/x/crypto v0.61.0 // indirect
-	golang.org/x/net v0.64.0 // indirect
+	github.com/twmb/franz-go/pkg/kmsg v1.15.3 // indirect
+	golang.org/x/crypto v0.62.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 )

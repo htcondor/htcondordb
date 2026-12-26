@@ -7,8 +7,8 @@ require (
 	github.com/PelicanPlatform/classad/dbrpc v0.58.0
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/grafana/grafana-plugin-sdk-go v0.303.3
-	github.com/htcondor/cedar v0.7.29
-	github.com/htcondor/golang-htcondor v0.40.0
+	github.com/htcondor/cedar v0.7.31
+	github.com/htcondor/golang-htcondor v0.41.0
 	github.com/htcondor/htcondordb v0.0.0
 )
 
@@ -97,9 +97,9 @@ require (
 	go.opentelemetry.io/otel/sdk v1.48.0 // indirect
 	go.opentelemetry.io/otel/trace v1.48.0 // indirect
 	go.opentelemetry.io/proto/otlp v1.12.0 // indirect
-	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4 // indirect
-	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
