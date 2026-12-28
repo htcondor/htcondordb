@@ -287,7 +287,8 @@ func TestACLFollowerHelloRefusedAsUnknownCommand(t *testing.T) {
 // returns it once it leads, with the runtime that drives its table-ACL round.
 func singleRaftNode(t *testing.T, n *aclNode) (*consistent.Coordinator, *haRuntime) {
 	t.Helper()
-	h := &haRuntime{aclStore: n.store, members: haMembersOf(t, aclDmn)}
+	h := &haRuntime{aclStore: n.store}
+	h.members.Store(haMembersOf(t, aclDmn))
 	c := startRaftNode(t, n, h, t.TempDir(), nil)
 	if _, err := c.WaitForLeader(10 * time.Second); err != nil {
 		t.Fatal(err)
@@ -365,12 +366,12 @@ func TestACLRaftFinalization(t *testing.T) {
 		}
 		return v, err
 	}
-	leader.h.members = haMembersOf(t)
+	leader.h.members.Store(haMembersOf(t))
 	leader.h.raftACLRound(leader.coord, ask)
 	if len(asked) != 0 || leader.svc.ACLs().Finalized() {
 		t.Fatal("finalized, or asked voters, without HTCONDORDB_HA_MEMBERS")
 	}
-	leader.h.members = haMembersOf(t, aclDmn)
+	leader.h.members.Store(haMembersOf(t, aclDmn))
 	leader.h.raftACLRound(leader.coord, ask)
 	if len(asked) == 0 || asked[0] != "n2" {
 		t.Fatalf("asked %v, want the voter's registered address", asked)
@@ -413,7 +414,8 @@ func TestACLRecoveryByRole(t *testing.T) {
 // follower is a configured member that states table-ACL support, and refuses otherwise.
 func TestACLReplicationHello(t *testing.T) {
 	n := newACLNode(t, t.TempDir(), true)
-	h := &haRuntime{aclStore: n.store, members: haMembersOf(t, aclDmn)}
+	h := &haRuntime{aclStore: n.store}
+	h.members.Store(haMembersOf(t, aclDmn))
 	hello := classad.New()
 	hello.InsertAttr(attrHelloVersion, server.ACLProtocolVersion)
 	if _, ok := h.replicateHello(hello, server.LevelDaemon, server.NewPeer("", "startd@exec42.example", "203.0.113.50:40000", true)); ok {

@@ -425,7 +425,7 @@ The daemon log gets the same facts at Info.
 |---------|-----|-------|---------|
 | `DBSession` | 74000 | READ | The multiplexed DB RPC session. |
 | `DBReplicate` | 74001 | DAEMON (`HTCONDORDB_HA_MEMBERS`) | a leader-follower follower's replication session: a hello, then dbrpc ([table privileges](#mixed-versions-in-ha)). |
-| `DBRaft` | 74002 | DAEMON | Raft transport tunneled over CEDAR. |
+| `DBRaft` | 74002 | DAEMON (`HTCONDORDB_HA_MEMBERS`) | Raft transport tunneled over CEDAR. |
 | `DBControl` | 74003 | WRITE | Consistent-mode control (leader discovery, peer registration, write-batch apply). |
 | `DBSyncControl` | 74004 | DAEMON | Sync control: `resync` a schedd-sync tailer or exporter; `truncate`/`rotate`/`retention.set` an owned table through its owner; `owner` (who owns a table); `retire` a federation hub's source. |
 | `DBSyncStatus` | 74005 | READ | Sync health ad. |

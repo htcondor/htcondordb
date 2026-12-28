@@ -47,7 +47,7 @@ func applyClientRows(t *testing.T, coord *consistent.Coordinator, meta *classad.
 func TestACLRaftStateRequestFinalizesNothing(t *testing.T) {
 	n := newACLNode(t, t.TempDir(), false)
 	coord, h := singleRaftNode(t, n)
-	h.members = haMembersOf(t) // unset: any DAEMON is taken as a member
+	h.members.Store(haMembersOf(t)) // unset: any DAEMON is taken as a member
 	forged := "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0"
 	applyClientRows(t, coord, clientMetaClaimingFinalization(forged), nil)
 	n.store.reload()
@@ -228,7 +228,8 @@ func TestACLRaftLoadingFailsClosed(t *testing.T) {
 func TestACLRaftRestartNoWideWindow(t *testing.T) {
 	n := newACLNode(t, t.TempDir(), false)
 	dataDir := t.TempDir()
-	h := &haRuntime{aclStore: n.store, members: haMembersOf(t, aclDmn)}
+	h := &haRuntime{aclStore: n.store}
+	h.members.Store(haMembersOf(t, aclDmn))
 	coord := startRaftNode(t, n, h, dataDir, nil)
 	if _, err := coord.WaitForLeader(10 * time.Second); err != nil {
 		t.Fatal(err)
@@ -294,7 +295,8 @@ func TestACLRaftRestartNoWideWindow(t *testing.T) {
 func TestACLRaftRestoreFileRowsNotAdopted(t *testing.T) {
 	n := newACLNode(t, t.TempDir(), false)
 	dataDir := t.TempDir()
-	h := &haRuntime{aclStore: n.store, members: haMembersOf(t, aclDmn)}
+	h := &haRuntime{aclStore: n.store}
+	h.members.Store(haMembersOf(t, aclDmn))
 	coord := startRaftNode(t, n, h, dataDir, nil)
 	if _, err := coord.WaitForLeader(10 * time.Second); err != nil {
 		t.Fatal(err)

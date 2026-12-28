@@ -853,7 +853,7 @@ and the record's `ChangedBy`/`ChangedAt`/`Revision` remain.
   must key on the acting identity, or on nothing finer than what every user may see. Per-viewer
   answers through a shared service identity need impersonation (§7).
 - **Mixed-version HA.** `HTCONDORDB_HA_MEMBERS` names the identities of the cluster's HTCondorDB
-  daemons; `DBReplicate` hellos, `DBControl` registration and the leader's `aclstate` request are
+  daemons; `DBReplicate` hellos, `DBRaft` connections, `DBControl` registration and the leader's `aclstate` request are
   served only to them (a DAEMON session alone is not enough: every HTCondor daemon in a pool may
   hold DAEMON). Unset, those admit any DAEMON peer as before, and a consistent cluster does not
   finalize. A registration never moves an existing voter to another address.

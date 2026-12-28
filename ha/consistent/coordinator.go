@@ -53,6 +53,11 @@ type CoordinatorConfig struct {
 	// must not change through this path either. Must be safe for concurrent use.
 	TableWritable func(table string) bool
 
+	// ConfirmPeer, if set, is asked before the leader adds a new voter whether the peer at addr
+	// takes this node as a member. A voter that refuses its leader still counts towards the
+	// quorum, so adding one can stop every write, and it cannot be removed without a quorum either.
+	ConfirmPeer func(id, addr string) error
+
 	// ACLState, if set, answers the leader's table-ACL state request (OpACLState) with this
 	// member's table-ACL version.
 	ACLState func() (version int)
@@ -436,6 +441,24 @@ func (c *Coordinator) RegisterPeer(id, addr string) error {
 	c.mu.Unlock()
 	c.log.Info("consistent: added raft voter", "id", id, "addr", addr, "members", n, "cluster_size", c.cfg.ClusterSize)
 	return nil
+}
+
+// confirmPeer asks ConfirmPeer about a registration that would add a voter. One that RegisterPeer
+// answers without adding -- not the leader, a known id, a full cluster -- is left to it.
+func (c *Coordinator) confirmPeer(id, addr string) error {
+	if c.cfg.ConfirmPeer == nil || id == "" || addr == "" || !c.IsLeader() {
+		return nil
+	}
+	if _, known := c.serverAddr(id); known {
+		return nil
+	}
+	c.mu.Lock()
+	full := c.cfg.ClusterSize > 0 && len(c.members) >= c.cfg.ClusterSize
+	c.mu.Unlock()
+	if full {
+		return nil
+	}
+	return c.cfg.ConfirmPeer(id, addr)
 }
 
 // Members returns the currently registered member ids (for status/queries).

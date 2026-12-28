@@ -91,6 +91,7 @@ HTCONDORDB_HA_MODE       = consistent
 HTCONDORDB_RAFT_BOOTSTRAP = true
 HTCONDORDB_RAFT_SIZE      = 3
 HTCONDORDB_NODE_ID        = db1
+HTCONDORDB_HA_MEMBERS     = condor@users.htcondor.org
 
 ALLOW_DAEMON = $(ALLOW_DAEMON), condor@users.htcondor.org/db2.example.org, condor@users.htcondor.org/db3.example.org
 ```
@@ -101,6 +102,7 @@ On `db2` and `db3` (same but for the id, and no bootstrap):
 HTCONDORDB_HA_MODE = consistent
 HTCONDORDB_RAFT_SEED = <db1.example.org:9618?sock=htcondordb>
 HTCONDORDB_NODE_ID   = db2
+HTCONDORDB_HA_MEMBERS = condor@users.htcondor.org
 
 ALLOW_DAEMON = $(ALLOW_DAEMON), condor@users.htcondor.org/db1.example.org, condor@users.htcondor.org/db3.example.org
 ```
@@ -108,6 +110,16 @@ ALLOW_DAEMON = $(ALLOW_DAEMON), condor@users.htcondor.org/db1.example.org, condo
 The bootstrap node admits the first `HTCONDORDB_RAFT_SIZE - 1` peers that
 register and refuses the rest, so the quorum size is configured once, on one
 node.
+
+`HTCONDORDB_HA_MEMBERS` names the identities the cluster's HTCondorDB daemons
+authenticate as, in the form of an `ALLOW_*` user entry (append `/host` to hold
+one to a host). Only they may join or speak raft; unset, any DAEMON peer may.
+Set the same list on every node, naming every member, itself included. The
+leader refuses a joiner whose own list leaves the leader out, or that it cannot
+reach, and the joiner logs why and tries again.
+
+A `condor_reconfig` applies a changed list to new connections; one already open
+stays open.
 
 To fix membership at bootstrap instead, name every member on the bootstrap node
 and leave `HTCONDORDB_RAFT_SEED` unset everywhere:
@@ -141,6 +153,10 @@ error.
 
 ### Upgrading
 
+Where `HTCONDORDB_HA_MEMBERS` is already set, check before upgrading that it
+names every existing member on every node: raft connections are now held to it,
+and a member left out can no longer replicate.
+
 A node reads snapshots and raft log entries only in the formats of its own
 release or an older one. During a rolling upgrade, set this on each node as you
 upgrade it:
@@ -171,6 +187,7 @@ one at a time. Set them again before rolling back. While either is set, a
 | `HTCONDORDB_RAFT_SIZE` | `0` | Consistent only, on the bootstrap node: the number of members to admit. |
 | `HTCONDORDB_RAFT_SEED` | — | Consistent only, on a joiner: any existing member's address to register through. |
 | `HTCONDORDB_RAFT_PEERS` | — | Consistent only: an explicit `id@address` member list, instead of seed-based joining. |
+| `HTCONDORDB_HA_MEMBERS` | — | The identities of the cluster's HTCondorDB daemons; see [A three-node cluster](#a-three-node-cluster). |
 | `HTCONDORDB_RAFT_WIRE_WRITES` | `true` | Consistent only: put wire records in the raft log. Set `false` during a rolling upgrade; see [Upgrading](#upgrading). |
 | `HTCONDORDB_NODE_ID` | the advertised address | This node's stable identity in the cluster. |
 

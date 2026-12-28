@@ -1018,7 +1018,8 @@ func newRaftCluster(t *testing.T, ids ...string) ([]raftNode, map[string]*consis
 	for i, id := range ids {
 		an := newACLNode(t, t.TempDir(), false)
 		an.store.role = func() aclRole { return roleMember }
-		h := &haRuntime{aclStore: an.store, members: haMembersOf(t, aclDmn)}
+		h := &haRuntime{aclStore: an.store}
+		h.members.Store(haMembersOf(t, aclDmn))
 		cc := consistent.CoordinatorConfig{
 			NodeID: id, Advertise: id, Catalog: an.svc.Catalog(), Dial: dial, DataDir: t.TempDir(),
 			Bootstrap: i == 0, Timeout: 10 * time.Second, Logger: quietLog(),

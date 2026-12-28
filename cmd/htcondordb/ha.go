@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -57,7 +60,10 @@ type haRuntime struct {
 	aclStore *aclStore
 	// members is HTCONDORDB_HA_MEMBERS: the identities of this cluster's HTCondorDB daemons. Empty,
 	// the HA control operations admit any DAEMON peer, and table ACLs are not finalized in HA.
-	members *server.Identities
+	// A reconfigure replaces it (reloadMembers).
+	members atomic.Pointer[server.Identities]
+	// raftRefusals limits how often refused raft connections are logged.
+	raftRefusals refusalLog
 	// askVoter asks a raft voter, at its registered address, its table-ACL state; set by
 	// raftACLLoop.
 	askVoter *voterAsker
@@ -73,10 +79,61 @@ func (h *haRuntime) isMember(level server.Level, peer server.Peer) bool {
 	if level != server.LevelDaemon {
 		return false
 	}
-	if h.members.Empty() {
-		return true
+	members := h.members.Load()
+	return members.Empty() || members.Admits(peer)
+}
+
+// reloadMembers reads HTCONDORDB_HA_MEMBERS from cfg; on an error the list in force stays. It
+// decides connections opened from then on, not those already open.
+func (h *haRuntime) reloadMembers(cfg *config.Config) error {
+	members, err := server.ParseIdentities(splitEntries(getStr(cfg, knobHAMembers)))
+	if err != nil {
+		return fmt.Errorf("%s: %w", knobHAMembers, err)
 	}
-	return h.members.Admits(peer)
+	h.members.Store(members)
+	return nil
+}
+
+// warnOpenMembership warns, on a consistent node, that HTCONDORDB_HA_MEMBERS is unset.
+func (h *haRuntime) warnOpenMembership(log *logging.Logger) {
+	if h.mode == modeConsistent && h.members.Load().Empty() {
+		log.Warn(logging.DestinationGeneral, "consistent HA: "+knobHAMembers+" is not set, so any peer with "+
+			"DAEMON authorization may join the raft cluster and speak its protocol, which no table privilege or "+
+			"row policy applies to; set it to the identities of this cluster's HTCondorDB daemons")
+	}
+}
+
+// refusalLog lets each peer's refusal be logged once a minute. Raft redials several times a second
+// for as long as its peer refuses it.
+type refusalLog struct {
+	mu     sync.Mutex
+	since  time.Time
+	logged map[string]bool
+}
+
+// maxRefusalsLogged bounds the peers logged, and remembered, in one minute.
+const maxRefusalsLogged = 32
+
+// due reports whether peer's refusal at now should be logged.
+func (r *refusalLog) due(peer string, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.logged == nil || now.Sub(r.since) >= time.Minute {
+		r.since, r.logged = now, map[string]bool{}
+	}
+	if r.logged[peer] || len(r.logged) >= maxRefusalsLogged {
+		return false
+	}
+	r.logged[peer] = true
+	return true
+}
+
+// admitRaftPeer decides whether a connection may speak raft to this node: a member's may.
+func (h *haRuntime) admitRaftPeer(level server.Level, peer server.Peer) error {
+	if h.isMember(level, peer) {
+		return nil
+	}
+	return fmt.Errorf("%q is not one of this cluster's HTCondorDB daemons (%s)", peer.Session.User, knobHAMembers)
 }
 
 // writesLocally reports whether this node writes its own store: standalone, or a leader-follower
@@ -125,11 +182,9 @@ func detectHA(cfg *config.Config) (*haRuntime, error) {
 		mode = modeStandalone
 	}
 	h := &haRuntime{mode: mode, askVoter: &voterAsker{}}
-	members, err := server.ParseIdentities(splitEntries(getStr(cfg, knobHAMembers)))
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", knobHAMembers, err)
+	if err := h.reloadMembers(cfg); err != nil {
+		return nil, err
 	}
-	h.members = members
 	switch mode {
 	case modeStandalone:
 		return h, nil
@@ -440,6 +495,18 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 		Logger:      d.Slog(),
 	}
 	h.coordinatorHooks(svc, &coordCfg)
+	coordCfg.ConfirmPeer = func(id, addr string) error {
+		actx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		resp, err := exchangeAd(actx, cfg, addr, command.DBControl, consistent.BuildACLStateRequest())
+		if err != nil {
+			return fmt.Errorf("asking %s at %s whether it takes this node as a member: %w", id, addr, err)
+		}
+		if err := consistent.TakenAsMember(resp); err != nil {
+			return fmt.Errorf("%s does not take this node as a member; its %s must name this node: %w", id, knobHAMembers, err)
+		}
+		return nil
+	}
 	coord, err := consistent.NewCoordinator(coordCfg)
 	if err != nil {
 		return err
@@ -457,9 +524,24 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 	// which says a build older still may be reading.
 	consistent.InstallProposeHook(svc.RPC(), coord, !wireWrites || svc.SnapshotWriteVersion() == db.SnapshotFormatV1)
 
+	h.warnOpenMembership(d.Logger())
+
 	// DBRaft carries the raft transport: hand each accepted CEDAR stream to raft
 	// and block until raft is done with it (so the server keeps the socket open).
+	//
+	// Only from a member. Raft believes what its peers say -- who leads, what is committed -- and
+	// what it commits is applied below every table privilege, so DAEMON alone, which every HTCondor
+	// daemon in a pool may hold, is not enough.
 	srv.Handle(command.DBRaft, func(hctx context.Context, c *cedarserver.Conn) error {
+		peer := server.PeerOf(c)
+		if err := h.admitRaftPeer(svc.LevelOf(c), peer); err != nil {
+			host, _, _ := net.SplitHostPort(c.RemoteAddr)
+			if h.raftRefusals.due(peer.Session.User+" "+host, time.Now()) {
+				d.Logger().Warn(logging.DestinationGeneral, "refused a raft connection (logged once a minute for each peer)",
+					"peer", c.RemoteAddr, "err", err.Error())
+			}
+			return err
+		}
 		done, err := coord.Layer().DeliverWait(c.Stream)
 		if err != nil {
 			return err

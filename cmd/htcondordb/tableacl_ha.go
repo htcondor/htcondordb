@@ -313,7 +313,7 @@ func (h *haRuntime) raftACLRound(coord *consistent.Coordinator, ask func(addr st
 	if store == nil || !coord.IsLeader() {
 		return
 	}
-	if h.members.Empty() {
+	if h.members.Load().Empty() {
 		store.log.Error("table ACLs: a consistent cluster finalizes them only once " + knobHAMembers +
 			" names its HTCondorDB daemons; statements are refused until then")
 		return

@@ -211,13 +211,13 @@ func TestScheduleTableIsOwnedByTheDaemon(t *testing.T) {
 // leader-follower. Never in consistent mode, where they would not reach the other nodes.
 func TestSchedulesRunWhereWritesAreAccepted(t *testing.T) {
 	cases := []struct {
-		h    haRuntime
+		h    *haRuntime
 		want bool
 	}{
-		{haRuntime{mode: modeStandalone}, true},
-		{haRuntime{mode: modeLeaderFollower, role: "leader"}, true},
-		{haRuntime{mode: modeLeaderFollower, role: "follower", forceReadOnly: true}, false},
-		{haRuntime{mode: modeConsistent}, false},
+		{&haRuntime{mode: modeStandalone}, true},
+		{&haRuntime{mode: modeLeaderFollower, role: "leader"}, true},
+		{&haRuntime{mode: modeLeaderFollower, role: "follower", forceReadOnly: true}, false},
+		{&haRuntime{mode: modeConsistent}, false},
 	}
 	for _, c := range cases {
 		if got := c.h.runsSchedules(); got != c.want {

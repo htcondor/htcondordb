@@ -119,7 +119,7 @@ there.
 | `HTCONDORDB_HA_MODE` | `standalone` | `standalone` / `leader-follower` / `consistent`. See [HA](ha.md). |
 | `HTCONDORDB_ROLE` | `leader` | Leader-follower role. |
 | `HTCONDORDB_LEADER` | — | Leader address (follower). |
-| `HTCONDORDB_HA_MEMBERS` | — | Identities of this cluster's HTCondorDB daemons (`ALLOW_*` user entries). Only they open a follower's identified replication session (`DBReplicate`), register as raft voters, and answer the raft leader's table-ACL state requests. Unset, any DAEMON peer may, as before, and a consistent cluster does not finalize table ACLs. |
+| `HTCONDORDB_HA_MEMBERS` | — | Identities of this cluster's HTCondorDB daemons (`ALLOW_*` user entries). Only they open a follower's identified replication session (`DBReplicate`), register as raft voters, open raft connections (`DBRaft`), and answer the raft leader's table-ACL state requests. Unset, any DAEMON peer may, as before, and a consistent cluster does not finalize table ACLs and warns at startup. In consistent mode list every member, those named in `HTCONDORDB_RAFT_PEERS` included: one left out cannot replicate with the rest. |
 | `HTCONDORDB_CURSOR_FILE` | `$(SPOOL)/htcondordb/.replica_cursor` | Follower stream cursor. |
 | `HTCONDORDB_RAFT_BOOTSTRAP` | `false` | This node initializes a fresh raft cluster. |
 | `HTCONDORDB_RAFT_PEERS` | — | Explicit `id@addr` member list. |

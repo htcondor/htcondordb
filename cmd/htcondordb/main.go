@@ -231,6 +231,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	d.OnReconfig(func(newCfg *config.Config) {
+		if merr := ha.reloadMembers(newCfg); merr != nil {
+			log.Error(logging.DestinationGeneral, "reconfigure: keeping the old HA member list", "err", merr.Error())
+			return
+		}
+		ha.warnOpenMembership(log)
+	})
 
 	// Encryption at rest (opt-in via HTCONDORDB_ENCRYPT_AT_REST): wrap each table's
 	// master key under the pool signing keys. Node-local -- a follower uses its own keys.

@@ -3,6 +3,7 @@ package consistent
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/hashicorp/raft"
@@ -41,6 +42,9 @@ const (
 	OpACLState = "aclstate"
 )
 
+// unknownControlOp opens the refusal of an operation this build, or an older one, does not know.
+const unknownControlOp = "unknown ControlOp: "
+
 // BuildACLStateRequest builds the leader's table-ACL state request to a member.
 func BuildACLStateRequest() *classad.ClassAd {
 	ad := classad.New()
@@ -77,6 +81,19 @@ func ParseACLState(resp *classad.ClassAd) (VoterACL, error) {
 	}
 	v, _ := resp.EvaluateAttrInt(AttrTableACL)
 	return VoterACL{Version: int(v)}, nil
+}
+
+// TakenAsMember reads the answer to an OpACLState request as whether the node that gave it takes the
+// asker as a member of its cluster. A build that does not know the request holds nobody to a list.
+func TakenAsMember(resp *classad.ClassAd) error {
+	if ok, _ := resp.EvaluateAttrBool(AttrResult); ok {
+		return nil
+	}
+	msg := attrString(resp, AttrErrorString)
+	if strings.HasPrefix(msg, unknownControlOp) {
+		return nil
+	}
+	return errors.New(msg)
 }
 
 // BuildLeaderRequest builds a leader-discovery request.
@@ -164,6 +181,12 @@ func (c *Coordinator) HandleControlGated(req *classad.ClassAd, caller ControlCal
 			resp.InsertAttrString(AttrErrorString, "register is refused: only an HTCondorDB member of this cluster joins it")
 			return resp
 		}
+		// Before taking membership: it asks the peer over the network.
+		if err := c.confirmPeer(attrString(req, AttrPeerID), attrString(req, AttrPeerAddress)); err != nil {
+			resp.InsertAttrBool(AttrResult, false)
+			resp.InsertAttrString(AttrErrorString, "register is refused: "+err.Error())
+			return resp
+		}
 		c.membership.Lock()
 		defer c.membership.Unlock()
 		if v, _ := req.EvaluateAttrInt(AttrTableACL); v < TableACLVersion && c.finalizedOrFinalizing() {
@@ -188,7 +211,7 @@ func (c *Coordinator) HandleControlGated(req *classad.ClassAd, caller ControlCal
 		c.handleApply(req, resp, tableWritable, batchGate)
 	default:
 		resp.InsertAttrBool(AttrResult, false)
-		resp.InsertAttrString(AttrErrorString, "unknown ControlOp: "+op)
+		resp.InsertAttrString(AttrErrorString, unknownControlOp+op)
 	}
 	return resp
 }
