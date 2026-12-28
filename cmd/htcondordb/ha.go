@@ -481,7 +481,8 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 		}
 		// A write batch is gated as this client's dbrpc writes are (server.Service.ServeOptionsFor):
 		// an identity-owned table admits it only when the client authenticated as an owner.
-		// Row writes are decided by the table privileges, as over dbrpc (server.TableACLs).
+		// Row writes are decided by the table privileges and row-level security, as over dbrpc
+		// (server.TableACLs).
 		peer := server.PeerOf(c)
 		level := svc.LevelOf(c)
 		caller := consistent.ControlCaller{Member: h.isMember(level, peer), Addr: c.RemoteAddr}

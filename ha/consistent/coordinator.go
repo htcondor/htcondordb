@@ -101,6 +101,9 @@ type Coordinator struct {
 	// registerChecked, when set (tests), runs after a registration's table-ACL check.
 	registerChecked func()
 
+	// judgedTerm is the raft term in which readyToJudge last passed a Barrier.
+	judgedTerm atomic.Uint64
+
 	mu      sync.Mutex
 	members map[raft.ServerID]raft.ServerAddress // registered members (bootstrap tracking)
 }
@@ -276,6 +279,25 @@ func (c *Coordinator) Apply(b *Batch) error {
 // cluster has committed.
 func (c *Coordinator) Barrier() error {
 	return c.raft.Barrier(c.timeout).Error()
+}
+
+// readyToJudge returns nil when this node leads and its FSM has applied every entry an earlier
+// leader committed, so a write may be judged against its store; raft.ErrNotLeader when it does not
+// lead. A new leader can still be applying those entries, so the first call in a term waits for a
+// Barrier.
+func (c *Coordinator) readyToJudge() error {
+	if !c.IsLeader() {
+		return raft.ErrNotLeader
+	}
+	term := c.raft.CurrentTerm()
+	if c.judgedTerm.Load() == term {
+		return nil
+	}
+	if err := c.Barrier(); err != nil {
+		return err
+	}
+	c.judgedTerm.Store(term)
+	return nil
 }
 
 // TransferLeadership asks the leader to hand leadership to another voter.

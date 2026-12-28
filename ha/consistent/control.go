@@ -243,6 +243,17 @@ func (c *Coordinator) handleApply(req, resp *classad.ClassAd, tableWritable func
 		return
 	}
 	if batchGate != nil {
+		// The gate reads this node's store, so only a leader whose store is current may ask it:
+		// a follower's can be behind, and would refuse what the leader admits.
+		rerr := c.readyToJudge()
+		if c.encodeRedirect(rerr, resp) {
+			return
+		}
+		if rerr != nil {
+			resp.InsertAttrBool(AttrResult, false)
+			resp.InsertAttrString(AttrErrorString, rerr.Error())
+			return
+		}
 		if gerr := batchGate(b); gerr != nil {
 			resp.InsertAttrBool(AttrResult, false)
 			resp.InsertAttrString(AttrErrorString, gerr.Error()+"; batch not applied")
