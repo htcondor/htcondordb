@@ -267,6 +267,46 @@ type plan struct {
 	decisions []arrowtype.Decision
 }
 
+// maxStatementBytes bounds a statement's text. gRPC admits 4 MiB; this is still room for an IN list
+// of tens of thousands of values.
+const maxStatementBytes = 1 << 20
+
+// readStatement reads a statement: as the scan recogniser's (an is nil), or failing that as the
+// executor's (analytic.go), since an aggregate, a GROUP BY or an ORDER BY is SQL the recogniser
+// refuses and the executor serves.
+//
+// The executor's reading is a full parse, so the caller must be allowed to read at all before it
+// gets one: an endpoint that admits anonymous peers would otherwise do that work for anybody.
+func (s *Server) readStatement(ctx context.Context, q string) (query, *analytic, error) {
+	if len(q) > maxStatementBytes {
+		return query{}, nil, status.Errorf(codes.InvalidArgument,
+			"the statement is %d bytes long; this endpoint accepts up to %d", len(q), maxStatementBytes)
+	}
+	parsed, err := parseQuery(q)
+	if err == nil {
+		return parsed, nil, nil
+	}
+	_, _, _, release, derr := s.dbFor(ctx)
+	if derr != nil {
+		return query{}, nil, derr
+	}
+	release()
+	an, aerr := parseAnalytic(q)
+	if aerr != nil {
+		if _, shape := aerr.(*unsupportedShape); shape {
+			// It IS SQL, and it is a shape this endpoint does not serve.
+			// More use to a reader than "a regexp did not match".
+			return query{}, nil, aerr
+		}
+		var limit *repl.LimitError
+		if errors.As(aerr, &limit) {
+			return query{}, nil, status.Error(codes.InvalidArgument, limit.Error())
+		}
+		return query{}, nil, err
+	}
+	return query{}, an, nil
+}
+
 // planStatement recognises a query and returns the schema its rows will carry, projection
 // applied. It is what lets the schema be answered without running anything.
 //
@@ -281,20 +321,11 @@ type plan struct {
 // is built from the DECLARED column types, so a client binds what it would read: a placeholder
 // against a timestamp column takes a timestamp, not the integer underneath.
 func (s *Server) planStatement(ctx context.Context, q string) (plan, error) {
-	parsed, err := parseQuery(q)
+	parsed, an, err := s.readStatement(ctx, q)
 	if err != nil {
-		// The scan recogniser refused. That is not the same as "not SQL": an
-		// aggregate, a GROUP BY or an ORDER BY is a statement the executor serves,
-		// so it gets a second reading before the refusal stands (analytic.go).
-		an, aerr := parseAnalytic(q)
-		if aerr != nil {
-			if _, shape := aerr.(*unsupportedShape); shape {
-				// It IS SQL, and it is a shape this endpoint does not serve.
-				// More use to a reader than "a regexp did not match".
-				return plan{}, aerr
-			}
-			return plan{}, err
-		}
+		return plan{}, err
+	}
+	if an != nil {
 		// From here the statement is the executor's, so ITS complaints are the ones
 		// worth reporting -- "no such column Frob" rather than the scan recogniser's
 		// list of shapes, which is an answer to a question the client did not ask.
@@ -540,18 +571,11 @@ func (s *Server) DoGetStatement(ctx context.Context, ticket flightsql.StatementQ
 // subtly different rows from the same SQL run directly is the kind of bug nobody reports
 // because nobody compares.
 func (s *Server) doGetQuery(ctx context.Context, stmt string, bound *args, pinned string) (*arrow.Schema, <-chan flight.StreamChunk, error) {
-	parsed, perr := parseQuery(stmt)
-	var an *analytic
-	if perr != nil {
-		// Same two-reading rule as the plan: a shape the scan cannot answer may still
-		// be one the executor can (analytic.go).
-		var aerr error
-		if an, aerr = parseAnalytic(stmt); aerr != nil {
-			if _, shape := aerr.(*unsupportedShape); shape {
-				return nil, nil, aerr
-			}
-			return nil, nil, perr
-		}
+	parsed, an, err := s.readStatement(ctx, stmt)
+	if err != nil {
+		return nil, nil, err
+	}
+	if an != nil {
 		parsed = query{table: an.st.Table, limit: an.st.Limit}
 	}
 	table := parsed.table

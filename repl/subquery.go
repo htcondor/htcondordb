@@ -115,6 +115,10 @@ func (p *parser) parseSubquerySelect(what string) (*Statement, error) {
 		return nil, fmt.Errorf("%s takes a parenthesized subquery, e.g. "+
 			"`%s (SELECT 1 FROM <table> WHERE ...)`", what, what)
 	}
+	defer p.leave()
+	if err := p.enter(); err != nil {
+		return nil, err
+	}
 	p.pos++ // (
 	if !p.takeKeyword("SELECT") {
 		return nil, fmt.Errorf("%s takes a SELECT, and this parenthesis does not open one", what)
@@ -129,11 +133,12 @@ func (p *parser) parseSubquerySelect(what string) (*Statement, error) {
 	inner, err := p.parseSelect()
 	p.inSubquery--
 	p.inWhere = savedWhere
-	inner.Subqueries = append(inner.Subqueries, p.scalarSubs...)
+	scalars := p.scalarSubs
 	p.scalarSubs, p.scalarSeq = saved, savedSeq
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", what, err)
 	}
+	inner.Subqueries = append(inner.Subqueries, scalars...)
 	if !p.atPunct(")") {
 		return nil, fmt.Errorf("%s: the subquery is missing its closing parenthesis", what)
 	}

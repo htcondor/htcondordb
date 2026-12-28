@@ -330,17 +330,17 @@ func (s *Server) DoPutPreparedStatementQuery(ctx context.Context, cmd flightsql.
 // It exists so a bad bind is refused at the DoPut that sent it; the constraint is recomputed at
 // the fetch rather than cached, because the fetch runs against a fresh derivation anyway.
 func (s *Server) bindCheck(ctx context.Context, stmt string, vals []any) (string, query, error) {
-	parsed, err := parseQuery(stmt)
+	parsed, an, err := s.readStatement(ctx, stmt)
 	if err != nil {
-		if _, aerr := parseAnalytic(stmt); aerr == nil {
-			// It prepared, because the executor serves it; it just has nowhere to
-			// put a value. Reporting the scan recogniser's grammar here would tell
-			// a client its statement is unsupported, which it is not.
-			return "", query{}, status.Errorf(codes.InvalidArgument,
-				"this statement takes no parameters (its parameter schema is empty); "+
-					"inline the value instead of binding it")
-		}
 		return "", query{}, err
+	}
+	if an != nil {
+		// It prepared, because the executor serves it; it just has nowhere to put a value.
+		// Reporting the scan recogniser's grammar here would tell a client its statement is
+		// unsupported, which it is not.
+		return "", query{}, status.Errorf(codes.InvalidArgument,
+			"this statement takes no parameters (its parameter schema is empty); "+
+				"inline the value instead of binding it")
 	}
 	_, decisions, err := s.tableSchema(ctx, parsed.table)
 	if err != nil {

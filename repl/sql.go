@@ -121,6 +121,7 @@
 package repl
 
 import (
+	"errors"
 	"github.com/PelicanPlatform/classad/collections/vm"
 	"github.com/PelicanPlatform/classad/db"
 
@@ -465,6 +466,11 @@ func Parse(input string) (*Statement, error) {
 	p := &parser{toks: toks, src: input}
 	stmt, err := p.parseStatement()
 	if err != nil {
+		// A limit is about the whole statement, and each level it is reported through adds a prefix.
+		var limit *LimitError
+		if errors.As(err, &limit) {
+			return nil, limit
+		}
 		return nil, err
 	}
 	if !p.atEnd() {
@@ -624,7 +630,52 @@ type parser struct {
 	// in one clause would then both be called __sub_0, and the first value substituted
 	// would answer for both.
 	scalarSeq int
+	// nesting counts the expressions and subqueries open around the current position; see
+	// maxNesting.
+	nesting int
+	// caseBytes is how much ClassAd text the statement's CASE expressions come to, one nested in
+	// another counted as part of it; see maxCaseBytes.
+	caseBytes int
+	// renameBytes is how much renaming derived tables' columns has added to the statement; see
+	// maxRenameBytes.
+	renameBytes int
 }
+
+// Bounds on what one statement may cost to parse. The daemon parses statements that arrive over
+// Flight SQL, and neither running out of stack nor running out of memory can be recovered from, so
+// each must be a refusal, a *LimitError. They are far past anything written by hand or by a query
+// builder. A stored schedule is parsed again before each run, so lowering one can stop a schedule.
+const (
+	// maxNesting is how deeply expressions (a CASE arm, an aggregate's argument) and subqueries may
+	// nest: the parser recurses once or more per level. An else-if chain written as CASEs nests
+	// once per branch.
+	maxNesting = 500
+	// maxCaseBytes is how much ClassAd text a statement's CASE expressions may translate to.
+	// `CASE x WHEN a ... WHEN b ...` repeats x for every WHEN, so a CASE inside x is repeated too,
+	// and nesting them multiplies the text: the depth bound alone would not contain it.
+	maxCaseBytes = 1 << 20
+	// maxRenameBytes is how much a statement may grow by when a derived table is merged into it:
+	// `(SELECT <long name> AS a FROM t) d` puts the long name wherever the statement says a.
+	maxRenameBytes = 1 << 20
+)
+
+// LimitError refuses a statement that would cost too much to parse. It is SQL, so a caller with a
+// second reading to fall back on should report this instead.
+type LimitError struct{ msg string }
+
+func (e *LimitError) Error() string { return e.msg }
+
+func limitf(format string, args ...any) error { return &LimitError{fmt.Sprintf(format, args...)} }
+
+// enter opens one level of nesting, refusing one past maxNesting. The caller defers leave.
+func (p *parser) enter() error {
+	if p.nesting++; p.nesting > maxNesting {
+		return limitf("the statement nests expressions or subqueries more than %d deep", maxNesting)
+	}
+	return nil
+}
+
+func (p *parser) leave() { p.nesting-- }
 
 func (p *parser) atEnd() bool { return p.pos >= len(p.toks) }
 
@@ -736,12 +787,13 @@ func (p *parser) parseStatement() (*Statement, error) {
 // with a clear message.
 func (p *parser) parseExplain() (*Statement, error) {
 	analyze := p.takeKeyword("ANALYZE")
+	// Refused before parsing it, so a run of EXPLAINs is not recursed into.
+	if p.isKeyword("EXPLAIN") {
+		return nil, fmt.Errorf("EXPLAIN cannot wrap another EXPLAIN")
+	}
 	inner, err := p.parseStatement()
 	if err != nil {
 		return nil, err
-	}
-	if inner.Kind == StmtExplain {
-		return nil, fmt.Errorf("EXPLAIN cannot wrap another EXPLAIN")
 	}
 	return &Statement{Kind: StmtExplain, Analyze: analyze, Inner: inner}, nil
 }
@@ -1332,7 +1384,7 @@ func (p *parser) parseSelect() (*Statement, error) {
 	}
 	// Last, because flattening rewrites every clause that can name a derived column and so
 	// needs them all parsed. After this the statement holds no derived table at all.
-	if err := flattenDerivedTables(st); err != nil {
+	if err := flattenDerivedTables(st, &p.renameBytes); err != nil {
 		return nil, err
 	}
 	return st, nil

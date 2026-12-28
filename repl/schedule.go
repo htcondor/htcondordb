@@ -84,6 +84,17 @@ func (p *parser) parseCreateSchedule() (*Statement, error) {
 	if p.atEnd() {
 		return nil, fmt.Errorf("CREATE SCHEDULE %s: AS needs a statement", name)
 	}
+	// Refused before parsing it: the body gets a parser of its own, which knows nothing of the
+	// nesting so far, so a CREATE SCHEDULE inside a CREATE SCHEDULE would escape every bound.
+	given := ""
+	if p.isKeyword("EXPLAIN") { // which may wrap a CREATE SCHEDULE
+		given = "EXPLAIN"
+	} else if p.isKeyword("CREATE") && p.pos+1 < len(p.toks) && strings.EqualFold(p.toks[p.pos+1].text, "SCHEDULE") {
+		given = "CREATE SCHEDULE"
+	}
+	if given != "" {
+		return nil, fmt.Errorf("CREATE SCHEDULE %s: only INSERT ... SELECT can be scheduled; the statement given is %s", name, given)
+	}
 	body := strings.TrimSpace(p.src[p.peek().pos:])
 	body = strings.TrimSpace(strings.TrimRight(body, "; \t\r\n"))
 	p.pos = len(p.toks) // the body is parsed on its own below

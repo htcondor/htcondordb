@@ -49,7 +49,9 @@ import (
 // It runs at parse time so that nothing downstream -- placement, EXPLAIN, the dialect
 // lowering -- ever sees a derived table. A construct that is gone before planning starts
 // cannot disagree with the planner about anything.
-func flattenDerivedTables(st *Statement) error {
+//
+// grown counts what the renaming adds to the statement, against maxRenameBytes.
+func flattenDerivedTables(st *Statement, grown *int) error {
 	if st == nil {
 		return nil
 	}
@@ -61,7 +63,7 @@ func flattenDerivedTables(st *Statement) error {
 		// row its own filter rejects is absent from the result whichever way the join goes:
 		// WHERE and ON mean the same thing for it, and WHERE is where a single-table
 		// statement expects to find its filter.
-		if err := flattenOne(st, &st.From[i].Table, st.From[i].Alias, st.From[i].Derived,
+		if err := flattenOne(st, &st.From[i].Table, st.From[i].Alias, st.From[i].Derived, grown,
 			func(f string) { st.Where = conjoin(st.Where, f) }); err != nil {
 			return err
 		}
@@ -91,7 +93,7 @@ func flattenDerivedTables(st *Statement) error {
 			// filtering this side before or after the pairing gives the same set.
 			sink = func(f string) { st.Where = conjoin(st.Where, f) }
 		}
-		if err := flattenOne(st, &j.Table, j.Alias, j.Derived, sink); err != nil {
+		if err := flattenOne(st, &j.Table, j.Alias, j.Derived, grown, sink); err != nil {
 			return err
 		}
 		j.Derived = nil
@@ -103,7 +105,7 @@ func flattenDerivedTables(st *Statement) error {
 //
 // placeFilter receives the derived table's own WHERE, already qualified; where that lands is
 // the caller's decision and is not the same for every position (see flattenDerivedTables).
-func flattenOne(st *Statement, table *string, alias string, inner *Statement, placeFilter func(string)) error {
+func flattenOne(st *Statement, table *string, alias string, inner *Statement, grown *int, placeFilter func(string)) error {
 	if why := unflattenableWhy(inner); why != "" {
 		return fmt.Errorf("a derived table that %s is not supported yet; "+
 			"run it as its own statement, or define it as a materialized view and select "+
@@ -118,7 +120,7 @@ func flattenOne(st *Statement, table *string, alias string, inner *Statement, pl
 	// through that map, and a name the derived table does not expose is an error here rather
 	// than an undefined value at evaluation time.
 	qualified := len(st.Joins) > 0
-	if err := rewriteOuterRefs(st, alias, cols, star, qualified); err != nil {
+	if err := rewriteOuterRefs(st, alias, cols, star, qualified, grown); err != nil {
 		return err
 	}
 	*table = inner.Table
@@ -126,7 +128,7 @@ func flattenOne(st *Statement, table *string, alias string, inner *Statement, pl
 	// to say which side it reads, so it is qualified with the alias the derived table had.
 	where := inner.Where
 	if qualified && where != "" {
-		where, err = qualifyBareRefs(where, alias)
+		where, err = qualifyBareRefs(where, alias, grown)
 		if err != nil {
 			return fmt.Errorf("a derived table's WHERE clause: %w", err)
 		}
@@ -202,12 +204,12 @@ func derivedColumns(inner *Statement) (cols map[string]string, star bool, err er
 
 // rewriteOuterRefs rewrites every clause of the outer statement that can name a column of the
 // derived table.
-func rewriteOuterRefs(st *Statement, alias string, cols map[string]string, star, qualified bool) error {
+func rewriteOuterRefs(st *Statement, alias string, cols map[string]string, star, qualified bool, grown *int) error {
 	rw := func(src string) (string, error) {
 		if src == "" {
 			return src, nil
 		}
-		return rewriteDerivedRefs(src, alias, cols, star, qualified)
+		return rewriteDerivedRefs(src, alias, cols, star, qualified, grown)
 	}
 	var err error
 	if st.Where, err = rw(st.Where); err != nil {
@@ -218,6 +220,9 @@ func rewriteOuterRefs(st *Statement, alias string, cols map[string]string, star,
 			mapped, ok := mapColumn(a.Arg, alias, cols, star, qualified)
 			if !ok {
 				return unknownDerivedColumn(a.Arg, alias)
+			}
+			if err := grow(grown, a.Arg, mapped); err != nil {
+				return err
 			}
 			a.Arg = mapped
 		}
@@ -232,6 +237,9 @@ func rewriteOuterRefs(st *Statement, alias string, cols map[string]string, star,
 			mapped, ok := mapColumn(it.Col, alias, cols, star, qualified)
 			if !ok {
 				return unknownDerivedColumn(it.Col, alias)
+			}
+			if err := grow(grown, it.Col, mapped); err != nil {
+				return err
 			}
 			it.Col = mapped
 		}
@@ -264,6 +272,9 @@ func rewriteOuterRefs(st *Statement, alias string, cols map[string]string, star,
 	}
 	for i := range st.GroupBy {
 		if mapped, ok := mapColumn(st.GroupBy[i], alias, cols, star, qualified); ok {
+			if err := grow(grown, st.GroupBy[i], mapped); err != nil {
+				return err
+			}
 			st.GroupBy[i] = mapped
 		} else {
 			return unknownDerivedColumn(st.GroupBy[i], alias)
@@ -324,6 +335,15 @@ func mapColumn(name, alias string, cols map[string]string, star, inJoin bool) (s
 	return "", false
 }
 
+// grow charges grown for putting to where from was, before any text is built from it.
+func grow(grown *int, from, to string) error {
+	if *grown += max(0, len(to)-len(from)); *grown > maxRenameBytes {
+		return limitf("renaming the columns of derived tables adds more than %d bytes to the statement; "+
+			"use shorter names", maxRenameBytes)
+	}
+	return nil
+}
+
 func unknownDerivedColumn(name, alias string) error {
 	return fmt.Errorf("%q is not a column of the derived table %q; "+
 		"a derived table exposes only the columns it selects", name, alias)
@@ -335,7 +355,7 @@ func unknownDerivedColumn(name, alias string) error {
 // over the alias, and a bare `col`, which is how a single-table outer statement names a
 // column. The second is why star is consulted -- with `SELECT *` every bare name is already
 // the attribute's own name and nothing should change.
-func rewriteDerivedRefs(src, alias string, cols map[string]string, star, qualified bool) (string, error) {
+func rewriteDerivedRefs(src, alias string, cols map[string]string, star, qualified bool, grown *int) (string, error) {
 	q, err := vm.Parse(src)
 	if err != nil {
 		// Not this file's error to report: the clause is parsed for real elsewhere, and a
@@ -343,14 +363,14 @@ func rewriteDerivedRefs(src, alias string, cols map[string]string, star, qualifi
 		return src, nil
 	}
 	var bad error
-	out := rewriteExpr(q.Expr(), alias, cols, star, qualified, &bad)
+	out := rewriteExpr(q.Expr(), alias, cols, star, qualified, grown, &bad)
 	if bad != nil {
 		return "", bad
 	}
 	return out.String(), nil
 }
 
-func rewriteExpr(e ast.Expr, alias string, cols map[string]string, star, qualified bool, bad *error) ast.Expr {
+func rewriteExpr(e ast.Expr, alias string, cols map[string]string, star, qualified bool, grown *int, bad *error) ast.Expr {
 	switch n := e.(type) {
 	case nil:
 		return nil
@@ -367,13 +387,17 @@ func rewriteExpr(e ast.Expr, alias string, cols map[string]string, star, qualifi
 				}
 				return n
 			}
+			if err := grow(grown, n.Attr, attr); err != nil {
+				*bad = err
+				return n
+			}
 			if qualified {
 				return &ast.SelectExpr{Record: base, Attr: attr}
 			}
 			return &ast.AttributeReference{Name: attr, Scope: ast.NoScope}
 		}
 		return &ast.SelectExpr{
-			Record: rewriteExpr(n.Record, alias, cols, star, qualified, bad),
+			Record: rewriteExpr(n.Record, alias, cols, star, qualified, grown, bad),
 			Attr:   n.Attr,
 		}
 	case *ast.AttributeReference:
@@ -384,6 +408,10 @@ func rewriteExpr(e ast.Expr, alias string, cols map[string]string, star, qualifi
 			return n
 		}
 		if attr, found := cols[strings.ToLower(n.Name)]; found {
+			if err := grow(grown, n.Name, attr); err != nil {
+				*bad = err
+				return n
+			}
 			return &ast.AttributeReference{Name: attr, Scope: ast.NoScope}
 		}
 		// A placeholder stands for an aggregate or a subquery result that this statement
@@ -399,7 +427,7 @@ func rewriteExpr(e ast.Expr, alias string, cols map[string]string, star, qualifi
 		return n
 	}
 	return rewriteChildren(e, bad, func(c ast.Expr) ast.Expr {
-		return rewriteExpr(c, alias, cols, star, qualified, bad)
+		return rewriteExpr(c, alias, cols, star, qualified, grown, bad)
 	})
 }
 
@@ -449,7 +477,7 @@ func rewriteChildren(e ast.Expr, bad *error, f func(ast.Expr) ast.Expr) ast.Expr
 
 // qualifyBareRefs prefixes every bare attribute reference with an alias, so an expression
 // written against one table reads correctly as one side of a join.
-func qualifyBareRefs(src, alias string) (string, error) {
+func qualifyBareRefs(src, alias string, grown *int) (string, error) {
 	q, err := vm.Parse(src)
 	if err != nil {
 		return "", err
@@ -463,6 +491,10 @@ func qualifyBareRefs(src, alias string) (string, error) {
 			return nil
 		case *ast.AttributeReference:
 			if n.Scope != ast.NoScope || classad.IsCurrentTimeName(n.Name) {
+				return n
+			}
+			if err := grow(grown, "", alias); err != nil {
+				werr = err
 				return n
 			}
 			return &ast.SelectExpr{Record: base, Attr: n.Name}
