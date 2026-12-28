@@ -120,14 +120,14 @@ func LowerTemplate(predicate string, cols Columns) (*Template, error) {
 	}
 	p := &parser{lex: newLexer(predicate), cols: cols}
 	p.next()
-	out, err := p.parseOr(positive)
+	n, err := p.parseOr(positive)
 	if err != nil {
 		return nil, err
 	}
 	if p.tok.kind != tokEOF {
 		return nil, unsup("unexpected %q after the predicate", p.tok.text)
 	}
-	return &Template{body: out, params: p.params}, nil
+	return &Template{body: renderNode(n), params: p.params}, nil
 }
 
 // polarity tracks whether the current position is negated, which decides whether a comparison
@@ -182,63 +182,142 @@ func (p *parser) peekKeyword(kw string) bool {
 	return p.tok.kind == tokIdent && strings.EqualFold(p.tok.text, kw)
 }
 
-func (p *parser) parseOr(pol polarity) (expr, error) {
-	left, err := p.parseAnd(pol)
+// node is a parsed predicate, kept as a tree until the whole predicate has been read so that a
+// chain of ANDs or ORs can be rendered in one pass. Building the text as the parser went made a
+// chain of n terms cost n^2: each step copied everything to its left.
+type node struct {
+	op   string // "||", "&&" or "!"; "" for a leaf
+	kids []node
+	leaf expr
+}
+
+func leafNode(e expr) node { return node{leaf: e} }
+
+func (p *parser) parseOr(pol polarity) (node, error) {
+	first, err := p.parseAnd(pol)
 	if err != nil {
-		return expr{}, err
+		return node{}, err
 	}
+	if !p.peekKeyword("OR") {
+		return first, nil
+	}
+	kids := []node{first}
 	for p.peekKeyword("OR") {
 		p.next()
 		right, err := p.parseAnd(pol)
 		if err != nil {
-			return expr{}, err
+			return node{}, err
 		}
-		left = seq("(", left, " || ", right, ")")
+		kids = append(kids, right)
 	}
-	return left, nil
+	return node{op: "||", kids: kids}, nil
 }
 
-func (p *parser) parseAnd(pol polarity) (expr, error) {
-	left, err := p.parseUnary(pol)
+func (p *parser) parseAnd(pol polarity) (node, error) {
+	first, err := p.parseUnary(pol)
 	if err != nil {
-		return expr{}, err
+		return node{}, err
 	}
+	if !p.peekKeyword("AND") {
+		return first, nil
+	}
+	kids := []node{first}
 	for p.peekKeyword("AND") {
 		p.next()
 		right, err := p.parseUnary(pol)
 		if err != nil {
-			return expr{}, err
+			return node{}, err
 		}
-		left = seq("(", left, " && ", right, ")")
+		kids = append(kids, right)
 	}
-	return left, nil
+	return node{op: "&&", kids: kids}, nil
 }
 
-func (p *parser) parseUnary(pol polarity) (expr, error) {
+func (p *parser) parseUnary(pol polarity) (node, error) {
 	if p.depth++; p.depth > maxNesting {
-		return expr{}, unsup("NOT and parentheses nest more than %d deep", maxNesting)
+		return node{}, unsup("NOT and parentheses nest more than %d deep", maxNesting)
 	}
 	defer func() { p.depth-- }()
 	if p.acceptKeyword("NOT") {
 		inner, err := p.parseUnary(pol.flip())
 		if err != nil {
-			return expr{}, err
+			return node{}, err
 		}
-		return seq("!(", inner, ")"), nil
+		return node{op: "!", kids: []node{inner}}, nil
 	}
 	if p.tok.kind == tokLParen {
 		p.next()
 		inner, err := p.parseOr(pol)
 		if err != nil {
-			return expr{}, err
+			return node{}, err
 		}
 		if p.tok.kind != tokRParen {
-			return expr{}, unsup("missing closing parenthesis")
+			return node{}, unsup("missing closing parenthesis")
 		}
 		p.next()
-		return seq("(", inner, ")"), nil
+		// Every operator renders its own parentheses, so the SQL's add nothing to the
+		// meaning. Returning the inner node bare also lets `((a OR b) OR c)` render as
+		// the one chain it is.
+		return inner, nil
 	}
-	return p.parsePredicate(pol)
+	e, err := p.parsePredicate(pol)
+	if err != nil {
+		return node{}, err
+	}
+	return leafNode(e), nil
+}
+
+// renderNode renders a parsed predicate in time linear in its size.
+func renderNode(n node) expr {
+	var b builder
+	render(&b, n)
+	return b.done()
+}
+
+func render(b *builder, n node) {
+	switch n.op {
+	case "":
+		b.expr(n.leaf)
+	case "!":
+		b.str("!(")
+		render(b, n.kids[0])
+		b.str(")")
+	default:
+		renderChain(b, n.op, gather(nil, n.op, n.kids))
+	}
+}
+
+// gather lists the operands of a chain, splicing in any operand that is itself a chain of the
+// same operator, as `(a OR b) OR c` is. ClassAd's && and || are associative -- including over
+// undefined and error, and including which operands short-circuiting leaves unevaluated -- so
+// regrouping a chain does not change what it admits. The operands keep their order, which does
+// matter: `true || error` is true and `error || true` is error.
+func gather(acc []node, op string, kids []node) []node {
+	for _, k := range kids {
+		if k.op == op {
+			acc = gather(acc, op, k.kids)
+		} else {
+			acc = append(acc, k)
+		}
+	}
+	return acc
+}
+
+// renderChain renders a chain as a balanced tree rather than a left-deep one: `((a || b) || (c ||
+// d))`, not `(((a || b) || c) || d)`. The store's planner walks each || node's whole subtree
+// when it looks for a set-membership probe, which costs n^2 over a left-deep chain of n and
+// n log n over a balanced one. Chains of two and three render as they always have.
+func renderChain(b *builder, op string, kids []node) {
+	if len(kids) == 1 {
+		render(b, kids[0])
+		return
+	}
+	mid := (len(kids) + 1) / 2
+	b.str("(")
+	renderChain(b, op, kids[:mid])
+	b.str(" " + op + " ")
+	renderChain(b, op, kids[mid:])
+	b.str(")")
 }
 
 // parsePredicate handles one comparison: the only place a column, an operator and a literal
@@ -368,14 +447,14 @@ func (p *parser) parseIn(col string, kind Kind, pol polarity) (expr, error) {
 	if len(terms) == 1 {
 		return terms[0], nil
 	}
-	parts := []any{"("}
+	// Rendered here, as a unit of its own, rather than left for an enclosing OR to splice
+	// in: the planner turns an OR of equalities on one column into one set-membership
+	// probe, and keeping the list together keeps it one.
+	kids := make([]node, len(terms))
 	for i, t := range terms {
-		if i > 0 {
-			parts = append(parts, " || ")
-		}
-		parts = append(parts, t)
+		kids[i] = leafNode(t)
 	}
-	return seq(append(parts, ")")...), nil
+	return renderNode(node{op: "||", kids: kids}), nil
 }
 
 func (p *parser) parseBetween(col string, kind Kind) (expr, error) {
@@ -395,7 +474,7 @@ func (p *parser) parseBetween(col string, kind Kind) (expr, error) {
 	if err != nil {
 		return expr{}, err
 	}
-	return seq("(", loTerm, " && ", hiTerm, ")"), nil
+	return renderNode(node{op: "&&", kids: []node{leafNode(loTerm), leafNode(hiTerm)}}), nil
 }
 
 // literal is a parsed SQL literal, kept with its own kind so a comparison can check it against
