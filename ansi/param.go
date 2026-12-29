@@ -50,35 +50,37 @@ type expr struct{ frags []frag }
 // fixed is an expression with no placeholders.
 func fixed(s string) expr { return expr{frags: []frag{{text: s, slot: -1}}} }
 
-// seq concatenates pieces: a string is fixed text, an expr is spliced in. Adjacent fixed pieces
-// are merged, so a predicate with no placeholders ends up as a single fragment.
-func seq(parts ...any) expr {
-	var out expr
-	for _, p := range parts {
-		switch v := p.(type) {
-		case string:
-			out.appendFixed(v)
-		case expr:
-			for _, f := range v.frags {
-				if f.slot < 0 {
-					out.appendFixed(f.text)
-				} else {
-					out.frags = append(out.frags, f)
-				}
-			}
-		default:
-			panic(fmt.Sprintf("ansi: seq got a %T", p))
-		}
-	}
-	return out
+// builder assembles an expr from fixed text and other exprs. Fixed text accumulates in one
+// buffer until a slot interrupts it, so a predicate with no placeholders ends up as a single
+// fragment, and assembling one costs time linear in its length.
+type builder struct {
+	frags []frag
+	buf   []byte // fixed text not yet closed into a fragment
 }
 
-func (e *expr) appendFixed(s string) {
-	if n := len(e.frags); n > 0 && e.frags[n-1].slot < 0 {
-		e.frags[n-1].text += s
-		return
+func (b *builder) str(s string) { b.buf = append(b.buf, s...) }
+
+func (b *builder) expr(e expr) {
+	for _, f := range e.frags {
+		if f.slot < 0 {
+			b.str(f.text)
+			continue
+		}
+		b.flush()
+		b.frags = append(b.frags, f)
 	}
-	e.frags = append(e.frags, frag{text: s, slot: -1})
+}
+
+func (b *builder) flush() {
+	if len(b.buf) > 0 {
+		b.frags = append(b.frags, frag{text: string(b.buf), slot: -1})
+		b.buf = b.buf[:0]
+	}
+}
+
+func (b *builder) done() expr {
+	b.flush()
+	return expr{frags: b.frags}
 }
 
 // Template is a lowered predicate with placeholders left open.
